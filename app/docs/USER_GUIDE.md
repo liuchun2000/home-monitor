@@ -1,0 +1,663 @@
+# camwatch 使用文档
+
+> 适用版本：camwatch 0.2.0（见 `camwatch/api/main.py` 中 `FastAPI(version=...)`）。
+> 本文按**项目代码**与现有文档整理，配置项、规则字段、预置规则参数、API 路径均与代码一致。
+> 若与早期文档中的示例值冲突，以本文（及 `camwatch/config.py`、`camwatch/db.py`）为准。
+
+---
+
+## 目录
+
+1. [产品简介](#1-产品简介)
+2. [核心工作原理](#2-核心工作原理)
+3. [快速开始](#3-快速开始)
+4. [安装与部署](#4-安装与部署)
+5. [管理界面使用](#5-管理界面使用)
+6. [事件规则与采样参数](#6-事件规则与采样参数)
+7. [家人库（陌生人判定）](#7-家人库陌生人判定)
+8. [完整配置项参考](#8-完整配置项参考)
+9. [REST API 参考](#9-rest-api-参考)
+10. [自测与验收](#10-自测与验收)
+11. [常见问题排查](#11-常见问题排查)
+12. [安全与隐私](#12-安全与隐私)
+13. [相关文档索引](#13-相关文档索引)
+
+---
+
+## 1. 产品简介
+
+camwatch 是一个**可自托管的家庭监控应用**。它按"空间 → 摄像头 → 事件规则"组织，通过一条可动态调度的采样管道完成：
+
+```
+OpenCV 取帧 → YOLO 关联物初筛 → （姿态/人脸确定性初筛）→ 加密采样 + 时序窗口 → VLM 判定 → 事件落库 + 证据图
+```
+
+**支持的事件**（预置 5 类，均可改参数或新建）：摔倒、陌生人、宠物出现、窗户未关、漏水/地面积水。
+
+**主要特性**：
+
+- 两阶段动态采样：平时低频巡检（如 5s/帧），命中关联物后切到高频（如 0.25s/帧），周期全部可配置。
+- 确定性初筛：摔倒先用姿态几何确认"确实倒地"，陌生人先用人脸库确认"不是家人"，再决定是否调用 VLM，显著降低误报与调用量。
+- 预触发小图缓存 + ROI 裁剪：让 VLM 能看到"从站到倒"的完整过程，远处小人也能检测。
+- 本地优先：VLM 可指向本地 Ollama，数据不出户。
+- SQLite 单机持久化，热更新配置，无需改代码。
+- 演示模式：无需摄像头和模型即可跑通整条链路。
+
+**端口约定**：
+
+| 服务 | 默认端口 | 说明 |
+|---|---|---|
+| camwatch Web/API | 8080 | 管理页面 + REST 接口 |
+| MediaMTX RTSP | 8554 | 推流/拉流（可选） |
+| MediaMTX API | 9997 | 仅本机排错用 |
+| Ollama | 11434 | 本地 VLM |
+
+---
+
+## 2. 核心工作原理
+
+### 2.1 采样管道
+
+每个启用的摄像头对应一条独立管道（worker），状态机共 7 种：
+
+| 状态 | 含义 |
+|---|---|
+| `stopped` | 已停止 |
+| `connecting` | 正在连接视频流 |
+| `idle` | 巡检中（按 `idle_interval_s` 取帧） |
+| `triggered` | 命中关联物，加密采样中（按 `active_interval_s`） |
+| `vlm` | 正在请求 VLM 判定 |
+| `cooldown` | 判定后的冷却，防止重复告警 |
+| `error` | 出错（详见运行状态页的错误信息） |
+
+流程如下：
+
+```mermaid
+flowchart LR
+    C[摄像头/编码器] -->|RTSP 推流| M[MediaMTX :8554]
+    N[摄像头/NVR RTSP] -->|直接拉流| CV[OpenCV VideoStream]
+    M -->|RTSP 拉流| CV
+    CV --> R[共享帧缓冲 FrameRing]
+    R --> Y[YOLO 关联物检测]
+    Y -->|未命中| W[按 idle 周期继续巡检]
+    W --> R
+    Y -->|命中 person/cat/dog| G{确定性初筛}
+    G -->|摔倒:姿态未倒地<br/>陌生人:是家人| W
+    G -->|确认放行| A[切换 active 周期]
+    A --> T[累积 预触发小图 + 触发后全尺寸帧]
+    T --> V[VLM 多帧 JSON 判定]
+    V --> I[事件落库 + 证据图]
+    I --> CB[on_incident 回调（可扩展通知）]
+```
+
+### 2.2 两种触发模式
+
+| 模式 | 说明 | 典型规则 |
+|---|---|---|
+| `object` | YOLO 命中 `trigger_classes` 中的关联物后才加密采样并送 VLM | 摔倒、陌生人、宠物出现 |
+| `schedule` | 无关联物，按 `idle_interval_s` 定时快照送 VLM；只有开/关状态翻转才产生事件，不会重复告警 | 窗户未关、漏水 |
+
+### 2.3 关键约定
+
+- **一次推理，多规则共享**：一个摄像头的一帧只做一次 YOLO 推理，所有规则共享结果；各规则按自己的周期决定是否"消费"该帧，因此多规则叠加不会重复推理。
+- **配置即热更新**：新增/修改/删除空间、摄像头、规则后，系统自动同步运行中的管道；修改摄像头或规则时对应 worker 会重建。也可手动点"同步管道配置"。
+- **相对路径基于工作目录**：`data/camwatch.db`、`data/evidence`、`data/known_faces` 等相对路径都相对于**启动命令时的工作目录**，建议始终在 `app/` 下启动，否则会生成另一份数据库。
+- **`.env` 只在同名环境变量未设置时生效**：若终端已 `export CAMWATCH_PORT=...`，会覆盖 `.env`。排查用 `env | grep CAMWATCH`。
+
+---
+
+## 3. 快速开始
+
+### 3.1 演示模式（约 5 分钟，无需摄像头与模型）
+
+用于先熟悉界面与链路。使用合成视频源 + stub 检测器/VLM，自动跑通"巡检 → 命中 → 加密采样 → VLM → 落库"。
+
+```bash
+cd app
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env
+CAMWATCH_STUB=1 python -m camwatch.cli
+```
+
+打开 http://localhost:8080 。等待十几秒，即可在「运行状态」看到采样帧数、YOLO 命中、VLM 调用增长，在「事件记录」看到事件。
+
+> 演示模式下界面右上角显示"演示模式 (stub)"，测试流会跳过真实拉流。
+
+### 3.2 真实模式三步概览
+
+1. **打通视频流**：摄像头直连 RTSP（方式 A），或用 MediaMTX 接收推流（方式 B）。
+2. **准备模型**：YOLO 权重 + VLM 服务（推荐本地 Ollama）+（可选）姿态/人脸组件。
+3. **界面初始化**：建空间 → 建摄像头（测试流）→ 调整规则 → 看运行状态与事件记录。
+
+详细步骤见 [第 4 节](#4-安装与部署)。
+
+---
+
+## 4. 安装与部署
+
+### 4.1 环境与依赖
+
+- 常开的 macOS / Linux 主机，Python 3.10+；建议 16 GB 内存（本地 7B 视觉模型较吃内存）。
+- 摄像头与主机网络可达，优先 H.264 编码。
+- 依赖固定在 `requirements.txt`：
+
+| 包 | 版本 | 用途 |
+|---|---|---|
+| fastapi | 0.115.6 | 管理 REST API + 静态页面 |
+| uvicorn[standard] | 0.34.0 | ASGI 服务器 |
+| pydantic | 2.10.4 | 配置与领域模型校验 |
+| opencv-python-headless | 4.10.0.84 | 拉流、取帧、JPEG 编码 |
+| numpy | 1.26.4 | 帧数组运算 |
+| ultralytics | 8.3.70 | YOLO 检测（额外安装 torch/torchvision） |
+| httpx | 0.28.1 | 调 OpenAI 兼容 VLM |
+
+可选：`insightface==0.7.3` + `onnxruntime==1.20.1`（陌生人家人库比对）。
+
+```bash
+cd app
+python3 -m venv .venv && source .venv/bin/activate
+python -m pip install --upgrade pip
+pip install -r requirements.txt
+cp .env.example .env
+python -c "import cv2, fastapi, pydantic, ultralytics, httpx; print('deps ok')"
+```
+
+> 有 NVIDIA GPU 时，先按 PyTorch 官方指引装好 CUDA 版 torch/torchvision，再执行 pip install，避免被覆盖为 CPU 版。Apple Silicon 目前用 `CAMWATCH_YOLO_DEVICE=cpu`。
+
+### 4.2 配置 `.env`
+
+在 `app/` 下编辑 `.env`。真实模式推荐值（**注意不要设置 `CAMWATCH_STUB=1`**）：
+
+```ini
+CAMWATCH_DB=data/camwatch.db
+CAMWATCH_EVIDENCE_DIR=data/evidence
+CAMWATCH_MEDIA_RTSP_BASE=rtsp://127.0.0.1:8554
+
+CAMWATCH_YOLO_MODEL=yolov8n.pt
+CAMWATCH_YOLO_CONF=0.35
+CAMWATCH_YOLO_IOU=0.45
+CAMWATCH_YOLO_DEVICE=cpu
+
+CAMWATCH_POSE_ENABLED=1
+CAMWATCH_POSE_MODEL=yolov8n-pose.pt
+CAMWATCH_POSE_CONF=0.5
+CAMWATCH_POSE_FALL_THRESHOLD=0.6
+
+CAMWATCH_FACE_ENABLED=1
+CAMWATCH_FACE_DIR=data/known_faces
+CAMWATCH_FACE_THRESHOLD=0.45
+CAMWATCH_FACE_MODEL=buffalo_l
+CAMWATCH_FACE_MIN_PX=48
+
+CAMWATCH_VLM_BASE_URL=http://127.0.0.1:11434/v1
+CAMWATCH_VLM_API_KEY=ollama
+CAMWATCH_VLM_MODEL=qwen2.5vl:7b
+CAMWATCH_VLM_TIMEOUT=120
+
+CAMWATCH_FRAME_WIDTH=640
+CAMWATCH_JPEG_QUALITY=80
+CAMWATCH_RING_MAX_FRAMES=300
+
+CAMWATCH_HOST=0.0.0.0
+CAMWATCH_PORT=8080
+CAMWATCH_AUTO_START=1
+CAMWATCH_LOG_LEVEL=INFO
+```
+
+全部配置项及默认值见 [第 8 节](#8-完整配置项参考)。
+
+### 4.3 视频源接入（二选一）
+
+camwatch 本身**不是媒体服务器，不接收 RTSP 推流**，始终通过 OpenCV 拉流。两种方式最终都体现为一个 `pull_url`。
+
+**方式 A：直接拉摄像头 / NVR 的 RTSP（推荐先跑通）**
+
+摄像头管理页 `source_type=direct`，`pull_url` 填其 RTSP 地址。先用 ffprobe 验证：
+
+```bash
+ffprobe -v error -rtsp_transport tcp \
+  -i "rtsp://账号:密码@摄像头IP:554/码流路径" \
+  -show_entries stream=codec_name,width,height -of default=nw=1
+```
+
+常见格式（以设备手册为准）：
+
+```text
+# 海康  主码流 /Streaming/Channels/101，子码流 /Streaming/Channels/102
+# 大华  /cam/realmonitor?channel=1&subtype=1
+# Reolink  /h264Preview_01_main
+```
+
+密码中的 `@`、`#`、`:`、`/` 需 URL 编码（如 `@` → `%40`）。建议先用低分辨率子码流。
+
+**方式 B：MediaMTX 接收推流**
+
+摄像头只支持主动推流、或要统一接入多路时使用。启动 MediaMTX：
+
+```bash
+cp mediamtx.yml /你的路径/mediamtx/mediamtx.yml
+cd /你的路径/mediamtx && ./mediamtx mediamtx.yml
+nc -vz 127.0.0.1 8554
+```
+
+摄像头推流到 `rtsp://<MediaMTX主机>:8554/<路径>`（如 `cam_front_door`）。camwatch 侧 `source_type=mediamtx`，`ingest_path=cam_front_door`，`pull_url` 留空，程序自动拼接（拼接逻辑：仅当 `source_type=mediamtx` 且 `pull_url` 为空时才用 `ingest_path`，填了完整 `pull_url` 则以它为准）。
+
+没有摄像头时可用 ffmpeg 推一路测试视频：
+
+```bash
+ffmpeg -re -stream_loop -1 -i test.mp4 -c copy -f rtsp -rtsp_transport tcp \
+  rtsp://127.0.0.1:8554/cam_front_door
+```
+
+来源类型共 4 种：`direct`（摄像头自带 RTSP）、`mediamtx`（推流中转）、`file`（本地视频）、`device`（`/dev/videoN`）。
+
+### 4.4 准备模型
+
+**YOLO 权重**（首次运行自动下载到 `app/`）：
+
+```bash
+python -c "from ultralytics import YOLO; YOLO('yolov8n.pt'); print('yolo ok')"
+```
+
+**姿态权重**（摔倒初筛，可被自动下载）：
+
+```bash
+python -c "from ultralytics import YOLO; YOLO('yolov8n-pose.pt'); print('pose ok')"
+```
+
+> 自定义 YOLO 模型的类别名必须与规则 `trigger_classes` 一致（如规则写 `person`，模型类别名也必须是 `person`）。
+
+**VLM（推荐本地 Ollama）**：
+
+```bash
+brew install ollama      # 或到官网下载 App
+ollama serve             # App 已在运行并占用 11434 时不要重复执行
+ollama pull qwen2.5vl:7b
+curl http://127.0.0.1:11434/v1/models   # 应返回包含 qwen2.5vl:7b 的 JSON
+```
+
+任何 OpenAI 兼容服务（vLLM、云端 API）也可，改 `CAMWATCH_VLM_BASE_URL` / `CAMWATCH_VLM_API_KEY` / `CAMWATCH_VLM_MODEL` 即可。`CAMWATCH_VLM_BASE_URL` 必须包含 `/v1`。
+
+**人脸比对依赖**（陌生人初筛可选）：
+
+```bash
+pip install insightface==0.7.3 onnxruntime==1.20.1
+```
+
+首次识别下载 `buffalo_l` 权重约 300 MB。App Store 版 Chrome 之外、Apple Silicon 上编译 insightface 可能需要先 `pip install cmake`，装不上就先 `CAMWATCH_FACE_ENABLED=0`。
+
+### 4.5 启动与自检
+
+```bash
+cd app
+source .venv/bin/activate
+python -m camwatch.cli --check                       # 只做配置/依赖自检
+python -m camwatch.cli --host 0.0.0.0 --port 8080    # 正式启动
+```
+
+命令行参数：
+
+| 参数 | 说明 |
+|---|---|
+| `--host` | 监听地址，默认取 `CAMWATCH_HOST` |
+| `--port` | 监听端口，默认取 `CAMWATCH_PORT` |
+| `--reload` | 代码变更自动重载（开发用） |
+| `--check` | 只做配置与依赖自检后退出 |
+| `--env-file` | 指定 `.env` 路径 |
+
+打开 http://127.0.0.1:8080 （局域网其他设备用 `http://camwatch主机IP:8080`）。停止按 `Ctrl+C`。
+
+首次启动会创建 `data/camwatch.db`、`data/evidence/`，以及按需下载的权重文件。
+
+---
+
+## 5. 管理界面使用
+
+界面左侧共 6 个页面，右上角显示运行模式标签（"真实模式" / "演示模式 (stub)"）与"刷新"按钮。运行状态每 2 秒自动刷新，事件记录每 5 秒自动刷新。
+
+### 5.1 运行状态
+
+每条管道一行，每 2 秒刷新，列包括：
+
+| 列 | 说明 |
+|---|---|
+| 摄像头 | 名称 |
+| 状态 | 巡检中 / 加密采样 / VLM 判定 / 冷却 / 连接中 / 已停止 / 错误 |
+| 当前规则 / 消息 | 当前活跃规则；`message` 常写"未检出人脸""家人库为空""姿态未倒地"等跳过原因，排错优先看这里 |
+| 采样 | `samples_total`，持续增长的采样帧数 |
+| 预取 | `prefetch_frames`，P1-3 后台小图帧数（不含 YOLO 采样帧） |
+| YOLO 命中 | `yolo_hits` |
+| VLM | `vlm_calls` |
+| 事件 | `incidents` |
+
+每行还有"启动""停止"按钮。若改了配置但状态没更新，可点右上角"刷新"或手动同步管道（见 [API](#9-rest-api-参考)）。
+
+### 5.2 空间管理
+
+按家庭物理区域划分，摄像头绑定到空间。新增时填"名称"（如客厅大门、楼梯、走廊、卧室1、卧室2、卫生间）和可选"说明"。列表显示名称、说明、绑定的摄像头数、创建时间，可删除。
+
+### 5.3 摄像头
+
+新增摄像头字段：
+
+| 字段 | 说明 |
+|---|---|
+| 名称 | 如"客厅-北" |
+| 所属空间 | 从已建空间选择 |
+| 来源类型 | `direct` / `mediamtx` / `file` / `device` |
+| 拉流地址 pull_url | `direct` 填完整 RTSP；`mediamtx` 可留空由 `ingest_path` 拼接 |
+| 推流路径 ingest_path | `mediamtx` 用，如 `cam_front_door` |
+| 启用的事件规则 | 勾选该摄像头要启用的规则（新摄像头默认勾选预置的 5 类） |
+
+列表中每行有"测试流""启用/停用""删除"。"测试流"会返回"连接正常 宽×高 @fps"或失败原因。**保存后管道自动热更新**。
+
+### 5.4 事件规则
+
+列表显示每条规则的名称、ID、级别、触发方式、关联物、巡检/加密周期、窗口、送 VLM 帧数、P1 初筛标记（姿态/人脸）、置信阈值，以及"编辑""删除"按钮；底部"+ 新建规则"。
+
+点"编辑"/"新建"弹出表单，可编辑字段（与 `RULE_FIELDS` 一致）见 [6.2](#62-两阶段采样参数)、[6.3](#63-vlm-判定参数)、[6.4](#64-p1-确定性初筛)、[6.7](#67-新建编辑规则)。**保存即热更新对应管道**。
+
+### 5.5 事件记录
+
+显示最近 200 条事件，可按摄像头筛选。列包括：时间、摄像头、类型（含初筛依据 `gates.pose` / `gates.face`）、标题/依据、置信度、证据图缩略图（点击由 `/api/incidents/{id}/frame` 提供）。命中事件由 VLM 判定后落库。
+
+### 5.6 家人库
+
+陌生人判定的依据页。显示每个人名及有效人脸数；为空时提示"空的家人库不会触发陌生人告警"。可"录入家人"（填姓名 + 选正脸照片 + "上传并提取人脸"），以及"重建索引"（从目录重建人脸索引）。照片按姓名存到 `CAMWATCH_FACE_DIR`（默认 `data/known_faces/<姓名>/`），只用人脸向量，不保存原始画面用于比对。详见 [第 7 节](#7-家人库陌生人判定)。
+
+---
+
+## 6. 事件规则与采样参数
+
+### 6.1 触发模式
+
+| `trigger_mode` | 说明 |
+|---|---|
+| `object` | YOLO 命中 `trigger_classes` 关联物后才加密采样并送 VLM |
+| `schedule` | 无关联物，定时快照送 VLM；只在开/关状态翻转时产生事件，不重复告警 |
+
+### 6.2 两阶段采样参数
+
+| 参数 | 默认 | 含义 |
+|---|---:|---|
+| `idle_interval_s` | 5.0 | 巡检周期：未命中时每隔几秒取一帧 |
+| `active_interval_s` | 0.3 | 触发周期：命中后每隔几秒取一帧（加密） |
+| `pre_buffer_s` | 1.0 | 时序窗口包含触发前多少秒的帧 |
+| `window_s` | 3.0 | 触发后继续采样多少秒，构成送 VLM 的时序窗口 |
+| `vlm_max_frames` | 6 | 从窗口均匀抽几帧送 VLM（控 token） |
+| `trigger_classes` | 空 | YOLO 关联物，如 `["person"]`、`["cat","dog"]` |
+| `object_min_confidence` | 0.35 | YOLO 关联物最低置信度 |
+
+### 6.3 VLM 判定参数
+
+| 参数 | 默认 | 含义 |
+|---|---|---|
+| `vlm_prompt` | 内置默认提示词 | 判定提示词 |
+| `vlm_schema` | 内置 JSON schema | 要求 VLM 输出的结构（`is_event` / `confidence` / `reason` / `description`） |
+| `verdict_key` | `is_event` | VLM JSON 中判定事件的字段 |
+| `verdict_value` | `true` | 该字段等于此值算命中 |
+| `confidence_key` | `confidence` | 置信度字段 |
+| `confidence_threshold` | 0.6 | 置信度阈值 |
+| `cooldown_s` | 10.0 | 判定后冷却，防重复告警 |
+| `severity` | `high` | 级别：`info`/`low`/`medium`/`high`/`critical` |
+| `save_evidence` | `true` | 是否保存窗口关键帧为证据图 |
+
+### 6.4 P1 确定性初筛
+
+在 VLM 之前加一层便宜、可解释的判断，只有"值得看"才放行到加密采样 + VLM。
+
+**摔倒（姿态几何）** — `use_pose=true`（摔倒规则默认开启）：
+
+- `assess_pose()` 用 COCO-17 关键点算 0～1 的 `score`：躯干角(0.50) + 框宽高比(0.30) + 髋部高度(0.20)；缺关键点时按剩余项归一，区分"看不清"与"没倒地"。
+- `score ≥ pose_fall_threshold` **且**连续 `pose_confirm_s` 秒都判倒地才放行。
+
+| 参数 | 规则默认值 | 说明 |
+|---|---:|---|
+| `pose_fall_threshold` | 0.6 | 单帧倒地分阈值；误报多→0.7，漏报多→0.5 |
+| `pose_confirm_s` | 2.0 | 连续确认时长；需更快响应→1.0 |
+
+关掉方式：`use_pose=false`，或全局 `CAMWATCH_POSE_ENABLED=0`。
+
+**陌生人（人脸库比对）** — `use_face=true`（陌生人规则默认开启）：
+
+- 现场人脸向量与家人库逐个算余弦相似度，最大值 `< face_threshold` 视为陌生人。
+- 刻意跳过三种"没结论"的情况：没检出人脸、人脸太小/太糊（`< CAMWATCH_FACE_MIN_PX`）、家人库为空——宁可漏报也不刷屏。
+
+| 参数 | 规则默认值 | 说明 |
+|---|---:|---|
+| `face_threshold` | 0.45 | 余弦相似度阈值；家人被认成陌生人→调低（如 0.38），反之调高 |
+
+关掉方式：`use_face=false`，或全局 `CAMWATCH_FACE_ENABLED=0`。
+
+事件证据 `evidence.gates` 会记录判断依据，便于回看误报是几何判错还是 VLM 判错：
+
+```json
+{"gates": {"pose": {"score": 0.87, "angle_deg": 78.4, "held_s": 5.0}}}
+{"gates": {"face": {"similarity": 0.21, "threshold": 0.45, "faces": 1}}}
+```
+
+### 6.5 预触发小图缓存与 ROI 裁剪
+
+- **预触发小图缓存（P1-3）**：后台以 `CAMWATCH_PREFETCH_FPS`（默认 4）抓 `CAMWATCH_PREFETCH_WIDTH`（默认 320px）小图进独立环形缓冲，不跑 YOLO。触发窗口 = 触发前小图 + 触发后全尺寸帧，让 VLM 看到"从站到倒"的过程。证据 `evidence.window_prefetch_frames` 记录用了几帧触发前画面。全局开关 `CAMWATCH_PREFETCH_ENABLED=0` 可关闭。
+- **ROI 裁剪（P1-4）**：人框小于画面一半时，按 `CAMWATCH_ROI_PAD`（默认 1.2）外扩裁剪放大后再检测姿态/人脸，关键点映射回原帧按原帧尺寸评分；送 VLM 的仍是全幅画面。全局开关 `CAMWATCH_ROI_ENABLED=0` 可关闭。
+
+### 6.6 预置的 5 类规则（代码实际默认值）
+
+首次启动写入，均可在界面修改。以下参数取自 `camwatch/db.py` 的 `_default_rules()`：
+
+| 规则 ID | 名称 | 触发 | 关联物 | 巡检/加密/窗口 | 送 VLM 帧数 | 冷却 | 级别 | 初筛 |
+|---|---|---|---|---|---:|---:|---|---|
+| `fall` | 摔倒 | object | person | 5s / 0.25s / 4s | 8 | 30s | critical | 姿态（阈值0.6，确认2s） |
+| `stranger` | 陌生人 | object | person | 3s / 0.5s / 3s | 6 | 60s | high | 人脸（阈值0.45） |
+| `pet_appear` | 宠物出现 | object | cat,dog | 5s / 0.5s / 3s | 6 | 60s | medium | — |
+| `window_open` | 窗户未关 | schedule | 无 | 120s 快照 / 0 | 1 | 300s | medium | — |
+| `water_leak` | 漏水 | schedule | 无 | 180s 快照 / 0 | 1 | 600s | critical | — |
+
+> 每类规则都带专用 VLM 提示词；`confidence_threshold` 继承模型默认 0.6。窗户/漏水是低频状态判断，只在状态翻转时告警。
+
+### 6.7 新建/编辑规则
+
+事件规则页点"+ 新建规则"，界面表单字段（共 21 项，见 `RULE_FIELDS`）：
+
+```text
+名称、说明、触发方式(object/schedule)、关联物(逗号分隔)、关联物最低置信度、
+巡检周期(s)、触发后周期(s)、触发前缓冲(s)、窗口时长(s)、送 VLM 帧数、
+VLM 置信阈值、冷却(s)、级别(info/low/medium/high/critical)、
+启用姿态初筛、倒地分阈值、持续确认(s)、
+启用人脸初筛、人脸相似度阈值、
+判定字段、保存证据图、VLM 提示词
+```
+
+新建时会带入一组默认参数（如 object、person、5s/0.3s、窗口3s、6帧、阈值0.6、冷却10s），按需修改后保存即可。删除规则后，引用它的摄像头会失去对应事件。
+
+---
+
+## 7. 家人库（陌生人判定）
+
+陌生人规则的默认链路是"人脸比对先排除家人 → 只把确认非家人的画面送 VLM"。家人库为空时该规则跳过所有画面，因此必须先录入家人。
+
+**方式一：界面上传**（推荐）
+
+「家人库」页 → 填姓名 → 选正脸照片 → "上传并提取人脸"。后端提取人脸向量并把照片存到 `data/known_faces/<姓名>/`。若照片没检出人脸会报错，换一张正脸清晰的。可点"重建索引"从目录重建。
+
+**方式二：目录放置**
+
+```bash
+mkdir -p data/known_faces/爸爸 data/known_faces/妈妈
+# 每人 3～5 张：正脸、侧脸、不同光线，单张不超过 2MB 更稳
+cp ~/Pictures/dad_1.jpg data/known_faces/爸爸/
+```
+
+验证：
+
+```bash
+curl -s localhost:8080/api/faces | python3 -m json.tool
+# {"enabled": true, "people": {"爸爸": 4, "妈妈": 3}, ...}
+```
+
+阈值 `CAMWATCH_FACE_THRESHOLD` / 规则 `face_threshold` 默认 0.45（buffalo_l 经验：同人同场景 0.6～0.9，不同人通常 <0.3）：
+
+| 现象 | 处理 |
+|---|---|
+| 家人经常被判成陌生人 | 调低到 0.35～0.40，并补该家人的侧脸/不同光线照片 |
+| 陌生人被认成家人 | 调高到 0.50～0.55，检查家人库是否有长相接近的人 |
+| 夜里/逆光检不出脸 | 属正常，会跳过而不误报；可在门口补常亮灯 |
+
+---
+
+## 8. 完整配置项参考
+
+从 `.env` / 环境变量读取，全部有默认值（`camwatch/config.py`）。**`.env` 仅在同名环境变量未设置时生效**。
+
+| 配置 | 默认值 | 说明 |
+|---|---|---|
+| `CAMWATCH_DB` | `data/camwatch.db` | SQLite 数据库路径 |
+| `CAMWATCH_EVIDENCE_DIR` | `data/evidence` | 事件证据图目录 |
+| `CAMWATCH_MEDIA_RTSP_BASE` | `rtsp://127.0.0.1:8554` | MediaMTX 基地址，用于拼接 `pull_url` |
+| `CAMWATCH_YOLO_MODEL` | `yolov8n.pt` | YOLO 权重 |
+| `CAMWATCH_YOLO_CONF` | `0.35` | YOLO 置信度 |
+| `CAMWATCH_YOLO_IOU` | `0.45` | YOLO IOU |
+| `CAMWATCH_YOLO_DEVICE` | `cpu` | `cpu` / `cuda` |
+| `CAMWATCH_POSE_ENABLED` | `1` | 姿态初筛总开关 |
+| `CAMWATCH_POSE_MODEL` | `yolov8n-pose.pt` | 姿态权重 |
+| `CAMWATCH_POSE_CONF` | `0.5` | 姿态检测置信度 |
+| `CAMWATCH_POSE_DEVICE` | 空（跟随 YOLO device） | 姿态推理设备 |
+| `CAMWATCH_POSE_FALL_THRESHOLD` | `0.6` | 姿态倒地分阈值（全局默认，规则级优先） |
+| `CAMWATCH_FACE_ENABLED` | `1` | 人脸比对总开关 |
+| `CAMWATCH_FACE_DIR` | `data/known_faces` | 家人库根目录 |
+| `CAMWATCH_FACE_THRESHOLD` | `0.45` | 人脸相似度阈值（规则级优先） |
+| `CAMWATCH_FACE_MODEL` | `buffalo_l` | insightface 模型 |
+| `CAMWATCH_FACE_DET_SIZE` | `640` | 人脸检测尺寸 |
+| `CAMWATCH_FACE_MIN_PX` | `48` | 小于该像素边长的人脸不参与比对 |
+| `CAMWATCH_VLM_BASE_URL` | `http://127.0.0.1:11434/v1` | OpenAI 兼容端点（含 `/v1`） |
+| `CAMWATCH_VLM_API_KEY` | `ollama` | VLM API Key |
+| `CAMWATCH_VLM_MODEL` | `qwen2.5vl:7b` | VLM 模型名 |
+| `CAMWATCH_VLM_TIMEOUT` | `60` | VLM 超时秒数（首次加载大模型建议 120） |
+| `CAMWATCH_FRAME_WIDTH` | `640` | 送 YOLO 的帧缩放宽度 |
+| `CAMWATCH_JPEG_QUALITY` | `80` | 证据图 JPEG 质量 |
+| `CAMWATCH_RING_MAX_FRAMES` | `300` | 帧缓冲上限 |
+| `CAMWATCH_PREFETCH_ENABLED` | `1` | 预触发小图缓存开关 |
+| `CAMWATCH_PREFETCH_FPS` | `4.0` | 后台预取帧率 |
+| `CAMWATCH_PREFETCH_WIDTH` | `320` | 预取小图宽度 |
+| `CAMWATCH_ROI_ENABLED` | `1` | ROI 裁剪开关 |
+| `CAMWATCH_ROI_PAD` | `1.2` | 人框外扩倍数 |
+| `CAMWATCH_ROI_MIN_GAIN` | `0.5` | 人框占画面 ≥50% 时不裁剪 |
+| `CAMWATCH_HOST` | `0.0.0.0` | 监听地址 |
+| `CAMWATCH_PORT` | `8080` | 监听端口 |
+| `CAMWATCH_AUTO_START` | `1` | 自动启动管道 |
+| `CAMWATCH_LOG_LEVEL` | `INFO` | 日志级别 |
+| `CAMWATCH_STUB` | 未设置 | 设为 `1` 启用演示模式 |
+
+回滚 P1 增强无需改代码：
+
+```bash
+CAMWATCH_POSE_ENABLED=0      # 摔倒退回 P0：person 命中即送 VLM
+CAMWATCH_FACE_ENABLED=0      # 陌生人退回 P0：纯 VLM 判断
+CAMWATCH_PREFETCH_ENABLED=0  # 关闭预触发小图
+CAMWATCH_ROI_ENABLED=0       # 关闭 ROI 裁剪
+```
+
+---
+
+## 9. REST API 参考
+
+所有写操作完成后系统会自动 `supervisor.sync()` 同步管道。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/health` | 运行模式 / 已装配组件 / 版本 |
+| GET / POST | `/api/spaces` | 空间列表 / 创建 |
+| PUT / DELETE | `/api/spaces/{id}` | 更新 / 删除空间 |
+| GET / POST | `/api/cameras` | 摄像头列表 / 创建 |
+| PUT / DELETE | `/api/cameras/{id}` | 更新 / 删除摄像头 |
+| POST | `/api/cameras/{id}/probe` | 测试拉流（返回宽高/帧率） |
+| POST | `/api/cameras/{id}/start` | 启动管道 |
+| POST | `/api/cameras/{id}/stop` | 停止管道 |
+| GET / POST | `/api/rules` | 规则列表 / 创建 |
+| PUT / DELETE | `/api/rules/{id}` | 更新 / 删除规则 |
+| GET | `/api/incidents?camera_id=&limit=200` | 事件列表（`limit` 1～1000） |
+| GET | `/api/incidents/{id}/frame` | 事件证据图（JPEG） |
+| GET | `/api/status` | 各摄像头运行状态 |
+| POST | `/api/pipeline/sync` | 手动同步配置 |
+| GET | `/api/faces` | 家人库（姓名 → 有效照片数） |
+| POST | `/api/faces` | 录入家人（JSON：`name` + `image_b64`） |
+| POST | `/api/faces/reload` | 从目录重建人脸索引 |
+| GET | `/` | 单页管理界面 |
+| GET | `/evidence/...` | 证据图静态目录 |
+
+`PUT` 为局部更新：只覆盖请求中出现的字段，`id`、`created_at` 不可修改。
+
+---
+
+## 10. 自测与验收
+
+四个脚本都只用 stub 与合成流，**不需要摄像头、不需要模型权重**：
+
+```bash
+cd app
+python tests/test_pipeline.py     # P0：采样周期切换 / object 端到端 / schedule 翻转 / supervisor 同步
+python tests/test_pose_face.py    # P1：姿态几何 / 持续确认 / 拦截与放行 / 缺组件降级（7 项）
+python tests/test_prefetch_roi.py # P1：ROI 纯函数/坐标映射/大目标跳过、预取攒帧+窗口、关闭回退（5 项）
+CAMWATCH_STUB=1 python tests/test_api.py   # HTTP：CRUD / probe / 启停 / 落库 / 家人库接口
+```
+
+**链路验证顺序**（真实模式）：
+
+1. **流**：摄像头管理 → 测试流，返回连接正常与分辨率。
+2. **取帧**：运行状态采样帧数增长。
+3. **YOLO**：人/宠物入镜，YOLO 命中数增长。
+4. **VLM**：命中后 VLM 调用数增长；若前 3 步正常、此步不动，优先查 VLM 地址/模型名与 Ollama 日志。
+5. **事件**：事件记录出现结果，置信度符合阈值；开启 `save_evidence` 可看证据图。
+
+**验收参考指标**（来自 P1 文档，需按自家真实样本实测）：摔倒召回 ≥85%、摔倒误报 ≤0.5 次/路·天、端到端延迟 P95 ≤15s；陌生人误报 ≤0.2 次/路·天、检出 ≥80%；VLM 调用量相比 P0 下降 ≥70%。**达不到不建议上生产**——当前摔倒配置只适合"辅助提醒"，不能当唯一跌倒报警器。
+
+---
+
+## 11. 常见问题排查
+
+| 现象 | 优先检查 |
+|---|---|
+| 取到的帧总是几秒前 | 已设 TCP + nobuffer + `CAP_PROP_BUFFERSIZE=1` 并在取帧前丢积压帧；仍延迟则调小 `active_interval_s` |
+| 测试流卡很久 / 打不开流 | OpenCV 无硬超时；先用 ffprobe 验证地址，再查防火墙/IP/账号密码/码流路径；密码特殊字符要 URL 编码；H.265 不兼容则切 H.264/子码流 |
+| MediaMTX 收不到推流 | 摄像头是否支持主动推流；目标 IP 是否为 camwatch 主机；路径是否与 `ingest_path` 一致；8554 防火墙 |
+| YOLO 首次很慢/报错 | 正在下载 `yolov8n.pt`；离线环境手动放权重；CPU 推理慢 |
+| 一直 `idle`，YOLO 不命中 | 画面确实没目标；`trigger_classes` 与模型类别名不一致；`object_min_confidence` 太高；目标太小/画面太暗 |
+| 有人但没告警 | 看运行状态 `message`："未检出人脸""家人库为空""姿态未倒地"都会写明，比翻日志快 |
+| VLM 调用超时 | 模型太大/内存不足；`CAMWATCH_VLM_TIMEOUT` 调到 120/180；换小模型；减少 `vlm_max_frames` |
+| VLM 返回非 JSON | 确认模型支持 `response_format=json_object`；检查 prompt；换更遵循指令的模型 |
+| 家人被判成陌生人 | 调低 `CAMWATCH_FACE_THRESHOLD`（如 0.38），补侧脸/不同光线照片；`/api/faces/reload` 重建索引 |
+| 姿态模型太慢 | `CAMWATCH_POSE_ENABLED=0` 退回 P0；或换 `yolov8n-pose.pt` + `CAMWATCH_FRAME_WIDTH=480` |
+| 改了 `.env` 没效果 | 需重启应用；检查是否有同名 shell 环境变量覆盖（`.env` 只在变量未设置时生效）；相对路径是否基于正确工作目录 |
+| 修改配置后管道没更新 | 保存时应自动同步；点"同步管道配置"或 `/api/pipeline/sync`；仍不行就重启 |
+| 本地摄像头打不开（device） | macOS 需在"系统设置 → 隐私与安全性 → 摄像头"给终端/Python 授权 |
+| 页面打不开 | 应用是否启动成功；`CAMWATCH_PORT` 是否改过；macOS 防火墙/局域网隔离 |
+| 误删数据恢复 | 备份 `CAMWATCH_DB` 指定的 SQLite 文件即可 |
+
+终端输出是主要排错入口。后台运行时日志位置见部署指南的 launchd 配置。
+
+---
+
+## 12. 安全与隐私
+
+- camwatch **没有登录认证**，默认监听 `0.0.0.0`。只运行在可信局域网，**不要直接映射到公网**；需外网访问时用 VPN 或带认证的反向代理，不要裸露 8080。
+- `.env` 含 RTSP 密码 / VLM Key，不要提交 Git；仓库已有 `.env.example` 供参考。
+- 本地 Ollama 让截图不出户；云端 VLM 会把图发到第三方，家庭场景优先本地。
+- 卫生间建议只开摔倒/漏水规则，不要开陌生人等 VLM 描述类规则。
+- 定期备份 `data/camwatch.db` 和 `.env`。
+- 应用当前不负责 7×24 录像，只存事件证据截图；需要连续录像时在 MediaMTX 开启并务必设 `recordDeleteAfter` 保留时长（见 MediaMTX 指南）。
+
+---
+
+## 13. 相关文档索引
+
+| 文档 | 内容 |
+|---|---|
+| `README.md` | 项目总览、快速开始、参数速查、目录结构、API 速查 |
+| `docs/REAL_MODE_SETUP.md` | 真实模式从零部署（安装、RTSP、Ollama、界面初始化、launchd 自启、检查清单） |
+| `docs/MEDIAMTX_GUIDE.md` | MediaMTX 推流/拉流、账号权限、Docker、录像、排错 |
+| `docs/P1_POSE_FACE.md` | 姿态/人脸初筛原理、参数、验证方法、已知限制、回滚 |
+| `docs/PROJECT_SUMMARY.md` | 总体方案、进展、后续工作项与优先级 |
+| `docs/CAPACITY_ASSESSMENT.md` | 容量评估 |
+
+> 说明：早期文档中的"预置规则参数"为示例值，与代码略有出入；实际生效值以 `camwatch/db.py` 的 `_default_rules()` 为准（见本文 [6.6](#66-预置的-5-类规则代码实际默认值)）。

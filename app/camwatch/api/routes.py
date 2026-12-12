@@ -1,0 +1,326 @@
+"""REST 路由。
+
+约定：
+  - 所有写操作完成后调用 supervisor.sync()，让配置变更立刻反映到运行中的管道。
+  - 返回体统一用 pydantic 模型（FastAPI 自动序列化），前端拿到的就是 models.py 里的字段名。
+  - 删除空间/摄像头/规则后，运行中的 worker 会被 supervisor 一并清理。
+"""
+
+from __future__ import annotations
+
+import time
+from pathlib import Path
+from typing import Any
+
+from fastapi import APIRouter, HTTPException, Query
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
+
+from ..models import (
+    Camera,
+    CameraBase,
+    EventRule,
+    EventRuleBase,
+    Incident,
+    Space,
+    SpaceBase,
+)
+from ..streaming.source import VideoStream, resolve_url
+from .deps import AppState, get_state
+
+router = APIRouter(prefix="/api")
+
+
+# --------------------------------------------------------------------------- helpers
+def _touch(model: Any) -> Any:
+    from ..models import now_iso
+
+    model.updated_at = now_iso()
+    return model
+
+
+def _merge(base: BaseModel, patch: dict[str, Any]) -> dict[str, Any]:
+    """PUT 语义：只覆盖请求里出现的字段，其余保持原值。"""
+    data = base.model_dump()
+    for key, value in (patch or {}).items():
+        if key in data and key not in {"id", "created_at"}:
+            data[key] = value
+    return data
+
+
+# --------------------------------------------------------------------------- meta
+@router.get("/health")
+def health() -> dict[str, Any]:
+    st: AppState = get_state()
+    return {
+        "ok": True,
+        "stub": st.stub,
+        "version": "0.2.0",
+        "pose": type(st.pose).__name__ if st.pose else None,
+        "face": type(st.face).__name__ if st.face else None,
+    }
+
+
+# --------------------------------------------------------------------------- spaces
+@router.get("/spaces", response_model=list[Space])
+def list_spaces() -> list[Space]:
+    return get_state().db.list_spaces()
+
+
+@router.post("/spaces", response_model=Space)
+def create_space(payload: SpaceBase) -> Space:
+    st = get_state()
+    space = Space(**payload.model_dump())
+    st.db.save_space(space)
+    st.supervisor.sync()
+    return space
+
+
+@router.put("/spaces/{space_id}", response_model=Space)
+def update_space(space_id: str, payload: dict[str, Any]) -> Space:
+    st = get_state()
+    space = st.db.get_space(space_id)
+    if space is None:
+        raise HTTPException(404, "空间不存在")
+    space = Space(**_merge(space, payload))
+    st.db.save_space(_touch(space))
+    st.supervisor.sync()
+    return space
+
+
+@router.delete("/spaces/{space_id}")
+def delete_space(space_id: str) -> dict[str, bool]:
+    st = get_state()
+    if not st.db.delete_space(space_id):
+        raise HTTPException(404, "空间不存在")
+    st.supervisor.sync()
+    return {"ok": True}
+
+
+# --------------------------------------------------------------------------- cameras
+@router.get("/cameras", response_model=list[Camera])
+def list_cameras() -> list[Camera]:
+    return get_state().db.list_cameras()
+
+
+@router.post("/cameras", response_model=Camera)
+def create_camera(payload: CameraBase) -> Camera:
+    st = get_state()
+    if payload.space_id and st.db.get_space(payload.space_id) is None:
+        raise HTTPException(400, "space_id 不存在")
+    cam = Camera(**payload.model_dump())
+    if cam.source_type == "mediamtx" and not cam.pull_url and cam.ingest_path:
+        cam.pull_url = resolve_url(
+            cam.pull_url, cam.source_type, st.settings.media_rtsp_base, cam.ingest_path
+        )
+    st.db.save_camera(cam)
+    st.supervisor.sync()
+    return cam
+
+
+@router.put("/cameras/{camera_id}", response_model=Camera)
+def update_camera(camera_id: str, payload: dict[str, Any]) -> Camera:
+    st = get_state()
+    cam = st.db.get_camera(camera_id)
+    if cam is None:
+        raise HTTPException(404, "摄像头不存在")
+    cam = Camera(**_merge(cam, payload))
+    st.db.save_camera(_touch(cam))
+    st.supervisor.sync()   # 签名变化会重建 worker，实现热更新
+    return cam
+
+
+@router.delete("/cameras/{camera_id}")
+def delete_camera(camera_id: str) -> dict[str, bool]:
+    st = get_state()
+    if not st.db.delete_camera(camera_id):
+        raise HTTPException(404, "摄像头不存在")
+    st.supervisor.sync()
+    return {"ok": True}
+
+
+class ProbeInfo(BaseModel):
+    ok: bool
+    message: str = ""
+    resolved_url: str = ""
+    width: int = 0
+    height: int = 0
+    fps: float = 0.0
+    elapsed_s: float = 0.0
+
+
+@router.post("/cameras/{camera_id}/probe", response_model=ProbeInfo)
+def probe_camera(camera_id: str) -> ProbeInfo:
+    st = get_state()
+    cam = st.db.get_camera(camera_id)
+    if cam is None:
+        raise HTTPException(404, "摄像头不存在")
+    url = resolve_url(cam.pull_url, cam.source_type, st.settings.media_rtsp_base, cam.ingest_path)
+    if st.stub:
+        return ProbeInfo(
+            ok=True, message="演示模式：跳过真实拉流", resolved_url=str(url), width=640, height=360, fps=25.0
+        )
+    probe = VideoStream.probe(url)
+    return ProbeInfo(
+        ok=probe.ok,
+        message=probe.message,
+        resolved_url=str(url),
+        width=probe.width,
+        height=probe.height,
+        fps=probe.fps,
+        elapsed_s=probe.elapsed_s,
+    )
+
+
+@router.post("/cameras/{camera_id}/start")
+def start_camera(camera_id: str) -> dict[str, Any]:
+    st = get_state()
+    if not st.supervisor.start_camera(camera_id):
+        raise HTTPException(400, "启动失败：摄像头不存在或没有可用规则")
+    return {"ok": True, "status": st.supervisor.get_status(camera_id).model_dump()}
+
+
+@router.post("/cameras/{camera_id}/stop")
+def stop_camera(camera_id: str) -> dict[str, Any]:
+    st = get_state()
+    ok = st.supervisor.stop_camera(camera_id)
+    return {"ok": ok}
+
+
+# --------------------------------------------------------------------------- rules
+@router.get("/rules", response_model=list[EventRule])
+def list_rules() -> list[EventRule]:
+    return get_state().db.list_rules()
+
+
+@router.post("/rules", response_model=EventRule)
+def create_rule(payload: EventRuleBase) -> EventRule:
+    st = get_state()
+    rule = EventRule(**payload.model_dump())
+    st.db.save_rule(rule)
+    st.supervisor.sync()
+    return rule
+
+
+@router.put("/rules/{rule_id}", response_model=EventRule)
+def update_rule(rule_id: str, payload: dict[str, Any]) -> EventRule:
+    st = get_state()
+    rule = st.db.get_rule(rule_id)
+    if rule is None:
+        raise HTTPException(404, "规则不存在")
+    rule = EventRule(**_merge(rule, payload))
+    st.db.save_rule(_touch(rule))
+    st.supervisor.sync()
+    return rule
+
+
+@router.delete("/rules/{rule_id}")
+def delete_rule(rule_id: str) -> dict[str, bool]:
+    st = get_state()
+    if not st.db.delete_rule(rule_id):
+        raise HTTPException(404, "规则不存在")
+    st.supervisor.sync()
+    return {"ok": True}
+
+
+# --------------------------------------------------------------------------- incidents
+@router.get("/incidents", response_model=list[Incident])
+def list_incidents(
+    camera_id: str | None = None,
+    limit: int = Query(default=200, ge=1, le=1000),
+) -> list[Incident]:
+    return get_state().db.list_incidents(camera_id=camera_id, limit=limit)
+
+
+@router.get("/incidents/{incident_id}/frame")
+def incident_frame(incident_id: str) -> FileResponse:
+    st = get_state()
+    item = next((i for i in st.db.list_incidents(limit=1000) if i.id == incident_id), None)
+    if item is None:
+        raise HTTPException(404, "事件不存在")
+    path = Path(item.frame_path or "")
+    if not item.frame_path or not path.exists():
+        raise HTTPException(404, "该事件没有证据图")
+    return FileResponse(path, media_type="image/jpeg")
+
+
+# --------------------------------------------------------------------------- faces (P1)
+class FaceAddIn(BaseModel):
+    """用 base64 传图，避免为了 multipart 再装 python-multipart。"""
+
+    name: str = Field(min_length=1, max_length=32)
+    image_b64: str
+
+
+@router.get("/faces")
+def list_faces() -> dict[str, Any]:
+    st = get_state()
+    people: dict[str, int] = {}
+    if st.face is not None and hasattr(st.face, "list_people"):
+        try:
+            people = st.face.list_people()
+        except Exception:  # noqa: BLE001
+            people = {}
+    if not people:
+        from ..vision.face import list_known_people
+
+        people = list_known_people(st.settings.face_dir)
+    return {
+        "enabled": st.face is not None,
+        "dir": st.settings.face_dir,
+        "threshold": st.settings.face_threshold,
+        "people": people,
+        "backend": type(st.face).__name__ if st.face is not None else None,
+    }
+
+
+@router.post("/faces")
+def add_face(payload: FaceAddIn) -> dict[str, Any]:
+    st = get_state()
+    if st.stub or st.face is None:
+        raise HTTPException(400, "演示模式或未启用人脸比对，无法录入家人")
+    try:
+        import base64
+        import binascii
+
+        import cv2
+        import numpy as np
+
+        raw = payload.image_b64.split(",", 1)[-1]   # 兼容 data:image/jpeg;base64, 前缀
+        try:
+            buf = base64.b64decode(raw, validate=False)
+        except (binascii.Error, ValueError) as exc:
+            raise HTTPException(400, f"图片 base64 解析失败: {exc}") from exc
+        img = cv2.imdecode(np.frombuffer(buf, dtype=np.uint8), cv2.IMREAD_COLOR)
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(400, f"图片解码失败: {exc}") from exc
+    if img is None:
+        raise HTTPException(400, "不是有效图片")
+    if not st.face.add_person(payload.name, img):
+        raise HTTPException(400, "这张照片里没检出人脸，换一张正脸清晰的照片")
+    return {"ok": True, "people": st.face.list_people() if hasattr(st.face, "list_people") else {}}
+
+
+@router.post("/faces/reload")
+def reload_faces() -> dict[str, Any]:
+    st = get_state()
+    if st.face is None or not hasattr(st.face, "reload_gallery"):
+        raise HTTPException(400, "人脸比对未启用")
+    counts = st.face.reload_gallery()
+    return {"ok": True, "people": counts}
+
+
+# --------------------------------------------------------------------------- status / sync
+@router.get("/status")
+def pipeline_status() -> list[dict[str, Any]]:
+    st = get_state()
+    return [s.model_dump() for s in st.supervisor.all_status()]
+
+
+@router.post("/pipeline/sync")
+def pipeline_sync() -> dict[str, Any]:
+    st = get_state()
+    states = st.supervisor.sync()
+    return {"ok": True, "workers": states, "at": time.time()}

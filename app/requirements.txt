@@ -1,0 +1,26 @@
+# camwatch 依赖清单（版本固定，便于复现）
+# 安装：cd app && python3 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt
+
+# --- Web / API ---
+fastapi==0.115.6             # 管理 REST API 与静态页面托管
+uvicorn[standard]==0.34.0    # ASGI 服务器（[standard] 含 httptools/uvloop 等加速与热重载依赖）
+pydantic==2.10.4             # 配置与领域模型校验（模型内禁止以下划线开头声明业务字段）
+
+# --- 视频与视觉 ---
+opencv-python-headless==4.10.0.84  # 拉流/取帧/JPEG 编码，headless 版无 GUI 依赖，适合服务器
+numpy==1.26.4                # 帧数组运算（opencv 与 ultralytics 的公共依赖）
+ultralytics==8.3.70          # YOLO  detector（会额外拉 torch / torchvision，见 README）
+
+# --- VLM 客户端 ---
+httpx==0.28.1                # 调用 OpenAI 兼容 /chat/completions
+
+# --- P1 可选：人脸比对（陌生人初筛）---
+# 不装则 CAMWATCH_FACE_ENABLED 自动失效，陌生人规则退回纯 VLM 判断。
+# 安装：pip install insightface==0.7.3 onnxruntime==1.20.1
+# insightface==0.7.3
+# onnxruntime==1.20.1
+
+# 说明：
+#  - 不需要 MQTT broker；本应用通过 HTTP API + SQLite 自洽运行，事件落库后可在界面查看。
+#  - 若要接 Home Assistant / MQTT，可在 on_incident 回调里扩展（api/deps.py 的 Supervisor 注入点）。
+#  - 姿态模型 yolov8n-pose.pt 由 ultralytics 自动下载，无需单独装包。

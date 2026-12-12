@@ -1,0 +1,85 @@
+"""命令行启动器。
+
+用法：
+    python -m camwatch.cli                      # 读 .env，默认 0.0.0.0:8080
+    python -m camwatch.cli --port 9000 --reload
+    CAMWATCH_STUB=1 python -m camwatch.cli      # 演示模式，无需摄像头与模型
+    python -m camwatch.cli --check              # 只做自检：配置、依赖、数据库
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+
+from .config import Settings
+
+
+def _check(settings: Settings) -> int:
+    """启动前自检：把最容易踩的坑提前报出来，而不是等到运行中报错。"""
+    lines: list[str] = []
+    ok = True
+    stub = os.getenv("CAMWATCH_STUB", "0") == "1"
+    lines.append(f"演示模式(stub): {'是' if stub else '否'}")
+    lines.append(f"数据库: {settings.db_path}")
+    lines.append(f"证据图目录: {settings.evidence_dir}")
+    lines.append(f"媒体基地址: {settings.media_rtsp_base}")
+    lines.append(f"YOLO: {settings.yolo_model} device={settings.yolo_device} conf={settings.yolo_conf}")
+    lines.append(f"VLM: {settings.vlm_model} @ {settings.vlm_base_url}")
+
+    if not stub:
+        try:
+            import cv2  # noqa: F401
+        except ImportError:
+            ok = False
+            lines.append("[缺失] opencv-python-headless：pip install -r requirements.txt")
+        try:
+            import ultralytics  # noqa: F401
+        except ImportError:
+            ok = False
+            lines.append("[缺失] ultralytics：pip install -r requirements.txt")
+        try:
+            import httpx  # noqa: F401
+        except ImportError:
+            ok = False
+            lines.append("[缺失] httpx：pip install -r requirements.txt")
+
+    print("\n".join(lines))
+    return 0 if ok else 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="camwatch", description="家庭监控应用")
+    parser.add_argument("--host", default=None, help="监听地址，默认取 CAMWATCH_HOST")
+    parser.add_argument("--port", type=int, default=None, help="监听端口，默认取 CAMWATCH_PORT")
+    parser.add_argument("--reload", action="store_true", help="代码变更自动重载（开发用）")
+    parser.add_argument("--check", action="store_true", help="只做配置与依赖自检后退出")
+    parser.add_argument("--env-file", default=None, help="指定 .env 路径")
+    args = parser.parse_args(argv)
+
+    settings = Settings.load(args.env_file)
+    if args.check:
+        return _check(settings)
+
+    try:
+        import uvicorn
+    except ImportError:
+        print("未安装 uvicorn：pip install -r requirements.txt", file=sys.stderr)
+        return 1
+
+    host = args.host or settings.host
+    port = args.port or settings.port
+    print(f"camwatch 启动 → http://{host}:{port}  (Ctrl+C 停止)")
+    uvicorn.run(
+        "camwatch.api.main:app",
+        host=host,
+        port=port,
+        reload=args.reload,
+        log_level=settings.log_level.lower(),
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

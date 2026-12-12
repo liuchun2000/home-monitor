@@ -1,0 +1,202 @@
+"""管道总管：把数据库里的配置变成正在跑的 CameraWorker。
+
+职责边界：
+  - 不碰视觉算法，只负责"按配置创建 / 热更新 / 启停"worker。
+  - 配置变化用签名比对发现：摄像头字段或它用到的规则参数一变，就重建该 worker。
+  - 用户手动 start 过的摄像头记在 _desired 里，配置热更新后自动恢复运行。
+
+为什么用"重建"而不是"改参数"：worker 内部有流、线程池、环形缓冲，
+就地改参数容易出现"一半新一半旧"的状态；重建慢一点，但语义干净。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import threading
+from typing import Any, Callable
+
+from ..config import Settings
+from ..db import Database
+from ..models import Camera, CameraStatus, EventRule, Incident, PipelineState
+from ..vision.detector import Detector
+from ..vision.vlm import VlmAnalyzer
+from .sampler import CameraWorker
+
+logger = logging.getLogger(__name__)
+
+
+class Supervisor:
+    def __init__(
+        self,
+        settings: Settings,
+        db: Database,
+        detector: Detector | None,
+        vlm: VlmAnalyzer,
+        *,
+        stream_factory: Callable[[], Any] | None = None,
+        pose: Any = None,
+        face: Any = None,
+        on_incident: Callable[[Incident], None] | None = None,
+    ) -> None:
+        self.settings = settings
+        self.db = db
+        self.detector = detector
+        self.vlm = vlm
+        self.pose = pose
+        self.face = face
+        self.stream_factory = stream_factory
+        self.on_incident = on_incident
+
+        self.workers: dict[str, CameraWorker] = {}
+        self._signatures: dict[str, str] = {}
+        self._desired: set[str] = set()
+        self._lock = threading.RLock()
+
+    # ---------------------------------------------------------------- sync
+    def sync(self, autostart: bool | None = None) -> dict[str, str]:
+        """按数据库当前配置对齐 worker 集合，返回 {camera_id: state}。"""
+        start_all = self.settings.auto_start if autostart is None else autostart
+        with self._lock:
+            cameras = {c.id: c for c in self.db.list_cameras()}
+            rules = {r.id: r for r in self.db.list_rules()}
+
+            for cam in cameras.values():
+                resolved = self._resolve_rules(cam, rules)
+                if not cam.enabled or not resolved:
+                    self._drop(cam.id)
+                    continue
+
+                sig = self._signature(cam, resolved)
+                if self._signatures.get(cam.id) == sig and cam.id in self.workers:
+                    continue
+
+                was_running = cam.id in self._desired
+                self._drop(cam.id)
+                worker = CameraWorker(
+                    cam,
+                    resolved,
+                    self.settings,
+                    self.db,
+                    self.detector,
+                    self.vlm,
+                    stream_factory=self.stream_factory,
+                    pose=self.pose,
+                    face=self.face,
+                    on_incident=self.on_incident,
+                )
+                self.workers[cam.id] = worker
+                self._signatures[cam.id] = sig
+                if start_all or was_running:
+                    self._desired.add(cam.id)
+                    worker.start()
+                logger.info("worker 已创建: %s (rules=%d)", cam.name, len(resolved))
+
+            # 删除已被移除的摄像头
+            for cid in list(self.workers):
+                if cid not in cameras:
+                    self._drop(cid)
+
+            # 停用的摄像头不应留在 _desired 里
+            self._desired &= set(self.workers)
+            return {cid: w.get_status().state.value for cid, w in self.workers.items()}
+
+    def _drop(self, camera_id: str) -> None:
+        w = self.workers.pop(camera_id, None)
+        self._signatures.pop(camera_id, None)
+        if w is not None:
+            w.stop()
+            self.db.set_camera_status(camera_id, PipelineState.STOPPED.value)
+
+    @staticmethod
+    def _resolve_rules(cam: Camera, rules: dict[str, EventRule]) -> list[EventRule]:
+        """展开摄像头启用的规则，并把摄像头级 overrides 应用到规则参数上。"""
+        out: list[EventRule] = []
+        fields = set(EventRule.model_fields)
+        for cr in cam.rules:
+            base = rules.get(cr.rule_id)
+            if base is None or not base.enabled or not cr.enabled:
+                continue
+            clean = {k: v for k, v in (cr.overrides or {}).items() if k in fields}
+            out.append(base.model_copy(update=clean) if clean else base)
+        return out
+
+    @staticmethod
+    def _signature(cam: Camera, rules: list[EventRule]) -> str:
+        payload = {
+            "camera": cam.model_dump(),
+            "rules": sorted((r.model_dump() for r in rules), key=lambda d: d["id"]),
+        }
+        return json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
+
+    # ---------------------------------------------------------------- start / stop
+    def start_camera(self, camera_id: str) -> bool:
+        with self._lock:
+            cam = self.db.get_camera(camera_id)
+            if cam is None:
+                return False
+            rules = {r.id: r for r in self.db.list_rules()}
+            resolved = self._resolve_rules(cam, rules)
+            if not resolved:
+                logger.warning("摄像头 %s 没有可用规则，未启动", camera_id)
+                return False
+            worker = self.workers.get(camera_id)
+            if worker is None or self._signatures.get(camera_id) != self._signature(cam, resolved):
+                self._drop(camera_id)
+                worker = CameraWorker(
+                    cam,
+                    resolved,
+                    self.settings,
+                    self.db,
+                    self.detector,
+                    self.vlm,
+                    stream_factory=self.stream_factory,
+                    pose=self.pose,
+                    face=self.face,
+                    on_incident=self.on_incident,
+                )
+                self.workers[camera_id] = worker
+                self._signatures[camera_id] = self._signature(cam, resolved)
+            self._desired.add(camera_id)
+            worker.start()
+            return True
+
+    def stop_camera(self, camera_id: str) -> bool:
+        with self._lock:
+            self._desired.discard(camera_id)
+            worker = self.workers.get(camera_id)
+            if worker is None:
+                self.db.set_camera_status(camera_id, PipelineState.STOPPED.value)
+                return False
+            worker.stop()
+            return True
+
+    def stop_all(self) -> None:
+        with self._lock:
+            for cid in list(self.workers):
+                self._drop(cid)
+            self._desired.clear()
+
+    # ---------------------------------------------------------------- status
+    def get_status(self, camera_id: str) -> CameraStatus | None:
+        w = self.workers.get(camera_id)
+        return w.get_status() if w else None
+
+    def all_status(self) -> list[CameraStatus]:
+        """运行中的 worker 用实时状态；未启动的摄像头补一条 stopped。"""
+        out: list[CameraStatus] = []
+        with self._lock:
+            for cam in self.db.list_cameras():
+                w = self.workers.get(cam.id)
+                if w is not None:
+                    out.append(w.get_status())
+                else:
+                    out.append(
+                        CameraStatus(
+                            camera_id=cam.id,
+                            camera_name=cam.name,
+                            state=PipelineState.STOPPED,
+                            message="未启动" if cam.enabled else "已停用",
+                        )
+                    )
+        return out

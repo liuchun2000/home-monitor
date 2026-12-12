@@ -1,0 +1,570 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>camwatch · 家庭监控</title>
+<style>
+  :root{
+    --bg:#f6f7f9; --panel:#ffffff; --ink:#16181d; --muted:#6b7280;
+    --line:#e5e7eb; --accent:#2563eb; --accent-soft:#eff6ff;
+    --ok:#16a34a; --warn:#d97706; --bad:#dc2626; --info:#0891b2;
+    --radius:10px;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--ink)}
+  button{font:inherit;cursor:pointer}
+  input,select,textarea{font:inherit;color:inherit}
+  #app{display:grid;grid-template-columns:196px 1fr;min-height:100vh}
+  aside{background:#111827;color:#cbd5e1;padding:18px 12px;position:sticky;top:0;height:100vh}
+  aside h1{color:#fff;font-size:15px;margin:0 0 4px;letter-spacing:.3px}
+  aside .sub{font-size:11px;color:#94a3b8;margin-bottom:18px}
+  nav button{display:block;width:100%;text-align:left;background:none;border:0;color:#cbd5e1;padding:9px 12px;border-radius:8px;margin-bottom:2px}
+  nav button:hover{background:#1f2937;color:#fff}
+  nav button.on{background:var(--accent);color:#fff}
+  main{padding:20px 24px 60px;max-width:1220px}
+  header.top{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:16px}
+  header.top h2{margin:0;font-size:18px}
+  header.top .hint{color:var(--muted);font-size:12px}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:16px;margin-bottom:16px}
+  .card h3{margin:0 0 12px;font-size:14px;font-weight:600}
+  .row{display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end}
+  .field{display:flex;flex-direction:column;gap:4px;min-width:120px}
+  .field label{font-size:11px;color:var(--muted)}
+  .field input,.field select,.field textarea{padding:7px 9px;border:1px solid var(--line);border-radius:8px;background:#fff}
+  .field input:focus,.field select:focus,.field textarea:focus{outline:2px solid var(--accent-soft);border-color:var(--accent)}
+  .btn{border:1px solid var(--line);background:#fff;padding:7px 13px;border-radius:8px}
+  .btn:hover{border-color:#cbd5e1}
+  .btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+  .btn.ghost{background:transparent}
+  .btn.danger{color:var(--bad);border-color:#fecaca}
+  .btn.sm{padding:4px 9px;font-size:12px}
+  table{width:100%;border-collapse:collapse}
+  th,td{text-align:left;padding:9px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+  th{font-size:11px;color:var(--muted);font-weight:600;text-transform:uppercase;letter-spacing:.4px}
+  tr:last-child td{border-bottom:0}
+  .tag{display:inline-block;padding:1px 8px;border-radius:999px;font-size:11px;border:1px solid var(--line);background:#f9fafb;color:var(--muted)}
+  .tag.ok{color:var(--ok);border-color:#bbf7d0;background:#f0fdf4}
+  .tag.bad{color:var(--bad);border-color:#fecaca;background:#fef2f2}
+  .tag.warn{color:var(--warn);border-color:#fed7aa;background:#fffbeb}
+  .tag.info{color:var(--info);border-color:#a5f3fc;background:#ecfeff}
+  .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
+  .muted{color:var(--muted)}
+  .grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px}
+  .empty{color:var(--muted);padding:14px 0;font-size:13px}
+  .modal{position:fixed;inset:0;background:rgba(17,24,39,.45);display:none;align-items:flex-start;justify-content:center;padding:36px 16px;overflow:auto;z-index:50}
+  .modal.on{display:flex}
+  .modal .box{background:#fff;border-radius:12px;width:min(880px,100%);padding:18px 20px}
+  .modal .box h3{margin:0 0 12px}
+  .formgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px 12px}
+  .formgrid .full{grid-column:1/-1}
+  .chk{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--muted)}
+  .adv{border-top:1px dashed var(--line);margin:14px 0 10px;padding-top:10px;font-size:12px;color:var(--muted)}
+  .thumb{width:88px;height:52px;object-fit:cover;border-radius:6px;border:1px solid var(--line);background:#f3f4f6}
+  .toast{position:fixed;right:18px;bottom:18px;background:#111827;color:#fff;padding:9px 14px;border-radius:8px;font-size:13px;opacity:0;transform:translateY(8px);transition:.2s;z-index:80}
+  .toast.on{opacity:1;transform:none}
+  .stat{display:flex;gap:18px;flex-wrap:wrap;font-size:12px;color:var(--muted)}
+  .stat b{color:var(--ink);font-size:13px}
+  code{background:#f3f4f6;padding:1px 5px;border-radius:4px;font-size:12px}
+</style>
+</head>
+<body>
+<div id="app">
+  <aside>
+    <h1>camwatch</h1>
+    <div class="sub">家庭监控 · 动态采样管道</div>
+    <nav id="nav">
+      <button data-view="status" class="on">运行状态</button>
+      <button data-view="spaces">空间管理</button>
+      <button data-view="cameras">摄像头</button>
+      <button data-view="rules">事件规则</button>
+      <button data-view="incidents">事件记录</button>
+      <button data-view="faces">家人库</button>
+    </nav>
+  </aside>
+  <main>
+    <header class="top">
+      <div>
+        <h2 id="viewTitle">运行状态</h2>
+        <div class="hint" id="viewHint"></div>
+      </div>
+      <div class="row">
+        <span class="tag" id="modeTag">…</span>
+        <button class="btn sm" onclick="reloadAll()">刷新</button>
+      </div>
+    </header>
+
+    <!-- 运行状态 -->
+    <section id="view-status">
+      <div class="card">
+        <h3>管道状态 <span class="muted" style="font-weight:400">（每 2 秒自动刷新）</span></h3>
+        <div id="statusBody" class="empty">加载中…</div>
+      </div>
+    </section>
+
+    <!-- 空间 -->
+    <section id="view-spaces" hidden>
+      <div class="card">
+        <h3>新增空间</h3>
+        <div class="row">
+          <div class="field"><label>名称</label><input id="spaceName" placeholder="如：客厅大门" /></div>
+          <div class="field" style="flex:1"><label>说明</label><input id="spaceDesc" placeholder="可选" /></div>
+          <button class="btn primary" onclick="createSpace()">新增</button>
+        </div>
+      </div>
+      <div class="card">
+        <h3>空间列表</h3>
+        <div id="spaceBody" class="empty">加载中…</div>
+      </div>
+    </section>
+
+    <!-- 摄像头 -->
+    <section id="view-cameras" hidden>
+      <div class="card">
+        <h3>新增摄像头</h3>
+        <div class="formgrid">
+          <div class="field"><label>名称</label><input id="camName" placeholder="如：客厅-北" /></div>
+          <div class="field"><label>所属空间</label><select id="camSpace"></select></div>
+          <div class="field"><label>来源类型</label>
+            <select id="camType">
+              <option value="direct">direct（摄像头自带 RTSP）</option>
+              <option value="mediamtx">mediamtx（推流中转）</option>
+              <option value="file">file（本地视频）</option>
+              <option value="device">device（/dev/videoN）</option>
+            </select>
+          </div>
+          <div class="field"><label>拉流地址 pull_url</label><input id="camUrl" placeholder="rtsp://192.168.1.10:554/stream1" /></div>
+          <div class="field"><label>推流路径 ingest_path</label><input id="camIngest" placeholder="cam_front_door（mediamtx 用）" /></div>
+          <div class="field full"><label>启用的事件规则</label><div id="camRules" class="row" style="gap:14px"></div></div>
+        </div>
+        <div class="row" style="margin-top:12px"><button class="btn primary" onclick="createCamera()">新增摄像头</button></div>
+      </div>
+      <div class="card">
+        <h3>摄像头列表</h3>
+        <div id="camBody" class="empty">加载中…</div>
+      </div>
+    </section>
+
+    <!-- 规则 -->
+    <section id="view-rules" hidden>
+      <div class="card">
+        <h3>事件规则 <span class="muted" style="font-weight:400">（改完保存即热更新管道）</span></h3>
+        <div id="ruleBody" class="empty">加载中…</div>
+      </div>
+    </section>
+
+    <!-- 事件 -->
+    <section id="view-incidents" hidden>
+      <div class="card">
+        <h3>事件记录 <span class="muted" style="font-weight:400">（最近 200 条）</span></h3>
+        <div class="row" style="margin-bottom:10px">
+          <div class="field"><label>筛选摄像头</label><select id="incCam" onchange="loadIncidents()"><option value="">全部</option></select></div>
+        </div>
+        <div id="incBody" class="empty">加载中…</div>
+      </div>
+    </section>
+
+    <!-- 家人库 -->
+    <section id="view-faces" hidden>
+      <div class="card">
+        <h3>家人库（陌生人判定依据）</h3>
+        <div class="hint muted" style="margin-bottom:10px">
+          每张照片只用人脸向量，不保存原始画面用于比对；照片按姓名存到
+          <code id="faceDir">data/known_faces</code>。
+        </div>
+        <div class="grid2" id="faceBody"></div>
+      </div>
+      <div class="card">
+        <h3>录入家人</h3>
+        <div class="row">
+          <div class="field"><label>姓名</label><input id="faceName" placeholder="如：爸爸" /></div>
+          <div class="field"><label>正脸照片</label><input id="faceFile" type="file" accept="image/*" /></div>
+          <button class="btn primary" onclick="uploadFace()">上传并提取人脸</button>
+          <button class="btn" onclick="reloadFaces()">重建索引</button>
+        </div>
+        <div class="muted" style="margin-top:8px;font-size:12px">
+          建议每人 3～5 张：正脸、侧脸、不同光线。照片太小或糊会被拒。
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<!-- 规则编辑弹窗 -->
+<div class="modal" id="ruleModal">
+  <div class="box">
+    <h3 id="ruleModalTitle">编辑规则</h3>
+    <div class="formgrid" id="ruleForm"></div>
+    <div class="row" style="margin-top:16px;justify-content:flex-end">
+      <button class="btn" onclick="closeRuleModal()">取消</button>
+      <button class="btn primary" onclick="saveRule()">保存</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const S = { spaces: [], cameras: [], rules: [], status: [], incidents: [], faces: null, view: 'status', editing: null, timer: null, stub: false };
+
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+function toast(msg, bad) {
+  const t = $('toast');
+  t.textContent = msg;
+  t.style.background = bad ? '#b91c1c' : '#111827';
+  t.classList.add('on');
+  clearTimeout(t._h);
+  t._h = setTimeout(() => t.classList.remove('on'), 2600);
+}
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, { headers: { 'Content-Type': 'application/json' }, ...opts });
+  if (!res.ok) {
+    let detail = res.statusText;
+    try { const j = await res.json(); detail = j.detail || JSON.stringify(j); } catch (e) {}
+    throw new Error(detail);
+  }
+  return res.status === 204 ? null : res.json();
+}
+
+/* ---------------- routing ---------------- */
+const TITLES = {
+  status: ['运行状态', '每个摄像头一条管道：巡检 5s/帧 → 命中关联物切到加密采样 → 送 VLM 判定'],
+  spaces: ['空间管理', '按家里的物理区域划分，摄像头绑定到空间'],
+  cameras: ['摄像头', '拉流地址 + 启用哪些事件规则；保存后管道自动热更新'],
+  rules: ['事件规则', '两阶段采样周期、关联物、P1 姿态/人脸初筛都在这里调'],
+  incidents: ['事件记录', 'VLM 判定命中后落库；证据图为窗口中间帧'],
+  faces: ['家人库', '人脸比对是陌生人判定的确定性依据，VLM 只做辅助描述']
+};
+
+document.querySelectorAll('#nav button').forEach(btn => {
+  btn.onclick = () => {
+    document.querySelectorAll('#nav button').forEach(b => b.classList.toggle('on', b === btn));
+    S.view = btn.dataset.view;
+    document.querySelectorAll('main section').forEach(s => s.hidden = (s.id !== 'view-' + S.view));
+    const [t, h] = TITLES[S.view];
+    $('viewTitle').textContent = t;
+    $('viewHint').textContent = h;
+    loadView();
+  };
+});
+
+function loadView() {
+  clearInterval(S.timer);
+  if (S.view === 'status') { loadStatus(); S.timer = setInterval(loadStatus, 2000); }
+  if (S.view === 'incidents') { loadIncidents(); S.timer = setInterval(loadIncidents, 5000); }
+  if (S.view === 'cameras') loadCameras();
+  if (S.view === 'rules') loadRules();
+  if (S.view === 'spaces') loadSpaces();
+  if (S.view === 'faces') loadFaces();
+}
+
+/* ---------------- status ---------------- */
+const STATE_TAG = { idle: ['ok', '巡检中'], triggered: ['warn', '加密采样'], vlm: ['info', 'VLM 判定'], cooldown: ['', '冷却'], connecting: ['info', '连接中'], stopped: ['', '已停止'], error: ['bad', '错误'] };
+
+async function loadStatus() {
+  try {
+    S.status = await api('/api/status');
+    S.cameras = await api('/api/cameras');
+  } catch (e) { $('statusBody').textContent = '读取失败: ' + e.message; return; }
+  const camName = Object.fromEntries(S.cameras.map(c => [c.id, c.name]));
+  if (!S.status.length) { $('statusBody').className = 'empty'; $('statusBody').textContent = '还没有摄像头。先到「摄像头」页新增一个。'; return; }
+  $('statusBody').className = '';
+  $('statusBody').innerHTML = `<table><thead><tr>
+      <th>摄像头</th><th>状态</th><th>当前规则 / 消息</th><th>采样</th><th>预取</th><th>YOLO 命中</th><th>VLM</th><th>事件</th><th></th>
+    </tr></thead><tbody>${S.status.map(s => {
+      const [cls, label] = STATE_TAG[s.state] || ['', s.state];
+      return `<tr>
+        <td><b>${esc(camName[s.camera_id] || s.camera_name || s.camera_id)}</b></td>
+        <td><span class="tag ${cls}">${label}</span></td>
+        <td><div class="mono">${esc(s.active_rule || '—')}</div><div class="muted" style="font-size:12px">${esc(s.message || '')}</div>
+            ${s.last_error ? `<div style="color:var(--bad);font-size:12px">${esc(s.last_error)}</div>` : ''}</td>
+        <td class="mono">${s.samples_total}</td><td class="mono" title="P1-3 后台预取小图帧数">${s.prefetch_frames ?? 0}</td><td class="mono">${s.yolo_hits}</td>
+        <td class="mono">${s.vlm_calls}</td><td class="mono">${s.incidents}</td>
+        <td style="white-space:nowrap">
+          <button class="btn sm" onclick="camAction('${s.camera_id}','start')">启动</button>
+          <button class="btn sm" onclick="camAction('${s.camera_id}','stop')">停止</button>
+        </td></tr>`;
+    }).join('')}</tbody></table>`;
+}
+
+async function camAction(id, action) {
+  try { await api(`/api/cameras/${id}/${action}`, { method: 'POST' }); toast(action === 'start' ? '已启动' : '已停止'); loadStatus(); }
+  catch (e) { toast(e.message, true); }
+}
+
+/* ---------------- spaces ---------------- */
+async function loadSpaces() {
+  S.spaces = await api('/api/spaces');
+  fillSpaceSelect();
+  $('spaceBody').className = S.spaces.length ? '' : 'empty';
+  if (!S.spaces.length) { $('spaceBody').textContent = '还没有空间。家用的典型划分：大门、客厅、走廊/楼梯、阳台、卧室、卫生间。'; return; }
+  const count = Object.fromEntries(S.cameras.map(c => [c.space_id, (Object.fromEntries(S.cameras.map(x => [x.space_id, 0]))[c.space_id] || 0)]));
+  $('spaceBody').innerHTML = `<table><thead><tr><th>名称</th><th>说明</th><th>摄像头</th><th>创建时间</th><th></th></tr></thead><tbody>
+    ${S.spaces.map(sp => {
+      const n = S.cameras.filter(c => c.space_id === sp.id).length;
+      return `<tr><td><b>${esc(sp.name)}</b></td><td class="muted">${esc(sp.description || '—')}</td>
+        <td class="mono">${n}</td><td class="mono muted">${esc((sp.created_at || '').slice(0, 19).replace('T', ' '))}</td>
+        <td><button class="btn sm danger" onclick="delSpace('${sp.id}')">删除</button></td></tr>`;
+    }).join('')}</tbody></table>`;
+}
+
+function fillSpaceSelect() {
+  $('camSpace').innerHTML = S.spaces.map(s => `<option value="${s.id}">${esc(s.name)}</option>`).join('');
+  const inc = $('incCam');
+  const cur = inc.value;
+  inc.innerHTML = '<option value="">全部</option>' + S.cameras.map(c => `<option value="${c.id}">${esc(c.name)}</option>`).join('');
+  inc.value = cur;
+}
+
+async function createSpace() {
+  const name = $('spaceName').value.trim();
+  if (!name) return toast('填个空间名', true);
+  try {
+    await api('/api/spaces', { method: 'POST', body: JSON.stringify({ name, description: $('spaceDesc').value.trim() }) });
+    $('spaceName').value = ''; $('spaceDesc').value = '';
+    toast('已新增'); loadSpaces();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function delSpace(id) {
+  if (!confirm('删除该空间？绑定到它的摄像头需要另行处理。')) return;
+  try { await api(`/api/spaces/${id}`, { method: 'DELETE' }); toast('已删除'); loadSpaces(); }
+  catch (e) { toast(e.message, true); }
+}
+
+/* ---------------- cameras ---------------- */
+async function loadCameras() {
+  [S.cameras, S.spaces, S.rules] = await Promise.all([api('/api/cameras'), api('/api/spaces'), api('/api/rules')]);
+  fillSpaceSelect();
+  $('camRules').innerHTML = S.rules.map(r =>
+    `<label class="chk"><input type="checkbox" value="${r.id}" ${['fall','stranger','pet_appear','window_open','water_leak'].includes(r.id) ? 'checked' : ''}/> ${esc(r.name)}</label>`
+  ).join('') || '<span class="muted">先创建规则</span>';
+
+  const spaceName = Object.fromEntries(S.spaces.map(s => [s.id, s.name]));
+  const ruleName = Object.fromEntries(S.rules.map(r => [r.id, r.name]));
+  $('camBody').className = S.cameras.length ? '' : 'empty';
+  if (!S.cameras.length) { $('camBody').textContent = '还没有摄像头。'; return; }
+  $('camBody').innerHTML = `<table><thead><tr><th>名称</th><th>空间</th><th>来源</th><th>拉流地址</th><th>规则</th><th></th></tr></thead><tbody>
+    ${S.cameras.map(c => `<tr>
+      <td><b>${esc(c.name)}</b><div class="muted" style="font-size:11px">${c.enabled ? '启用' : '停用'}</div></td>
+      <td>${esc(spaceName[c.space_id] || '—')}</td>
+      <td><span class="tag">${esc(c.source_type)}</span></td>
+      <td class="mono" style="max-width:280px;word-break:break-all">${esc(c.pull_url || '—')}</td>
+      <td>${(c.rules || []).map(r => `<span class="tag">${esc(ruleName[r.rule_id] || r.rule_id)}</span>`).join(' ') || '<span class="muted">无</span>'}</td>
+      <td style="white-space:nowrap">
+        <button class="btn sm" onclick="probeCam('${c.id}')">测试流</button>
+        <button class="btn sm" onclick="toggleCam('${c.id}', ${!c.enabled})">${c.enabled ? '停用' : '启用'}</button>
+        <button class="btn sm danger" onclick="delCam('${c.id}')">删除</button>
+      </td></tr>`).join('')}</tbody></table>`;
+}
+
+async function createCamera() {
+  const name = $('camName').value.trim();
+  const space_id = $('camSpace').value;
+  if (!name) return toast('填个摄像头名', true);
+  if (!space_id) return toast('先建一个空间', true);
+  const rules = [...$('camRules').querySelectorAll('input:checked')].map(i => ({ rule_id: i.value, enabled: true, overrides: {} }));
+  const payload = {
+    name, space_id,
+    source_type: $('camType').value,
+    pull_url: $('camUrl').value.trim(),
+    ingest_path: $('camIngest').value.trim(),
+    enabled: true, rules,
+  };
+  try {
+    await api('/api/cameras', { method: 'POST', body: JSON.stringify(payload) });
+    $('camName').value = ''; $('camUrl').value = ''; $('camIngest').value = '';
+    toast('已新增，管道即将启动'); loadCameras();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function probeCam(id) {
+  toast('正在打开流…');
+  try {
+    const r = await api(`/api/cameras/${id}/probe`, { method: 'POST' });
+    toast(r.ok ? `连接正常 ${r.width}×${r.height} @${r.fps.toFixed(1)}fps` : `失败：${r.message}`, !r.ok);
+  } catch (e) { toast(e.message, true); }
+}
+
+async function toggleCam(id, enabled) {
+  try { await api(`/api/cameras/${id}`, { method: 'PUT', body: JSON.stringify({ enabled }) }); toast(enabled ? '已启用' : '已停用'); loadCameras(); }
+  catch (e) { toast(e.message, true); }
+}
+
+async function delCam(id) {
+  if (!confirm('删除该摄像头及其运行中的管道？')) return;
+  try { await api(`/api/cameras/${id}`, { method: 'DELETE' }); toast('已删除'); loadCameras(); }
+  catch (e) { toast(e.message, true); }
+}
+
+/* ---------------- rules ---------------- */
+async function loadRules() {
+  S.rules = await api('/api/rules');
+  $('ruleBody').className = '';
+  $('ruleBody').innerHTML = `<table><thead><tr>
+      <th>规则</th><th>触发</th><th>巡检 / 加密</th><th>窗口</th><th>P1 初筛</th><th>阈值</th><th></th>
+    </tr></thead><tbody>${S.rules.map(r => `<tr>
+      <td><b>${esc(r.name)}</b><div class="muted" style="font-size:11px">${esc(r.id)} · ${esc(r.severity)}</div></td>
+      <td><span class="tag">${r.trigger_mode}</span><div class="mono muted" style="font-size:11px">${(r.trigger_classes || []).join(',') || '定时'}</div></td>
+      <td class="mono">${r.idle_interval_s}s / ${r.active_interval_s}s</td>
+      <td class="mono">${r.window_s}s · ${r.vlm_max_frames}帧</td>
+      <td>${r.use_pose ? '<span class="tag info">姿态</span>' : ''}${r.use_face ? '<span class="tag info">人脸</span>' : ''}${!r.use_pose && !r.use_face ? '<span class="muted">—</span>' : ''}</td>
+      <td class="mono">${r.confidence_threshold}</td>
+      <td style="white-space:nowrap">
+        <button class="btn sm" onclick="editRule('${r.id}')">编辑</button>
+        <button class="btn sm danger" onclick="delRule('${r.id}')">删除</button>
+      </td></tr>`).join('')}</tbody></table>
+    <div class="row" style="margin-top:14px"><button class="btn" onclick="newRule()">+ 新建规则</button></div>`;
+}
+
+const RULE_FIELDS = [
+  ['name', '名称', 'text'], ['description', '说明', 'text'],
+  ['trigger_mode', '触发方式', 'select:object,schedule'],
+  ['trigger_classes', '关联物(逗号分隔)', 'csv'],
+  ['object_min_confidence', '关联物最低置信度', 'number'],
+  ['idle_interval_s', '巡检周期(s)', 'number'], ['active_interval_s', '触发后周期(s)', 'number'],
+  ['pre_buffer_s', '触发前缓冲(s)', 'number'], ['window_s', '窗口时长(s)', 'number'],
+  ['vlm_max_frames', '送 VLM 帧数', 'number'],
+  ['confidence_threshold', 'VLM 置信阈值', 'number'], ['cooldown_s', '冷却(s)', 'number'],
+  ['severity', '级别', 'select:info,low,medium,high,critical'],
+  ['use_pose', '启用姿态初筛', 'bool'], ['pose_fall_threshold', '倒地分阈值', 'number'], ['pose_confirm_s', '持续确认(s)', 'number'],
+  ['use_face', '启用人脸初筛', 'bool'], ['face_threshold', '人脸相似度阈值', 'number'],
+  ['verdict_key', '判定字段', 'text'], ['save_evidence', '保存证据图', 'bool'],
+  ['vlm_prompt', 'VLM 提示词', 'textarea'],
+];
+
+function fieldHtml(f, v) {
+  const [key, label, kind] = f;
+  const id = 'rf_' + key;
+  if (kind === 'bool') return `<div class="field"><label>${label}</label><label class="chk"><input id="${id}" type="checkbox" ${v ? 'checked' : ''}/> 开启</label></div>`;
+  if (kind === 'textarea') return `<div class="field full"><label>${label}</label><textarea id="${id}" rows="5">${esc(v || '')}</textarea></div>`;
+  if (kind.startsWith('select:')) {
+    const opts = kind.slice(7).split(',');
+    return `<div class="field"><label>${label}</label><select id="${id}">${opts.map(o => `<option value="${o}" ${v === o ? 'selected' : ''}>${o}</option>`).join('')}</select></div>`;
+  }
+  if (kind === 'csv') return `<div class="field"><label>${label}</label><input id="${id}" value="${esc((v || []).join(','))}" /></div>`;
+  const step = kind === 'number' ? 'step="0.01"' : '';
+  return `<div class="field"><label>${label}</label><input id="${id}" type="${kind === 'number' ? 'number' : 'text'}" ${step} value="${esc(v ?? '')}" /></div>`;
+}
+
+function editRule(id) {
+  const r = S.rules.find(x => x.id === id);
+  if (!r) return;
+  S.editing = { mode: 'edit', id };
+  $('ruleModalTitle').textContent = '编辑规则 · ' + r.name;
+  $('ruleForm').innerHTML = RULE_FIELDS.map(f => fieldHtml(f, r[f[0]])).join('');
+  $('ruleModal').classList.add('on');
+}
+
+function newRule() {
+  const blank = { name: '新规则', trigger_mode: 'object', trigger_classes: ['person'], idle_interval_s: 5, active_interval_s: 0.3,
+    pre_buffer_s: 1, window_s: 3, vlm_max_frames: 6, confidence_threshold: 0.6, cooldown_s: 10, severity: 'medium',
+    use_pose: false, pose_fall_threshold: 0.6, pose_confirm_s: 1.5, use_face: false, face_threshold: 0.45,
+    verdict_key: 'is_event', save_evidence: true, vlm_prompt: '' };
+  S.editing = { mode: 'new' };
+  $('ruleModalTitle').textContent = '新建规则';
+  $('ruleForm').innerHTML = RULE_FIELDS.map(f => fieldHtml(f, blank[f[0]])).join('');
+  $('ruleModal').classList.add('on');
+}
+
+function closeRuleModal() { $('ruleModal').classList.remove('on'); S.editing = null; }
+
+async function saveRule() {
+  const payload = {};
+  for (const [key, , kind] of RULE_FIELDS) {
+    const el = $('rf_' + key);
+    if (!el) continue;
+    if (kind === 'bool') payload[key] = el.checked;
+    else if (kind === 'csv') payload[key] = el.value.split(',').map(s => s.trim()).filter(Boolean);
+    else if (kind === 'number') payload[key] = Number(el.value);
+    else payload[key] = el.value;
+  }
+  try {
+    if (S.editing.mode === 'new') await api('/api/rules', { method: 'POST', body: JSON.stringify(payload) });
+    else await api(`/api/rules/${S.editing.id}`, { method: 'PUT', body: JSON.stringify(payload) });
+    closeRuleModal(); toast('已保存，管道已热更新'); loadRules();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function delRule(id) {
+  if (!confirm('删除该规则？引用它的摄像头会失去对应事件。')) return;
+  try { await api(`/api/rules/${id}`, { method: 'DELETE' }); toast('已删除'); loadRules(); }
+  catch (e) { toast(e.message, true); }
+}
+
+/* ---------------- incidents ---------------- */
+async function loadIncidents() {
+  const camId = $('incCam').value;
+  const q = camId ? `?camera_id=${camId}&limit=200` : '?limit=200';
+  const [items, cams] = await Promise.all([api('/api/incidents' + q), api('/api/cameras')]);
+  S.incidents = items;
+  const camName = Object.fromEntries(cams.map(c => [c.id, c.name]));
+  $('incBody').className = items.length ? '' : 'empty';
+  if (!items.length) { $('incBody').textContent = '暂无事件。演示模式下等十几秒就会出现。'; return; }
+  $('incBody').innerHTML = `<table><thead><tr><th>时间</th><th>摄像头</th><th>类型</th><th>标题 / 依据</th><th>置信度</th><th>证据</th></tr></thead><tbody>
+    ${items.map(i => {
+      const gates = i.evidence && i.evidence.gates ? Object.keys(i.evidence.gates).join('+') : '';
+      return `<tr>
+        <td class="mono">${esc((i.ts || '').slice(0, 19).replace('T', ' '))}</td>
+        <td>${esc(camName[i.camera_id] || i.camera_id)}</td>
+        <td><span class="tag ${i.severity === 'critical' ? 'bad' : i.severity === 'high' ? 'warn' : ''}">${esc(i.incident_type)}</span>${gates ? `<div class="muted" style="font-size:11px">初筛: ${esc(gates)}</div>` : ''}</td>
+        <td><b>${esc(i.title)}</b><div class="muted" style="font-size:12px">${esc(i.detail || '')}</div></td>
+        <td class="mono">${i.evidence && i.evidence.confidence != null ? Number(i.evidence.confidence).toFixed(2) : '—'}</td>
+        <td>${i.frame_path ? `<img class="thumb" src="/api/incidents/${i.id}/frame" alt="证据" onerror="this.style.display='none'"/>` : '<span class="muted">—</span>'}</td>
+      </tr>`;
+    }).join('')}</tbody></table>`;
+}
+
+/* ---------------- faces ---------------- */
+async function loadFaces() {
+  S.faces = await api('/api/faces');
+  $('faceDir').textContent = S.faces.dir;
+  const people = Object.entries(S.faces.people || {});
+  $('faceBody').innerHTML = people.length
+    ? people.map(([n, c]) => `<div class="card" style="margin:0"><b>${esc(n)}</b><div class="muted" style="font-size:12px">${c} 张有效人脸</div></div>`).join('')
+    : `<div class="empty">家人库为空。空的家人库不会触发陌生人告警（宁可放过，也不误报）。</div>`;
+  if (!S.faces.enabled) $('faceBody').innerHTML += `<div class="empty" style="color:var(--warn)">当前未启用人脸比对（CAMWATCH_FACE_ENABLED=0 或演示模式）。</div>`;
+}
+
+async function uploadFace() {
+  const name = $('faceName').value.trim();
+  const file = $('faceFile').files[0];
+  if (!name || !file) return toast('填姓名并选择照片', true);
+  const b64 = await new Promise((res, rej) => {
+    const fr = new FileReader();
+    fr.onload = () => res(fr.result);
+    fr.onerror = rej;
+    fr.readAsDataURL(file);
+  });
+  try {
+    await api('/api/faces', { method: 'POST', body: JSON.stringify({ name, image_b64: b64 }) });
+    $('faceName').value = ''; $('faceFile').value = '';
+    toast('已录入'); loadFaces();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function reloadFaces() {
+  try { const r = await api('/api/faces/reload', { method: 'POST' }); toast('已重建：' + Object.keys(r.people || {}).length + ' 人'); loadFaces(); }
+  catch (e) { toast(e.message, true); }
+}
+
+/* ---------------- boot ---------------- */
+async function reloadAll() {
+  try {
+    const h = await api('/api/health');
+    S.stub = h.stub;
+    $('modeTag').className = 'tag ' + (h.stub ? 'warn' : 'ok');
+    $('modeTag').textContent = h.stub ? '演示模式 (stub)' : '真实模式';
+  } catch (e) { $('modeTag').textContent = '后端未就绪'; }
+  [S.spaces, S.cameras, S.rules] = await Promise.all([api('/api/spaces'), api('/api/cameras'), api('/api/rules')]);
+  fillSpaceSelect();
+  loadView();
+}
+
+reloadAll();
+</script>
+</body>
+</html>

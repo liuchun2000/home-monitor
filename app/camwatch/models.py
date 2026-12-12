@@ -1,0 +1,179 @@
+"""领域模型。
+
+设计要点：
+- EventRule 是"业务事件"的全部可配置参数，尤其两阶段采样周期与时序窗口。
+- Camera 绑定一个 Space，并通过 rules 声明该摄像头启用哪些事件规则（可带参数覆盖）。
+- 运行时状态单独建模，不入库语义，供管理页实时展示。
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, timezone
+from enum import Enum
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+
+# --------------------------------------------------------------------------- helpers
+def new_id() -> str:
+    return uuid.uuid4().hex[:12]
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+DEFAULT_VLM_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "is_event": {"type": "boolean", "description": "画面中是否正在发生该事件"},
+        "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+        "reason": {"type": "string", "description": "判断依据，简短"},
+        "description": {"type": "string", "description": "画面内容客观描述"},
+    },
+    "required": ["is_event", "confidence", "reason"],
+}
+
+DEFAULT_PROMPT = (
+    "你是家庭安全监控分析助手。下面按时间顺序给出一组来自同一摄像头的连续画面。"
+    "请判断画面中是否正在发生目标事件，只依据可见事实，不要臆测。"
+    "严格按指定 JSON schema 输出，不要输出多余文字。"
+)
+
+
+# --------------------------------------------------------------------------- enums
+class TriggerMode(str, Enum):
+    OBJECT = "object"        # YOLO 命中关联物后才加密采样并送 VLM
+    SCHEDULE = "schedule"    # 无关联物的事件(如窗户)，纯定时快照送 VLM
+
+
+class PipelineState(str, Enum):
+    STOPPED = "stopped"
+    CONNECTING = "connecting"
+    IDLE = "idle"            # 巡检采样
+    TRIGGERED = "triggered"  # 命中关联物，加密采样中
+    VLM = "vlm"              # 正在请求 VLM
+    COOLDOWN = "cooldown"    # 判定后冷却
+    ERROR = "error"
+
+
+# --------------------------------------------------------------------------- space
+class SpaceBase(BaseModel):
+    name: str
+    description: str = ""
+
+
+class Space(SpaceBase):
+    id: str = Field(default_factory=new_id)
+    created_at: str = Field(default_factory=now_iso)
+    updated_at: str = Field(default_factory=now_iso)
+
+
+# --------------------------------------------------------------------------- event rule
+class EventRuleBase(BaseModel):
+    name: str
+    description: str = ""
+    enabled: bool = True
+
+    # 触发方式
+    trigger_mode: TriggerMode = TriggerMode.OBJECT
+    trigger_classes: list[str] = Field(default_factory=list)   # YOLO 关联物, e.g. ["person"]
+    object_min_confidence: float = 0.35                        # YOLO 关联物最低置信度
+
+    # 两阶段采样（核心）
+    idle_interval_s: float = 5.0        # 巡检期：未命中关联物时，每 N 秒取一帧
+    active_interval_s: float = 0.3      # 触发期：命中后，每 N 秒取一帧（加密）
+    pre_buffer_s: float = 1.0           # 取数窗口包含触发前 N 秒的帧
+    window_s: float = 3.0               # 触发后继续采样 N 秒，构成送 VLM 的时序窗口
+    vlm_max_frames: int = 6             # 窗口里最多取 N 帧送 VLM（均匀抽样）
+
+    # VLM 判定
+    vlm_prompt: str = DEFAULT_PROMPT
+    vlm_schema: dict[str, Any] = Field(default_factory=lambda: dict(DEFAULT_VLM_SCHEMA))
+    verdict_key: str = "is_event"       # VLM JSON 中判定事件的字段
+    verdict_value: Any = True           # 该字段等于此值视为事件命中
+    confidence_key: str = "confidence"
+    confidence_threshold: float = 0.6   # VLM 置信度阈值
+
+    cooldown_s: float = 10.0            # 一次判定后的冷却，防重复
+    severity: str = "high"              # info/low/medium/high/critical
+    save_evidence: bool = True          # 是否把窗口关键帧存为证据图
+
+    # ---- P1 确定性初筛（默认关闭，保持与既有规则兼容）----
+    # 摔倒：用姿态几何判断"有没有倒地"，确认后才加密采样送 VLM，
+    #       避免"看到人就把 VLM 叫起来"导致的延迟与误报。
+    use_pose: bool = False
+    pose_fall_threshold: float = 0.6    # 单帧倒地分阈值（0~1）
+    pose_confirm_s: float = 1.5         # 连续倒地多少秒才算确认，过滤走过/坐下的一两帧
+
+    # 陌生人：用人脸库比对把"家人"先排除掉，只把确认非家人的画面送 VLM。
+    use_face: bool = False
+    face_threshold: float = 0.45        # 余弦相似度阈值，低于此值视为陌生人
+
+
+class EventRule(EventRuleBase):
+    id: str = Field(default_factory=new_id)
+    created_at: str = Field(default_factory=now_iso)
+    updated_at: str = Field(default_factory=now_iso)
+
+
+# --------------------------------------------------------------------------- camera
+class CameraRule(BaseModel):
+    """摄像头启用的规则，可对该摄像头覆盖规则参数。"""
+    rule_id: str
+    enabled: bool = True
+    overrides: dict[str, Any] = Field(default_factory=dict)
+
+
+class CameraBase(BaseModel):
+    space_id: str
+    name: str
+    pull_url: str = ""          # 应用拉流地址：mediamtx 的 rtsp://... 或外部流/文件/设备
+    ingest_path: str = ""       # 推流路径提示，如 cam1（摄像头应推到 mediamtx/<ingest_path>）
+    source_type: str = "mediamtx"  # mediamtx / direct / file / device（仅用于界面提示）
+    enabled: bool = True
+    rules: list[CameraRule] = Field(default_factory=list)
+
+
+class Camera(CameraBase):
+    id: str = Field(default_factory=new_id)
+    status: str = PipelineState.STOPPED.value
+    created_at: str = Field(default_factory=now_iso)
+    updated_at: str = Field(default_factory=now_iso)
+
+
+# --------------------------------------------------------------------------- incident
+class IncidentBase(BaseModel):
+    camera_id: str
+    space_id: str = ""
+    rule_id: str
+    incident_type: str
+    severity: str
+    title: str
+    detail: str = ""
+    evidence: dict[str, Any] = Field(default_factory=dict)
+    frame_path: str = ""
+    ts: str = Field(default_factory=now_iso)
+
+
+class Incident(IncidentBase):
+    id: str = Field(default_factory=new_id)
+
+
+# --------------------------------------------------------------------------- runtime status
+class CameraStatus(BaseModel):
+    camera_id: str
+    camera_name: str = ""
+    state: PipelineState = PipelineState.STOPPED
+    active_rule: str = ""
+    message: str = ""
+    samples_total: int = 0
+    yolo_hits: int = 0
+    prefetch_frames: int = 0     # P1-3：后台预取的小图帧数（不含 YOLO 采样帧）
+    vlm_calls: int = 0
+    incidents: int = 0
+    last_sample_ts: float = 0.0
+    last_error: str = ""
+    updated_at: float = 0.0

@@ -1,0 +1,114 @@
+"""HTTP 冒烟自测：空间/摄像头/规则 CRUD、状态、事件、家人库、页面。
+
+运行：
+    cd app && CAMWATCH_STUB=1 python tests/test_api.py
+说明：用 TestClient 直接驱动 FastAPI，不需要 uvicorn、不需要真实摄像头。
+      stub 模式下一路摄像头会在几秒内跑出事件，用来验证"配置 → 管道 → 落库"确实通了。
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+os.environ["CAMWATCH_STUB"] = "1"
+
+from fastapi.testclient import TestClient      # noqa: E402
+
+from camwatch.api.deps import build_state, set_state   # noqa: E402
+from camwatch.api.main import create_app               # noqa: E402
+from camwatch.config import Settings                   # noqa: E402
+
+passed: list[str] = []
+
+
+def main() -> None:
+    tmp = Path(tempfile.mkdtemp(prefix="camwatch-api-"))
+    settings = Settings(
+        db_path=str(tmp / "api.db"),
+        evidence_dir=str(tmp / "ev"),
+        face_dir=str(tmp / "faces"),
+        auto_start=True,
+    )
+    state = build_state(settings)
+    set_state(state)
+    app = create_app(settings)
+    client = TestClient(app)
+
+    # --- 页面与健康检查
+    r = client.get("/")
+    assert r.status_code == 200 and "camwatch" in r.text, "管理页面应可打开"
+    h = client.get("/api/health").json()
+    assert h["stub"] is True, "应为演示模式"
+    assert h["pose"] and h["face"], "演示模式应注入姿态与人脸 stub"
+
+    # --- 空间 / 摄像头 / 规则
+    space = client.post("/api/spaces", json={"name": "客厅大门", "description": "入户"}).json()
+    rules = client.get("/api/rules").json()
+    assert len(rules) >= 5, f"应预置 5 类规则，实际 {len(rules)}"
+    assert any(r["use_pose"] for r in rules), "摔倒规则应启用姿态初筛"
+    assert any(r["use_face"] for r in rules), "陌生人规则应启用人脸初筛"
+
+    cam = client.post(
+        "/api/cameras",
+        json={
+            "space_id": space["id"],
+            "name": "大门",
+            "source_type": "mediamtx",
+            "ingest_path": "cam_front_door",
+            "rules": [{"rule_id": "fall", "enabled": True, "overrides": {"idle_interval_s": 0.1}}],
+        },
+    ).json()
+    assert cam["pull_url"].endswith("cam_front_door"), "mediamtx 应自动拼出拉流地址"
+
+    # 参数覆盖生效：摄像头级把巡检周期压到 0.1s
+    st = client.get("/api/status").json()
+    assert st and st[0]["camera_id"] == cam["id"]
+
+    probe = client.post(f"/api/cameras/{cam['id']}/probe").json()
+    assert probe["ok"] is True, "演示模式 probe 应直接通过"
+
+    # --- 管道跑起来并落库
+    client.post(f"/api/cameras/{cam['id']}/start")
+    deadline = time.time() + 12
+    incidents = []
+    while time.time() < deadline:
+        incidents = client.get("/api/incidents").json()
+        if incidents:
+            break
+        time.sleep(0.2)
+    assert incidents, "启动后应产生事件（演示模式：有人 + 姿态确认倒地）"
+    first = incidents[0]
+    assert first["incident_type"] == "fall", f"应为摔倒事件，实际 {first['incident_type']}"
+    assert first["evidence"].get("gates", {}).get("pose"), "事件证据应包含姿态判断"
+
+    client.post(f"/api/cameras/{cam['id']}/stop")
+
+    # --- 家人库
+    faces = client.get("/api/faces").json()
+    assert faces["enabled"] is True and faces["backend"] == "StubFaceRecognizer"
+    r = client.post("/api/faces", json={"name": "爸爸", "image_b64": "AAAA"})
+    assert r.status_code == 400, "演示模式不允许录入家人"
+
+    # --- 更新与删除
+    r = client.put(f"/api/rules/fall", json={"confidence_threshold": 0.75})
+    assert r.status_code == 200 and r.json()["confidence_threshold"] == 0.75, "规则应可局部更新"
+    r = client.delete(f"/api/cameras/{cam['id']}")
+    assert r.status_code == 200
+    assert client.get("/api/cameras").json() == []
+
+    state.shutdown()
+    passed.append("页面/健康检查")
+    passed.append("空间-摄像头-规则 CRUD")
+    passed.append("probe / start / stop")
+    passed.append("管道落库 + 姿态证据")
+    passed.append("家人库接口与规则局部更新")
+    print("PASS:", " / ".join(passed))
+
+
+if __name__ == "__main__":
+    main()

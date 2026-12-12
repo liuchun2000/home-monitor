@@ -1,0 +1,71 @@
+# MediaMTX 媒体网关：接收摄像头/编码器推流，camwatch 再通过 RTSP 拉流。
+# 本文件是“可信家庭局域网”的快速入门配置，不是公网安全配置。
+#
+# 一、安装与启动（MediaMTX 可执行文件与本文件放在同一目录）：
+#   ./mediamtx mediamtx.yml
+#
+# 二、摄像头推流目标：
+#   rtsp://MediaMTX主机IP:8554/cam_front_door
+# 路径必须与下面 paths 中的键一致；不带前导 /。
+#
+# 三、camwatch 配置：
+#   source_type = mediamtx
+#   ingest_path = cam_front_door
+#   .env: CAMWATCH_MEDIA_RTSP_BASE=rtsp://127.0.0.1:8554
+# 自动拼成 rtsp://127.0.0.1:8554/cam_front_door
+#
+# 四、完整认证、按路径授权、Docker、反向代理摄像头等配置：
+#   见 docs/MEDIAMTX_GUIDE.md
+
+# 只开启应用需要的 RTSP；管理 API 只监听本机。
+api: yes
+apiAddress: 127.0.0.1:9997
+rtsp: yes
+rtspAddress: :8554
+protocols: [tcp]
+encryption: "no"
+rtmp: no
+hls: no
+webrtc: no
+srt: no
+
+# 可信局域网快速配置：任意来源可推流/拉流，camwatch 与摄像头同网段时方便联调。
+# 不要把这个端口直接暴露到公网。需要账号密码时改成 docs/MEDIAMTX_GUIDE.md 的认证配置。
+authMethod: internal
+authInternalUsers:
+  - user: any
+    pass:
+    ips: []
+    permissions:
+      - action: publish
+      - action: read
+  - user: any
+    pass:
+    ips: ["127.0.0.1", "::1"]
+    permissions:
+      - action: api
+
+# 收到推流后持续录像，重启 MediaMTX 不自动恢复已断开的摄像头推流。
+record: no
+# record: yes
+# recordPath: ./recordings/%path/%Y-%m-%d_%H-%M-%S
+# recordFormat: fmp4
+# recordSegmentDuration: 1h
+# recordDeleteAfter: 7d
+
+# source=publisher 表示等待客户端推流；all_others 允许未列出的路径。
+paths:
+  cam_front_door:
+    source: publisher
+  cam_stairs:
+    source: publisher
+  cam_corridor:
+    source: publisher
+  cam_bedroom_1:
+    source: publisher
+  cam_bedroom_2:
+    source: publisher
+  cam_bathroom:
+    source: publisher
+  all_others:
+    source: publisher
