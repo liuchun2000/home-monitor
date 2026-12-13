@@ -25,6 +25,34 @@ from .sampler import CameraWorker
 
 logger = logging.getLogger(__name__)
 
+# D12：摄像头级 overrides 白名单。只允许"采样节奏 / 阈值 / 开关 / 提示词"类参数，
+# 不允许覆盖 id、trigger_mode、enabled 等决定规则身份与状态机语义的字段。
+OVERRIDE_FIELDS: frozenset[str] = frozenset({
+    "trigger_classes", "object_min_confidence",
+    "idle_interval_s", "active_interval_s", "pre_buffer_s", "window_s", "vlm_max_frames",
+    "vlm_prompt", "vlm_schema", "confidence_threshold",
+    "cooldown_s", "severity", "save_evidence",
+    "use_pose", "pose_fall_threshold", "pose_confirm_s",
+    "use_face", "face_threshold",
+})
+
+
+def validate_overrides(overrides: dict[str, Any] | None) -> dict[str, Any]:
+    """校验摄像头级 overrides：白名单 + 用 EventRule 做类型校验。
+
+    非法键或非法值抛 ValueError（pydantic ValidationError 是其子类），
+    供 API 层转成 400，而不是等到 worker 运行期才炸。
+    """
+    if not overrides:
+        return {}
+    bad = sorted(set(overrides) - OVERRIDE_FIELDS)
+    if bad:
+        raise ValueError(f"不允许覆盖的字段: {', '.join(bad)}；可用字段见 OVERRIDE_FIELDS")
+    data = EventRule(name="_override_check").model_dump()
+    data.update(overrides)
+    EventRule.model_validate(data)
+    return dict(overrides)
+
 
 class Supervisor:
     def __init__(
@@ -112,13 +140,21 @@ class Supervisor:
     def _resolve_rules(cam: Camera, rules: dict[str, EventRule]) -> list[EventRule]:
         """展开摄像头启用的规则，并把摄像头级 overrides 应用到规则参数上。"""
         out: list[EventRule] = []
-        fields = set(EventRule.model_fields)
         for cr in cam.rules:
             base = rules.get(cr.rule_id)
             if base is None or not base.enabled or not cr.enabled:
                 continue
-            clean = {k: v for k, v in (cr.overrides or {}).items() if k in fields}
-            out.append(base.model_copy(update=clean) if clean else base)
+            try:
+                clean = validate_overrides(cr.overrides)
+            except ValueError as exc:
+                logger.warning(
+                    "摄像头 %s 规则 %s 的 overrides 非法，已忽略: %s", cam.id, cr.rule_id, exc
+                )
+                clean = {}
+            if clean:
+                out.append(EventRule.model_validate({**base.model_dump(), **clean}))
+            else:
+                out.append(base)
         return out
 
     @staticmethod

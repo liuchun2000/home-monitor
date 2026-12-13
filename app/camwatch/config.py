@@ -72,7 +72,23 @@ class Settings(BaseModel):
     )
     vlm_api_key: str = Field(default_factory=lambda: os.getenv("CAMWATCH_VLM_API_KEY", "ollama"))
     vlm_model: str = Field(default_factory=lambda: os.getenv("CAMWATCH_VLM_MODEL", "qwen2.5vl:7b"))
-    vlm_timeout_s: float = Field(default_factory=lambda: float(os.getenv("CAMWATCH_VLM_TIMEOUT", "60")))
+    # 7B 多图 VLM 实测单图 10~50s、6 图可达 85s，60s 会把正常请求判成失败
+    vlm_timeout_s: float = Field(default_factory=lambda: float(os.getenv("CAMWATCH_VLM_TIMEOUT", "180")))
+    # VLM 请求失败后的短重试间隔（不进入规则的长冷却，避免静默漏报）
+    vlm_error_retry_s: float = Field(
+        default_factory=lambda: float(os.getenv("CAMWATCH_VLM_ERROR_RETRY_S", "2.0"))
+    )
+    # Ollama OpenAI 兼容层按每张图固定约 1050 tokens 估算（与图片分辨率无关），
+    # 8 帧 ≈ 8400 tokens 超过默认 8192 上下文会直接 400。客户端据此裁帧，避免请求必失败。
+    vlm_context_tokens: int = Field(
+        default_factory=lambda: int(os.getenv("CAMWATCH_VLM_CONTEXT_TOKENS", "8192"))
+    )
+    vlm_tokens_per_image: int = Field(
+        default_factory=lambda: int(os.getenv("CAMWATCH_VLM_TOKENS_PER_IMAGE", "1100"))
+    )
+    vlm_prompt_tokens: int = Field(
+        default_factory=lambda: int(os.getenv("CAMWATCH_VLM_PROMPT_TOKENS", "400"))
+    )
 
     # 采样与帧处理
     frame_width: int = Field(default_factory=lambda: int(os.getenv("CAMWATCH_FRAME_WIDTH", "640")))
@@ -111,7 +127,11 @@ class Settings(BaseModel):
     mqtt_qos: int = Field(default_factory=lambda: int(os.getenv("CAMWATCH_MQTT_QOS", "1")))
 
     # 服务
-    host: str = Field(default_factory=lambda: os.getenv("CAMWATCH_HOST", "0.0.0.0"))
+    # D11：默认只监听本机，避免家人库/证据图/RTSP 地址直接暴露到局域网；
+    # 需要局域网访问时显式设置 CAMWATCH_HOST 并配置 CAMWATCH_API_TOKEN。
+    host: str = Field(default_factory=lambda: os.getenv("CAMWATCH_HOST", "127.0.0.1"))
+    # 非空时启用令牌鉴权：所有 /api 与 API 文档都要带 Authorization: Bearer <token>
+    api_token: str = Field(default_factory=lambda: os.getenv("CAMWATCH_API_TOKEN", ""))
     port: int = Field(default_factory=lambda: int(os.getenv("CAMWATCH_PORT", "8080")))
     auto_start: bool = Field(default_factory=lambda: os.getenv("CAMWATCH_AUTO_START", "1") == "1")
     log_level: str = Field(default_factory=lambda: os.getenv("CAMWATCH_LOG_LEVEL", "INFO"))

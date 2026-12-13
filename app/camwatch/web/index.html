@@ -219,14 +219,34 @@ function toast(msg, bad) {
   t._h = setTimeout(() => t.classList.remove('on'), 2600);
 }
 
+function token() { return localStorage.getItem('camwatch_token') || ''; }
+function authHeaders() {
+  const h = { 'Content-Type': 'application/json' };
+  if (token()) h['Authorization'] = 'Bearer ' + token();
+  return h;
+}
 async function api(path, opts = {}) {
-  const res = await fetch(path, { headers: { 'Content-Type': 'application/json' }, ...opts });
+  const res = await fetch(path, { ...opts, headers: { ...authHeaders(), ...(opts.headers || {}) } });
+  if (res.status === 401) {
+    const t = window.prompt('需要 API 令牌（CAMWATCH_API_TOKEN），请输入：', token());
+    if (t && t.trim()) { localStorage.setItem('camwatch_token', t.trim()); return api(path, opts); }
+  }
   if (!res.ok) {
     let detail = res.statusText;
     try { const j = await res.json(); detail = j.detail || JSON.stringify(j); } catch (e) {}
     throw new Error(detail);
   }
   return res.status === 204 ? null : res.json();
+}
+/* 证据图也走鉴权接口：用 fetch+blob，避免把令牌拼进 URL 泄漏到日志 */
+function fillEvidenceImages() {
+  document.querySelectorAll('img[data-frame]').forEach(async (img) => {
+    try {
+      const res = await fetch(img.dataset.frame, { headers: authHeaders() });
+      if (!res.ok) { img.style.display = 'none'; return; }
+      img.src = URL.createObjectURL(await res.blob());
+    } catch (e) { img.style.display = 'none'; }
+  });
 }
 
 /* ---------------- routing ---------------- */
@@ -513,9 +533,10 @@ async function loadIncidents() {
         <td><span class="tag ${i.severity === 'critical' ? 'bad' : i.severity === 'high' ? 'warn' : ''}">${esc(i.incident_type)}</span>${gates ? `<div class="muted" style="font-size:11px">初筛: ${esc(gates)}</div>` : ''}</td>
         <td><b>${esc(i.title)}</b><div class="muted" style="font-size:12px">${esc(i.detail || '')}</div></td>
         <td class="mono">${i.evidence && i.evidence.confidence != null ? Number(i.evidence.confidence).toFixed(2) : '—'}</td>
-        <td>${i.frame_path ? `<img class="thumb" src="/api/incidents/${i.id}/frame" alt="证据" onerror="this.style.display='none'"/>` : '<span class="muted">—</span>'}</td>
+        <td>${i.frame_path ? `<img class="thumb" data-frame="/api/incidents/${i.id}/frame" alt="证据" onerror="this.style.display='none'"/>` : '<span class="muted">—</span>'}</td>
       </tr>`;
     }).join('')}</tbody></table>`;
+  fillEvidenceImages();
 }
 
 /* ---------------- faces ---------------- */
@@ -527,6 +548,7 @@ async function loadFaces() {
     ? people.map(([n, c]) => `<div class="card" style="margin:0"><b>${esc(n)}</b><div class="muted" style="font-size:12px">${c} 张有效人脸</div></div>`).join('')
     : `<div class="empty">家人库为空。空的家人库不会触发陌生人告警（宁可放过，也不误报）。</div>`;
   if (!S.faces.enabled) $('faceBody').innerHTML += `<div class="empty" style="color:var(--warn)">当前未启用人脸比对（CAMWATCH_FACE_ENABLED=0 或演示模式）。</div>`;
+  if (S.faces.fallback) $('faceBody').innerHTML += `<div class="empty" style="color:var(--warn)">${esc(S.faces.message || '人脸比对不可用，陌生人规则已退回纯 VLM 判断')}</div>`;
 }
 
 async function uploadFace() {

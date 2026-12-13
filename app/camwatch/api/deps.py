@@ -11,8 +11,9 @@ P1 之后多了两个可注入组件：
 
 from __future__ import annotations
 
+import logging
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from ..config import Settings
@@ -24,6 +25,8 @@ from ..vision.detector import Detector, StubDetector, YoloDetector
 from ..vision.face import StubFaceRecognizer
 from ..vision.pose import StubPoseEstimator
 from ..vision.vlm import StubVlm, VlmAnalyzer, VlmClient
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -37,6 +40,17 @@ class AppState:
     pose: Any = None
     face: Any = None
     notifier: Notifier | None = None
+    # D3/D14：组件"声明启用"与"真正可用"分开记录，供 /api/health 与 --check 暴露
+    component_errors: dict[str, str] = field(default_factory=dict)
+
+    def component_status(self) -> dict[str, Any]:
+        """真实可用性：注入了组件才算 ready，失败原因写进 errors。"""
+        return {
+            "pose_ready": self.pose is not None,
+            "face_ready": self.face is not None,
+            "detector_ready": self.detector is not None,
+            "errors": dict(self.component_errors),
+        }
 
     def shutdown(self) -> None:
         self.supervisor.stop_all()
@@ -56,6 +70,7 @@ def build_state(settings: Settings | None = None) -> AppState:
     stream_factory: Callable[[], Any] | None = None
     pose: Any = None
     face: Any = None
+    component_errors: dict[str, str] = {}
 
     if stub:
         # 第一帧空、之后一直"有人"：演示时能稳定走到姿态确认 → 加密采样 → VLM
@@ -75,33 +90,49 @@ def build_state(settings: Settings | None = None) -> AppState:
     else:
         detector = YoloDetector(s.yolo_model, s.yolo_conf, s.yolo_iou, s.yolo_device)
         vlm = VlmClient(
-            s.vlm_base_url, s.vlm_api_key, s.vlm_model, s.vlm_timeout_s, s.jpeg_quality
+            s.vlm_base_url, s.vlm_api_key, s.vlm_model, s.vlm_timeout_s, s.jpeg_quality,
+            context_tokens=s.vlm_context_tokens,
+            tokens_per_image=s.vlm_tokens_per_image,
+            prompt_tokens=s.vlm_prompt_tokens,
         )
         if s.pose_enabled:
-            from ..vision.pose import YoloPoseEstimator
+            try:
+                from ..vision.pose import YoloPoseEstimator
 
-            pose = YoloPoseEstimator(
-                s.pose_model,
-                s.pose_conf,
-                s.pose_device,
-                fall_threshold=s.pose_fall_threshold,
-                use_roi=s.roi_enabled,
-                roi_pad=s.roi_pad,
-                roi_min_gain_ratio=s.roi_min_gain_ratio,
-            )
+                pose = YoloPoseEstimator(
+                    s.pose_model,
+                    s.pose_conf,
+                    s.pose_device,
+                    fall_threshold=s.pose_fall_threshold,
+                    use_roi=s.roi_enabled,
+                    roi_pad=s.roi_pad,
+                    roi_min_gain_ratio=s.roi_min_gain_ratio,
+                )
+            except Exception as exc:  # noqa: BLE001 - 组件不可用不应阻止应用启动
+                component_errors["pose"] = str(exc)
+                logger.warning("姿态初筛不可用，已退回 P0 行为: %s", exc)
         if s.face_enabled:
-            from ..vision.face import InsightFaceRecognizer
+            # D3：装配前先确认依赖真的装了。缺 insightface/onnxruntime 时不再注入
+            # 一个"构造不报错、recognize 永远失败"的识别器，而是置 None 让门控
+            # 按文档承诺退回 P0 纯 VLM，并在 /api/health、/api/faces 明确提示。
+            try:
+                import insightface  # noqa: F401
+                import onnxruntime  # noqa: F401
+                from ..vision.face import InsightFaceRecognizer
 
-            face = InsightFaceRecognizer(
-                s.face_dir,
-                threshold=s.face_threshold,
-                model_name=s.face_model,
-                det_size=s.face_det_size,
-                min_face_px=s.face_min_px,
-                use_roi=s.roi_enabled,
-                roi_pad=s.roi_pad,
-                roi_min_gain_ratio=s.roi_min_gain_ratio,
-            )
+                face = InsightFaceRecognizer(
+                    s.face_dir,
+                    threshold=s.face_threshold,
+                    model_name=s.face_model,
+                    det_size=s.face_det_size,
+                    min_face_px=s.face_min_px,
+                    use_roi=s.roi_enabled,
+                    roi_pad=s.roi_pad,
+                    roi_min_gain_ratio=s.roi_min_gain_ratio,
+                )
+            except Exception as exc:  # noqa: BLE001
+                component_errors["face"] = str(exc)
+                logger.warning("人脸比对不可用，陌生人规则退回纯 VLM 判断: %s", exc)
 
     # P2：MQTT 通知。on_incident 在事件落库后被调用，把事件发布到 emqx 等总线。
     # 演示模式默认不发到真实 broker，除非显式开启 CAMWATCH_MQTT_ENABLED=1。
@@ -112,7 +143,10 @@ def build_state(settings: Settings | None = None) -> AppState:
         s, db, detector, vlm, stream_factory=stream_factory, pose=pose, face=face,
         on_incident=on_incident,
     )
-    return AppState(s, db, detector, vlm, supervisor, stub, pose, face, notifier)
+    return AppState(
+        s, db, detector, vlm, supervisor, stub, pose, face, notifier,
+        component_errors=component_errors,
+    )
 
 
 def get_state() -> AppState:

@@ -9,7 +9,9 @@
 #   ./scripts/push_ctl.sh restart     # 重启推流
 #
 # 可通过环境变量覆盖：PUSH_VIDEO / PUSH_PATH / PUSH_RTSP_PORT
+#   PUSH_VIDEO=fall_mix_input.mp4 PUSH_PATH=cam2 ./scripts/push_ctl.sh start
 #   PUSH_VIDEO=/path/a.mp4 PUSH_PATH=cam2 ./scripts/push_ctl.sh start
+# PUSH_VIDEO 支持纯文件名（在统一视频目录下查找）或含 / 的路径（原样使用）
 #
 # PID 文件与日志统一放在视频目录，便于管理。
 
@@ -17,7 +19,13 @@ set -euo pipefail
 
 APP_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 VIDEO_DIR="/Users/chunliu/work/github/video"
-VIDEO="${PUSH_VIDEO:-$VIDEO_DIR/people_small.mp4}"
+resolve_video() {
+  case "$1" in
+    */*) printf '%s' "$1" ;;
+    *)   printf '%s/%s' "$VIDEO_DIR" "$1" ;;
+  esac
+}
+VIDEO="$(resolve_video "${PUSH_VIDEO:-fall_mix_input.mp4}")"
 PATH_NAME="${PUSH_PATH:-cam_front_door}"
 RTSP_PORT="${PUSH_RTSP_PORT:-58554}"
 RTSP_URL="rtsp://127.0.0.1:${RTSP_PORT}/${PATH_NAME}"

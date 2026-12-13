@@ -4,7 +4,7 @@
 
 > **进度说明**：本文 P1 章节描述的是*计划*。截至 2026-12-11，P1 四项已全部在 `camwatch` 中实现并通过无硬件自测：
 > P1-1（摔倒姿态确认）、P1-2（陌生人家人库比对）、**P1-3（真实预触发窗口）**、**P1-4（ROI 裁剪）**。
-> 四套自测（test_pipeline / test_pose_face / test_prefetch_roi / test_api）全绿，实现细节见 [P1_POSE_FACE.md](P1_POSE_FACE.md)。
+> 六套自测（test_pipeline / test_pose_face / test_prefetch_roi / test_api / test_mqtt_notify / test_regressions）全绿，实现细节见 [P1_POSE_FACE.md](P1_POSE_FACE.md)，缺陷回归见 [ASSESSMENT_2026-12-13.md](ASSESSMENT_2026-12-13.md) §11。
 > 现状以 [P1_POSE_FACE.md](P1_POSE_FACE.md) 的"已知限制"一节为准。
 
 ## 1. 项目目标与范围
@@ -139,14 +139,14 @@ flowchart LR
 | OpenCV 可控周期取帧 | 已实现 5s→0.25s 动态切换 | 多摄像头共享 YOLO 锁会串行排队 | 待性能优化 |
 | YOLO 命中才取窗口 | 已实现 | P1-3 已加 4fps 后台小图预取，触发前不再只有 1 帧 | 已完成（待实测调 fps） |
 | 多帧 VLM 事件识别 | 已实现 | P1-4 已加人体 ROI 裁剪；连续帧时序质量仍待现场样本验证 | 已完成（待实测） |
-| 摔倒 | person + YOLO-pose 姿态确认 + VLM 判断 | 已做姿态几何、持续确认、预触发窗口、ROI；缺真实样本调阈值 | 试点可用 |
-| 陌生人 | person + 人脸库比对 + VLM 辅助描述 | 已接 InsightFace 家人库 + ROI；缺活体检测、缺多人场景处理 | 试点可用 |
+| 摔倒 | person + YOLO-pose 姿态确认 + VLM 判断 | 已做姿态几何、持续确认（放行后清零）、逐人评估、预触发窗口、ROI；缺真实样本调阈值 | 工程试点（未经真实样本验证） |
+| 陌生人 | person + 人脸库比对 + VLM 辅助描述 | 已接 InsightFace 家人库 + ROI + 逐脸评估；规则级阈值统一；缺活体检测 | 工程试点（未经真实样本验证） |
 | 宠物丢失 | 仅检测到 cat/dog | 无跨摄像头 last_seen 与超时状态机 | 尚未实现 |
 | 窗户关闭 | 定时快照 + VLM | 无窗户 ROI、无可靠状态持久化 | 部分实现 |
 | 漏水 | 定时快照 + VLM | 无水浸传感器接入和融合规则 | 部分实现 |
 | 事件记录与证据 | 已实现 | 证据仅单张 JPEG，无片段/回放 | 基本完成 |
 | 通知/智能家居 | 预留回调 | MQTT、推送、HA 未接主应用 | 尚未实现 |
-| 安全隐私 | 本地 VLM、卫生间规则建议 | 应用无登录认证，敏感 URL 可能入库 | 待加固 |
+| 安全隐私 | 本地 VLM、卫生间规则建议 | 默认只监听 127.0.0.1、可选 Bearer 令牌鉴权、证据图改走鉴权接口；敏感 URL 仍可能入库 | 基础加固已完成（凭据加密/角色权限待做） |
 | 真实部署 | 文档完成 | 真机未联调 | 待验收 |
 
 ## 6. 后续工作项、实现方案与优先级
@@ -165,10 +165,10 @@ flowchart LR
 - 关键改造：YOLO 改为共享推理执行器或每 worker 独立实例；VLM 增加全局并发上限和请求队列，避免多路同时过载。
 - 备选：小规模保留全局串行 YOLO；大规模拆分采集与推理解耦。
 
-**P0-3 拉流硬超时与可观测性**
+**P0-3 拉流硬超时与可观测性（✅ 2026-12-14 已实现基础部分）**
 
-- 方案：为 `VideoCapture.open/read` 增加可中断超时或 watchdog；补充连接、重连、推理、VLM 的结构化日志和指标。
-- 原因：当前 OpenCV 调用没有硬超时，异常网络下“测试流”可能长期等待。
+- 实现：`VideoStream.open` 用 daemon 线程 + 硬超时（`open_timeout_s`，默认 8s），`probe` 真正使用 `timeout_s`；`--check` 与 `/api/health` 暴露组件可用性与 VLM 服务可达性；`/api/status` 新增 `vlm_errors`/`degraded` 降级标记，事件证据新增 `vlm_elapsed_s`。
+- 仍待做：连接/重连/推理的结构化日志与指标（见 ASSESSMENT §9 延迟分解）、VLM 全局并发上限（C3）。
 
 ### P1：让核心事件达到可用准确率
 
@@ -187,7 +187,7 @@ flowchart LR
 **P1-3 真实预触发窗口（✅ 已实现）**
 
 - 问题：原来 `FrameRing` 只保存采样帧；5 秒一帧时，触发前 2 秒可能没有足够帧。
-- 实现：独立预取线程按 `prefetch_fps`（默认 4）抓 320px 小图进缩略 ring、不跑 YOLO；触发窗口 = 缩略 ring 的触发前段 + 主 ring 的触发后段。证据带 `window_prefetch_frames`。`CAMWATCH_PREFETCH_ENABLED=0` 可退回旧行为。
+- 实现：独立预取线程用**独立的一条流**按 `prefetch_fps`（默认 4）抓 320px 小图进缩略 ring、不跑 YOLO；触发窗口 = 缩略 ring 的触发前段 + 主 ring 的触发后段。证据按帧来源标记记 `window_prefetch_frames` / `window_main_frames`（`pre_buffer_s=0` 时前者恒为 0）。`CAMWATCH_PREFETCH_ENABLED=0` 可退回旧行为。
 - 备选：固定 `pre_buffer_s=0`，只使用触发后画面，但会丢失动作起因。
 
 **P1-4 ROI 与目标裁剪（✅ 已实现：姿态/人脸）**
@@ -221,7 +221,7 @@ flowchart LR
 
 ### P3：生产化与安全
 
-- 登录认证、角色权限、CSRF/API 防护；
+- ~~登录认证~~（✅ 已做可选 Bearer 令牌鉴权与默认本机监听）、角色权限、CSRF/API 防护仍待做；
 - RTSP 凭据加密存储、日志脱敏、`.env` 权限控制；
 - 事件确认/忽略/处理人、审计记录；
 - 录像与事件片段关联、证据图查看和保留策略；

@@ -30,7 +30,7 @@ ffmpeg 的 `-vf fps=N` 是固定节奏，无法"先慢后快"。这里要的是*
 | ultralytics | 8.3.70 | YOLO 检测（会额外安装 torch/torchvision） |
 | httpx | 0.28.1 | 调 OpenAI 兼容 VLM |
 
-可选：`insightface==0.7.3` + `onnxruntime==1.20.1`（陌生人规则的家人库比对，见 P1 章节）。
+可选：`insightface==0.7.3` + `onnxruntime==1.20.1`（陌生人规则的家人库比对，见 P1 章节）。未安装时人脸组件会显式判为不可用，陌生人规则按文档承诺退回纯 VLM 判断，`/api/health` 与「家人库」页会给出提示。
 姿态模型 `yolov8n-pose.pt` 由 ultralytics 自动下载，不需要额外装包。
 
 ## 快速开始
@@ -94,7 +94,7 @@ ollama pull qwen2.5vl:7b
 **d. 启动应用**
 
 ```bash
-python -m camwatch.cli --host 0.0.0.0 --port 8080
+python -m camwatch.cli --port 8080        # 默认只监听 127.0.0.1（见下方安全说明）
 ```
 
 ## 管理界面使用
@@ -128,7 +128,7 @@ python -m camwatch.cli --host 0.0.0.0 --port 8080
 | `vlm_prompt` | 判定提示词 | — |
 | `verdict_key` / `verdict_value` | VLM JSON 中哪个字段等于什么算命中 | `is_event` / `true` |
 | `confidence_key` / `confidence_threshold` | 置信度字段与阈值 | `confidence` / 0.65 |
-| `cooldown_s` | 判定后冷却，防重复告警 | 20 |
+| `cooldown_s` | **仅命中后**冷却，防重复告警；未命中立即回到巡检，VLM 请求失败改为短重试 | 20 |
 
 **要点**：一个摄像头的一帧只做一次 YOLO 推理，所有规则共享结果；各规则按自己的周期决定是否"消费"这一帧，因此多规则叠加也不会重复推理。`schedule` 模式不会重复告警——只有开/关状态翻转才产生事件。
 
@@ -139,7 +139,7 @@ python -m camwatch.cli --host 0.0.0.0 --port 8080
 | 规则 | 初筛方式 | 放行条件 | 关掉的方式 |
 |---|---|---|---|
 | 摔倒 `fall` | `yolov8n-pose.pt` 关键点 → 躯干角/框宽高比/髋部高度 → `score` | `score ≥ pose_fall_threshold` **且** 连续 `pose_confirm_s` 秒都判倒地 | `use_pose=false` 或 `CAMWATCH_POSE_ENABLED=0` |
-| 陌生人 `stranger` | `insightface(buffalo_l)` → 与家人库比余弦相似度 | 相似度 < `face_threshold`（确认非家人） | `use_face=false` 或 `CAMWATCH_FACE_ENABLED=0` |
+| 陌生人 `stranger` | `insightface(buffalo_l)` → 与家人库**逐脸**比余弦相似度 | 任一张脸相似度 < `face_threshold`（确认非家人） | `use_face=false`、`CAMWATCH_FACE_ENABLED=0` 或缺 insightface/onnxruntime 依赖 |
 
 三条刻意设定的"跳过"规则，用来压住刷屏（都可在文档里查到理由）：
 
@@ -163,7 +163,7 @@ mkdir -p data/known_faces/爸爸 data/known_faces/妈妈
 
 另外两项增强，专门解决"看不清"和"看不全"：
 
-- **预触发小图缓存（P1-3）**：巡检 5s/帧太稀，触发瞬间缓冲里往往只有一帧。后台再开一个 4fps 的线程只抓 320px 小图、不跑 YOLO；触发窗口 = 触发前的连续小图 + 触发后的全尺寸帧，VLM 终于能看到"从站到倒"的过程。证据里的 `window_prefetch_frames` 记录了这条事件用了几帧触发前画面。
+- **预触发小图缓存（P1-3）**：巡检 5s/帧太稀，触发瞬间缓冲里往往只有一帧。后台用**独立的一条流**、4fps 只抓 320px 小图、不跑 YOLO；触发窗口 = 触发前的连续小图 + 触发后的全尺寸帧，VLM 终于能看到"从站到倒"的过程。证据里的 `window_prefetch_frames` 按帧来源标记统计，`window_main_frames` 是触发后全尺寸帧数；`pre_buffer_s=0` 的规则前者恒为 0。
 - **ROI 裁剪（P1-4）**：远处的人只有几十像素高，姿态关键点会抖。人框小于画面一半时，先外扩 1.2 倍裁出来放大再检测，关键点映射回原帧后按原帧尺寸评分；送 VLM 的仍是带环境的全幅画面。 assessment 的 `roi` 字段会写进证据。
 
 两者都可用 `CAMWATCH_PREFETCH_ENABLED=0` / `CAMWATCH_ROI_ENABLED=0` 关掉，行为退回 P1-2。
@@ -208,19 +208,22 @@ python tests/test_pipeline.py     # P0：采样周期切换 / object 端到端 /
 python tests/test_pose_face.py    # P1：姿态几何 / 持续确认 / 拦截与放行 / 缺组件降级
 python tests/test_prefetch_roi.py # P1：ROI 纯函数/坐标映射/大目标跳过、预取攒帧+窗口、关闭回退
 CAMWATCH_STUB=1 python tests/test_api.py   # HTTP：CRUD / probe / 启停 / 落库 / 家人库接口
+python tests/test_mqtt_notify.py          # MQTT：payload / topic / Noop（加 --live 测真实 broker）
+python tests/test_regressions.py         # 缺陷回归：D1/D2/D3-D8/D9-D12（见 ASSESSMENT_2026-12-13 §11）
 ```
 
-四个脚本都只用 stub 与合成流，不需要摄像头、不需要模型权重。
+六个脚本都只用 stub 与临时目录，不需要摄像头、不需要模型权重、不需要 Ollama。
+另可用 `.venv/bin/python -m camwatch.cli --check` 自检真实模式的组件可用性与 VLM 服务可达性。
 
 ## 常见问题
 
 - **取到的帧总是几秒前**：RTSP 默认走 UDP 且 FFmpeg 有缓冲。本应用已设 TCP + `nobuffer` + `CAP_PROP_BUFFERSIZE=1`，并在取帧前 `grab()` 丢弃积压帧；若仍有延迟，调小 `active_interval_s`。
 - **没有 GPU 很慢**：用 `yolov8n.pt` + `CAMWATCH_YOLO_DEVICE=cpu`；VLM 选小模型或降低 `vlm_max_frames` / `frame_width`。
 - **误报多**：提高 `object_min_confidence`、`confidence_threshold`，增大 `window_s` 让 VLM 看更多连续帧，或加大 `cooldown_s`。
-- **家人被判成陌生人**：调低 `CAMWATCH_FACE_THRESHOLD`（如 0.38），并给这个人补几张侧脸/不同光线的照片；`/api/faces/reload` 重建索引。
+- **家人被判成陌生人**：在界面「事件规则」里调低该规则的 `face_threshold`（如 0.38），并给这个人补几张侧脸/不同光线的照片；`/api/faces/reload` 重建索引。门控与识别器现在共用**规则级**阈值，改全局 `CAMWATCH_FACE_THRESHOLD` 不再影响门控判定。
 - **有人但没告警**：先看运行状态里的消息——"未检出人脸""家人库为空""姿态未倒地"都会写在那里，比翻日志快。
 - **姿态模型太慢**：`CAMWATCH_POSE_ENABLED=0` 暂时退回 P0；或换 `yolov8n-pose.pt` + `CAMWATCH_FRAME_WIDTH=480`。
-- **隐私**：卫生间建议只保留摔倒/漏水规则，不要开启陌生人等 VLM 描述类规则；VLM 指向本地 Ollama 即可数据不出户。
+- **隐私 / 访问控制**：默认只监听 `127.0.0.1`，证据图不再静态挂载，只经 `/api/incidents/{id}/frame` 读取。需要局域网访问时显式设置 `CAMWATCH_HOST`，**并务必设置 `CAMWATCH_API_TOKEN`**（管理页首次会提示输入令牌，全部 `/api` 请求带 `Authorization: Bearer`）。卫生间建议只保留摔倒/漏水规则；VLM 指向本地 Ollama 即可数据不出户。
 - **误删数据**：SQLite 在 `CAMWATCH_DB` 指定的路径，备份该文件即可。
 
 ## REST API 速查
@@ -241,5 +244,5 @@ POST              /api/pipeline/sync    手动同步配置
 GET               /api/faces            家人库（姓名 → 有效照片数）
 POST              /api/faces            录入家人（JSON: name + image_b64）
 POST              /api/faces/reload     从目录重建人脸索引
-GET               /api/health           运行模式 / 已装配的组件
+GET               /api/health           运行模式 / 组件真实可用性 / VLM 服务可达性
 ```

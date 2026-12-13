@@ -22,6 +22,9 @@ class FrameItem:
     ts: float                                    # 取帧时刻（monotonic）
     frame: Any                                   # BGR ndarray
     detections: list[Any] = field(default_factory=list)
+    # 帧来源：main=主循环全尺寸采样，prefetch=P1-3 后台预取小图。
+    # 证据里按来源统计窗口前段，避免用"时间戳 <= trigger_ts"误把主 ring 的触发帧算成预取帧。
+    source: str = "main"
 
 
 class FrameRing:
@@ -36,9 +39,11 @@ class FrameRing:
         with self._lock:
             return len(self._items)
 
-    def add(self, ts: float, frame: Any, detections: list[Any] | None = None) -> None:
+    def add(
+        self, ts: float, frame: Any, detections: list[Any] | None = None, *, source: str = "main"
+    ) -> None:
         with self._lock:
-            self._items.append(FrameItem(ts, frame, list(detections or [])))
+            self._items.append(FrameItem(ts, frame, list(detections or []), source))
 
     def latest(self) -> FrameItem | None:
         with self._lock:

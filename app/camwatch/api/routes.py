@@ -32,6 +32,39 @@ router = APIRouter(prefix="/api")
 
 
 # --------------------------------------------------------------------------- helpers
+def _probe_vlm(settings: Any, stub: bool) -> tuple[bool, str]:
+    """D14：轻量探测 OpenAI 兼容 VLM 服务是否真的可达（短超时，不阻塞界面）。"""
+    if stub:
+        return True, "演示模式：使用 StubVlm"
+    try:
+        import httpx
+
+        resp = httpx.get(
+            f"{settings.vlm_base_url.rstrip('/')}/models",
+            headers={"Authorization": f"Bearer {settings.vlm_api_key}"},
+            timeout=1.5,
+        )
+        if resp.status_code == 200:
+            return True, ""
+        return False, f"VLM 服务返回 HTTP {resp.status_code}"
+    except Exception as exc:  # noqa: BLE001
+        return False, f"VLM 服务不可达: {exc}"
+
+
+def _validate_camera_rules(rules: Any) -> None:
+    """D12：创建/更新摄像头时校验 overrides，非法立即 400。"""
+    from ..pipeline.supervisor import validate_overrides
+
+    if not isinstance(rules, list):
+        return
+    for item in rules:
+        overrides = item.get("overrides") if isinstance(item, dict) else getattr(item, "overrides", None)
+        try:
+            validate_overrides(overrides)
+        except ValueError as exc:
+            raise HTTPException(400, f"规则 overrides 非法: {exc}") from exc
+
+
 def _touch(model: Any) -> Any:
     from ..models import now_iso
 
@@ -52,12 +85,21 @@ def _merge(base: BaseModel, patch: dict[str, Any]) -> dict[str, Any]:
 @router.get("/health")
 def health() -> dict[str, Any]:
     st: AppState = get_state()
+    comp = st.component_status()
+    vlm_ok, vlm_error = _probe_vlm(st.settings, st.stub)
     return {
         "ok": True,
         "stub": st.stub,
         "version": "0.2.0",
         "pose": type(st.pose).__name__ if st.pose else None,
         "face": type(st.face).__name__ if st.face else None,
+        # D3/D14：把"声明启用"与"真正可用"分开暴露
+        "pose_ready": comp["pose_ready"],
+        "face_ready": comp["face_ready"],
+        "detector_ready": comp["detector_ready"],
+        "vlm_reachable": vlm_ok,
+        "vlm_error": vlm_error,
+        "errors": comp["errors"],
     }
 
 
@@ -106,6 +148,7 @@ def list_cameras() -> list[Camera]:
 @router.post("/cameras", response_model=Camera)
 def create_camera(payload: CameraBase) -> Camera:
     st = get_state()
+    _validate_camera_rules(payload.rules)
     if payload.space_id and st.db.get_space(payload.space_id) is None:
         raise HTTPException(400, "space_id 不存在")
     cam = Camera(**payload.model_dump())
@@ -124,6 +167,7 @@ def update_camera(camera_id: str, payload: dict[str, Any]) -> Camera:
     cam = st.db.get_camera(camera_id)
     if cam is None:
         raise HTTPException(404, "摄像头不存在")
+    _validate_camera_rules(payload.get("rules"))
     cam = Camera(**_merge(cam, payload))
     st.db.save_camera(_touch(cam))
     st.supervisor.sync()   # 签名变化会重建 worker，实现热更新
@@ -265,8 +309,21 @@ def list_faces() -> dict[str, Any]:
         from ..vision.face import list_known_people
 
         people = list_known_people(st.settings.face_dir)
+    err = st.component_errors.get("face", "")
+    fallback = st.face is None and not st.stub
     return {
         "enabled": st.face is not None,
+        # D3：模型真正可用 / 已回退到纯 VLM，界面要给出醒目提示
+        "model_ready": st.face is not None and not st.stub,
+        "fallback": fallback,
+        "error": err,
+        "message": (
+            f"人脸比对不可用（{err}），陌生人规则已退回纯 VLM 判断"
+            if fallback and err
+            else "未启用人脸比对（CAMWATCH_FACE_ENABLED=0），陌生人规则已退回纯 VLM 判断"
+            if fallback
+            else ""
+        ),
         "dir": st.settings.face_dir,
         "threshold": st.settings.face_threshold,
         "people": people,

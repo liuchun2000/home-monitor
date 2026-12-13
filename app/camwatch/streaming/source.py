@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import os
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -71,38 +72,62 @@ class VideoStream:
         drain_frames: int = 3,
         reconnect_interval_s: float = 2.0,
         target_width: int | None = None,
+        open_timeout_s: float = 8.0,
     ) -> None:
         self.source = source
         self.buffer_size = buffer_size
         self.drain_frames = drain_frames
         self.reconnect_interval_s = reconnect_interval_s
         self.target_width = target_width
+        self.open_timeout_s = open_timeout_s
         self._cap: Any = None
         self._last_attempt = 0.0
         self._last_error = ""
         self._opened = False
 
     # ---------------------------------------------------------------- lifecycle
-    def open(self) -> bool:
-        if cv2 is None:
-            self._last_error = "未安装 opencv-python，无法拉流"
-            return False
-        self.close()
+    def _open_blocking(self, out: dict[str, Any]) -> None:
+        """在独立线程里做真正可能挂起的 cv2.VideoCapture 调用。"""
         try:
             cap = cv2.VideoCapture(self.source)
             cap.set(cv2.CAP_PROP_BUFFERSIZE, self.buffer_size)
             if not cap.isOpened():
                 cap.release()
-                self._last_error = f"无法打开流: {self.source}"
-                return False
-            self._cap = cap
-            self._opened = True
-            self._last_error = ""
-            return True
-        except Exception as exc:  # noqa: BLE001 - 流出错不应崩溃 worker
-            self._last_error = f"open 异常: {exc}"
+                out["error"] = f"无法打开流: {self.source}"
+                return
+            out["cap"] = cap
+        except Exception as exc:  # noqa: BLE001
+            out["error"] = f"open 异常: {exc}"
+
+    def open(self) -> bool:
+        """D9：open 有硬超时。OpenCV 打开不可达 RTSP 时可能长时间挂起。
+
+        用 daemon 线程执行 + join(timeout)，超时即判失败；线程结束后 cap 由 GC 释放，
+        不会阻塞 worker 主循环，也不会阻止进程退出。
+        """
+        if cv2 is None:
+            self._last_error = "未安装 opencv-python，无法拉流"
+            return False
+        self.close()
+        out: dict[str, Any] = {}
+        th = threading.Thread(
+            target=self._open_blocking, args=(out,),
+            name="camwatch-stream-open", daemon=True,
+        )
+        th.start()
+        th.join(max(0.1, self.open_timeout_s))
+        if th.is_alive():
+            self._last_error = f"打开流超时（>{self.open_timeout_s:.0f}s）: {self.source}"
             self._opened = False
             return False
+        if "cap" not in out:
+            self._last_error = str(out.get("error", "打开流失败"))
+            self._opened = False
+            return False
+        self._cap = out["cap"]
+        self._opened = True
+        self._last_error = ""
+        return True
 
     def close(self) -> None:
         if self._cap is not None:
@@ -159,25 +184,47 @@ class VideoStream:
     # ---------------------------------------------------------------- probe
     @classmethod
     def probe(cls, source: str | int, *, timeout_s: float = 8.0) -> StreamProbe:
-        """摄像头管理页的"测试流"用：打开、取一帧、读元信息后关闭。"""
+        """摄像头管理页的"测试流"用：打开、取一帧、读元信息后关闭。
+
+        D9：timeout_s 真正生效——探测整体放进 daemon 线程，超时即返回明确失败，
+        而不是让 HTTP 请求跟着 OpenCV 一起挂起。
+        """
         started = time.monotonic()
         if cv2 is None:
             return StreamProbe(False, "未安装 opencv-python", elapsed_s=time.monotonic() - started)
-        stream = cls(source)
-        if not stream.open():
-            return StreamProbe(False, stream.last_error, elapsed_s=time.monotonic() - started)
-        try:
-            cap = stream._cap
-            width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
-            height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
-            fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
-            # 用不带 drain 的 read，避免测试时跳过太多帧
-            ok, _ = cap.read()
-            if not ok:
-                return StreamProbe(False, "打开成功但读不到帧（检查流是否有数据）", width, height, fps,
-                                   "ffmpeg", time.monotonic() - started)
-            return StreamProbe(True, "连接正常", width, height, fps, "ffmpeg", time.monotonic() - started)
-        except Exception as exc:  # noqa: BLE001
-            return StreamProbe(False, f"探测异常: {exc}", elapsed_s=time.monotonic() - started)
-        finally:
-            stream.close()
+        result: dict[str, StreamProbe] = {}
+
+        def work() -> None:
+            stream = cls(source, open_timeout_s=timeout_s)
+            try:
+                if not stream.open():
+                    result["probe"] = StreamProbe(False, stream.last_error)
+                    return
+                cap = stream._cap
+                width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+                height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+                fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+                # 用不带 drain 的 read，避免测试时跳过太多帧
+                ok, _ = cap.read()
+                if not ok:
+                    result["probe"] = StreamProbe(
+                        False, "打开成功但读不到帧（检查流是否有数据）", width, height, fps, "ffmpeg"
+                    )
+                else:
+                    result["probe"] = StreamProbe(True, "连接正常", width, height, fps, "ffmpeg")
+            except Exception as exc:  # noqa: BLE001
+                result["probe"] = StreamProbe(False, f"探测异常: {exc}")
+            finally:
+                stream.close()
+
+        th = threading.Thread(target=work, name="camwatch-stream-probe", daemon=True)
+        th.start()
+        th.join(max(0.1, timeout_s))
+        probe = result.get("probe")
+        if probe is None:
+            return StreamProbe(
+                False, f"探测超时（>{timeout_s:.0f}s），流可能不可达",
+                elapsed_s=time.monotonic() - started,
+            )
+        probe.elapsed_s = time.monotonic() - started
+        return probe

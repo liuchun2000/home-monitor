@@ -229,12 +229,12 @@ class YoloPoseEstimator:
                     pass
             return self._model
 
-    def estimate(self, frame: Any, boxes: Any = None) -> FallAssessment | None:
-        """对画面里最大的那个人做姿态判断；画面没人返回 None。
+    def estimate_all(self, frame: Any, boxes: Any = None) -> list[FallAssessment]:
+        """D5：对画面里**每一个**检出的人做姿态判断，供门控"任一倒地即放行"。
 
         P1-4：给了 boxes 且启用 ROI 时，先按最大 person 框裁出 ROI 并放大再推理，
-        让人占更多像素、关键点更稳；关键点/框随后映射回原帧坐标，
-        并用**原帧尺寸**评分（hip_rel 的相对高度语义不能变）。
+        关键点/框随后映射回原帧坐标，并用**原帧尺寸**评分
+        （hip_rel 的相对高度语义不能变）。
         """
         shape = tuple(getattr(frame, "shape", (0, 0)))
         roi_info: dict[str, Any] | None = None
@@ -256,20 +256,17 @@ class YoloPoseEstimator:
         with self._lock:
             results = model(infer_frame, conf=self.conf, verbose=False)
         if not results:
-            return None
+            return []
         result = results[0]
         kp = getattr(result, "keypoints", None)
         if kp is None or len(kp) == 0:
-            return None
-
+            return []
         data_all = getattr(kp, "data", None)
         if data_all is None or len(data_all) == 0:
-            return None
+            return []
         boxes_obj = getattr(result, "boxes", None)
 
-        best_kpts: Any = None
-        best_bbox: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
-        best_area = -1.0
+        out: list[FallAssessment] = []
         for i in range(len(data_all)):
             row = data_all[i]
             try:
@@ -283,29 +280,31 @@ class YoloPoseEstimator:
                     bbox = self._bbox_from_kpts(row)
             else:
                 bbox = self._bbox_from_kpts(row)
-            area = (bbox[2] - bbox[0]) * (bbox[3] - bbox[1])
-            if area > best_area:
-                best_area, best_kpts, best_bbox = area, row, bbox  # type: ignore[assignment]
 
-        if best_kpts is None:
+            if roi_info is not None:
+                from .roi import map_box_scaled, map_points_scaled
+
+                row = map_points_scaled(row, offset, scale)
+                bbox = map_box_scaled(bbox, offset, scale)
+
+            assess = assess_pose(
+                row,
+                bbox,
+                shape,  # 原帧尺寸：hip_rel 才有正确的相对高度语义
+                threshold=self.fall_threshold,
+                min_kpt_conf=self.min_kpt_conf,
+            )
+            if roi_info is not None:
+                assess.roi = roi_info
+            out.append(assess)
+        return out
+
+    def estimate(self, frame: Any, boxes: Any = None) -> FallAssessment | None:
+        """兼容单值接口：返回面积最大的那个人的姿态判断；画面没人返回 None。"""
+        items = self.estimate_all(frame, boxes)
+        if not items:
             return None
-
-        if roi_info is not None:
-            from .roi import map_box_scaled, map_points_scaled
-
-            best_kpts = map_points_scaled(best_kpts, offset, scale)
-            best_bbox = map_box_scaled(best_bbox, offset, scale)
-
-        assess = assess_pose(
-            best_kpts,
-            best_bbox,
-            shape,  # 原帧尺寸：hip_rel 才有正确的相对高度语义
-            threshold=self.fall_threshold,
-            min_kpt_conf=self.min_kpt_conf,
-        )
-        if roi_info is not None:
-            assess.roi = roi_info
-        return assess
+        return max(items, key=lambda a: (a.bbox[2] - a.bbox[0]) * (a.bbox[3] - a.bbox[1]))
 
     @staticmethod
     def _bbox_from_kpts(row: Any) -> tuple[float, float, float, float]:
@@ -328,6 +327,25 @@ class StubPoseEstimator:
         self.script = script if script is not None else [{"is_fall": True, "score": 0.85}]
         self.threshold = threshold
         self.calls = 0
+
+    def estimate_all(self, frame: Any, boxes: Any = None) -> list[FallAssessment]:
+        """逐人脚本：脚本项为 list[dict] 时返回多人的评估结果（回归多人场景用）。"""
+        item = self.script[min(self.calls, len(self.script) - 1)] if self.script else None
+        if isinstance(item, list):
+            self.calls += 1
+            out: list[FallAssessment] = []
+            for sub in item:
+                saved = self.script
+                self.script = [sub]
+                try:
+                    a = self.estimate(frame, boxes)
+                finally:
+                    self.script = saved
+                if a is not None:
+                    out.append(a)
+            return out
+        a = self.estimate(frame, boxes)
+        return [a] if a is not None else []
 
     def estimate(self, frame: Any, boxes: Any = None) -> FallAssessment | None:
         self.calls += 1

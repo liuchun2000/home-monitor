@@ -1,7 +1,7 @@
 """命令行启动器。
 
 用法：
-    python -m camwatch.cli                      # 读 .env，默认 0.0.0.0:8080
+    python -m camwatch.cli                      # 读 .env，默认 127.0.0.1:8080
     python -m camwatch.cli --port 9000 --reload
     CAMWATCH_STUB=1 python -m camwatch.cli      # 演示模式，无需摄像头与模型
     python -m camwatch.cli --check              # 只做自检：配置、依赖、数据库
@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+from pathlib import Path
 
 from .config import Settings
 
@@ -27,6 +28,7 @@ def _check(settings: Settings) -> int:
     lines.append(f"媒体基地址: {settings.media_rtsp_base}")
     lines.append(f"YOLO: {settings.yolo_model} device={settings.yolo_device} conf={settings.yolo_conf}")
     lines.append(f"VLM: {settings.vlm_model} @ {settings.vlm_base_url}")
+    lines.append(f"监听: {settings.host}:{settings.port}")
 
     if not stub:
         try:
@@ -44,6 +46,55 @@ def _check(settings: Settings) -> int:
         except ImportError:
             ok = False
             lines.append("[缺失] httpx：pip install -r requirements.txt")
+
+        # D14：补齐此前 --check 没覆盖、却决定真实模式能否跑通的三项
+        # 权重检查不止看"文件在不在"：本机曾出现 110KB 的残缺 yolov8n-pose.pt，
+        # 文件存在但 zip 里没有 data.pkl，首次推理必失败。
+        for label, model in (("YOLO 权重", settings.yolo_model), ("姿态权重", settings.pose_model)):
+            p = Path(model)
+            if not p.exists():
+                lines.append(
+                    f"[提示] {label} {model} 不在本地，首次推理时 ultralytics 会自动下载（需联网）"
+                )
+                continue
+            try:
+                import zipfile
+
+                with zipfile.ZipFile(p) as z:
+                    valid = any(n.endswith("data.pkl") for n in z.namelist())
+                if valid:
+                    lines.append(f"[可用] {label}: {p}")
+                else:
+                    ok = False
+                    lines.append(
+                        f"[警告] {label} {p} 疑似不完整（{p.stat().st_size} bytes，缺少 data.pkl）；"
+                        "删除该文件让 ultralytics 重新下载，否则首次推理会失败"
+                    )
+            except Exception as exc:  # noqa: BLE001
+                ok = False
+                lines.append(f"[警告] {label} {p} 无法读取: {exc}")
+        if settings.face_enabled:
+            try:
+                import insightface  # noqa: F401
+                import onnxruntime  # noqa: F401
+
+                lines.append("[可用] insightface / onnxruntime（人脸比对）")
+            except ImportError as exc:
+                lines.append(
+                    f"[提示] 人脸比对依赖缺失（{exc}），陌生人规则将退回纯 VLM 判断；"
+                    "如需启用：pip install insightface==0.7.3 onnxruntime==1.20.1"
+                )
+        from .api.routes import _probe_vlm
+
+        reachable, err = _probe_vlm(settings, stub)
+        if reachable:
+            lines.append("[可用] VLM 服务")
+        else:
+            ok = False
+            lines.append(
+                f"[警告] VLM 服务不可用：{err}；真实模式不会产生判定结果。"
+                f"请启动 Ollama 并 pull {settings.vlm_model}"
+            )
 
     print("\n".join(lines))
     return 0 if ok else 1

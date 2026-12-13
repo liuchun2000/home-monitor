@@ -173,6 +173,8 @@ class CameraStatus(BaseModel):
     yolo_hits: int = 0
     prefetch_frames: int = 0     # P1-3：后台预取的小图帧数（不含 YOLO 采样帧）
     vlm_calls: int = 0
+    vlm_errors: int = 0      # VLM 请求失败累计次数（含超时、连接失败、JSON 解析失败）
+    degraded: bool = False   # 最近一次 VLM 请求是否失败：供 /api/status 显示明确降级态
     incidents: int = 0
     last_sample_ts: float = 0.0
     last_error: str = ""

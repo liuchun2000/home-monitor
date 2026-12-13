@@ -18,7 +18,8 @@ httpx==0.28.1                # 调用 OpenAI 兼容 /chat/completions
 paho-mqtt==2.1.0             # MQTT 客户端，on_incident 回调把事件发布到总线
 
 # --- P1 可选：人脸比对（陌生人初筛）---
-# 不装则 CAMWATCH_FACE_ENABLED 自动失效，陌生人规则退回纯 VLM 判断。
+# 不装则人脸组件显式判为不可用（CAMWATCH_FACE_ENABLED 不再"看起来开着"），
+# 陌生人规则按文档承诺退回纯 VLM 判断；/api/health 与「家人库」页会显示回退提示。
 # 安装：pip install insightface==0.7.3 onnxruntime==1.20.1
 # insightface==0.7.3
 # onnxruntime==1.20.1

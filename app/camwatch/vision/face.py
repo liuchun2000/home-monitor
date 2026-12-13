@@ -37,16 +37,22 @@ _IMG_EXT = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 
 @dataclass
 class FaceAssessment:
-    """一次人脸比对的结果（针对画面里"最像家人"的那张脸）。"""
+    """一次人脸比对的结果。
 
-    known: bool = False                # 是否匹配到家人
-    unknown: bool = False              # 是否**确认**为陌生人（检出人脸 + 家人库非空 + 低于阈值）
+    聚合字段（similarity/best_name/known）仍指"最像家人的那张脸"，
+    D5 新增 per_face 记录**每一张**可用人脸的判断，供门控逐脸放行。
+    """
+
+    known: bool = False                # 最像家人的那张脸是否匹配到家人
+    unknown: bool = False              # 是否存在**确认**为陌生人的脸（家人库非空 + 低于阈值）
     best_name: str = ""                # 最相似的家人姓名
     similarity: float = 0.0            # 最高余弦相似度
     faces: int = 0                     # 检出的人脸数量
     reason: str = ""
     bbox: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
     roi: dict[str, Any] | None = None
+    per_face: list[dict[str, Any]] = field(default_factory=list)
+    gallery_size: int = 0              # 家人库人数；0 表示库空，门控应跳过而非判陌生人
 
     def as_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -56,7 +62,10 @@ class FaceAssessment:
             "similarity": round(self.similarity, 3),
             "faces": self.faces,
             "reason": self.reason,
+            "gallery_size": self.gallery_size,
         }
+        if self.per_face:
+            out["per_face"] = self.per_face[:10]
         if self.roi is not None:
             out["roi"] = self.roi
         return out
@@ -217,7 +226,11 @@ class InsightFaceRecognizer:
         return True
 
     # ---------------------------------------------------------------- recognize
-    def recognize(self, frame: Any, boxes: Any = None) -> FaceAssessment:
+    def recognize(
+        self, frame: Any, boxes: Any = None, *, threshold: float | None = None
+    ) -> FaceAssessment:
+        # D4：门控把规则级 face_threshold 传进来，识别器不再自行用全局阈值判 known。
+        thr = float(self.threshold if threshold is None else threshold)
         # P1-4：人框很小时先裁 ROI 并放大再检测，让远处人脸像素变大、达到 min_face_px。
         # 放大倍数记下来，min_face_px 与最终 bbox 都按放大后的图处理，
         # bbox 再映射回原帧（仅证据展示用，比对只用 embedding）。
@@ -260,13 +273,30 @@ class InsightFaceRecognizer:
         with self._lock:
             gallery = dict(self._gallery)
 
+        # D5：逐张脸比对，per_face 保留每张脸的相似度/最相似家人/是否家人。
+        # 聚合字段仍取"最像家人"的那张，保持 FaceAssessment 既有语义。
+        per_face: list[dict[str, Any]] = []
         best_name, best_sim, best_bbox = "", -1.0, usable[0][1]
         for face, bbox in usable:
             emb = np.asarray(face.normed_embedding, dtype="float32")
+            face_name, face_sim = "", -1.0
             for name, ref in gallery.items():
                 sim = float(np.dot(emb, ref))
-                if sim > best_sim:
-                    best_name, best_sim, best_bbox = name, sim, bbox
+                if sim > face_sim:
+                    face_name, face_sim = name, sim
+            if face_sim > best_sim:
+                best_name, best_sim, best_bbox = face_name, face_sim, bbox
+            mapped = bbox
+            if roi_info is not None:
+                from .roi import map_box_scaled
+
+                mapped = map_box_scaled(bbox, offset, scale)
+            per_face.append({
+                "similarity": round(max(0.0, face_sim), 3),
+                "best_name": face_name,
+                "known": bool(gallery) and face_sim >= thr,
+                "bbox": [round(float(v), 1) for v in mapped],
+            })
 
         if roi_info is not None:
             from .roi import map_box_scaled
@@ -281,22 +311,28 @@ class InsightFaceRecognizer:
                 reason="家人库为空，无法确认身份",
                 bbox=best_bbox,
                 roi=roi_info,
+                per_face=per_face,
+                gallery_size=0,
             )
 
-        known = best_sim >= self.threshold
+        known = best_sim >= thr
+        strangers = [p for p in per_face if not p["known"]]
         return FaceAssessment(
             known=known,
-            unknown=bool(gallery) and not known,
-            best_name=best_name if known else "",
+            unknown=bool(strangers),
+            best_name=best_name,
             similarity=max(0.0, best_sim),
             faces=len(usable),
             reason=(
-                f"匹配家人 {best_name}（sim={best_sim:.2f}）"
+                f"最像家人的脸匹配 {best_name}（sim={best_sim:.2f}）"
+                + (f"，另有 {len(strangers)} 张脸低于阈值 {thr:.2f}" if strangers else "")
                 if known
-                else f"最高相似度 {best_sim:.2f} < 阈值 {self.threshold:.2f}，判为陌生人"
+                else f"最高相似度 {best_sim:.2f} < 阈值 {thr:.2f}，判为陌生人"
             ),
             bbox=best_bbox,
             roi=roi_info,
+            per_face=per_face,
+            gallery_size=len(gallery),
         )
 
 
@@ -309,24 +345,45 @@ class StubFaceRecognizer:
         self.threshold = threshold
         self.calls = 0
 
-    def recognize(self, frame: Any, boxes: Any = None) -> FaceAssessment:
+    def recognize(
+        self, frame: Any, boxes: Any = None, *, threshold: float | None = None
+    ) -> FaceAssessment:
         self.calls += 1
         if not self.script:
             return FaceAssessment(faces=0, reason="stub 未配置")
         item = self.script[min(self.calls - 1, len(self.script) - 1)]
         if isinstance(item, FaceAssessment):
             return item
+        thr = float(self.threshold if threshold is None else threshold)
         data = dict(item or {})
-        known = bool(data.get("known", False))
-        sim = float(data.get("similarity", 0.85 if known else 0.18))
+        sim = float(data.get("similarity", 0.85 if data.get("known") else 0.18))
         faces = int(data.get("faces", 1))
+        gallery_size = int(data.get("gallery_size", 1))
+        # 支持 per_faces 脚本项，用来构造"家人 + 陌生人同框"的回归场景
+        raw_per = data.get("per_faces")
+        if raw_per is None:
+            raw_per = [
+                {"similarity": sim, "best_name": str(data.get("best_name", "家人")), "known": sim >= thr}
+            ] * max(1, faces) if faces else []
+        per_face: list[dict[str, Any]] = []
+        for p in raw_per:
+            p = dict(p)
+            s = float(p.get("similarity", sim))
+            p["similarity"] = round(s, 3)
+            # D4：known 一律按传入阈值重算，与识别器行为一致
+            p["known"] = bool(gallery_size) and s >= thr
+            p.setdefault("best_name", "家人" if p["known"] else "")
+            per_face.append(p)
+        known = bool(gallery_size) and sim >= thr
         return FaceAssessment(
             known=known,
-            unknown=bool(data.get("unknown", (not known) and faces > 0)),
+            unknown=bool(gallery_size) and faces > 0 and any(not p["known"] for p in per_face),
             best_name=str(data.get("best_name", "家人" if known else "")),
             similarity=sim,
             faces=faces,
             reason=str(data.get("reason", "stub")),
+            per_face=per_face,
+            gallery_size=gallery_size,
         )
 
 

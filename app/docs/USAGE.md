@@ -53,7 +53,7 @@ CAMWATCH_MEDIA_RTSP_BASE=rtsp://127.0.0.1:58554   # mediamtx RTSP（默认 8554�
 CAMWATCH_MQTT_ENABLED=1
 CAMWATCH_MQTT_HOST=127.0.0.1
 CAMWATCH_MQTT_PORT=60102                          # emqx MQTT（默认 1883，本机映射成 60102）
-CAMWATCH_HOST=0.0.0.0
+CAMWATCH_HOST=127.0.0.1
 CAMWATCH_PORT=8080
 ```
 
@@ -72,11 +72,20 @@ docker start goofy_austin emqx10
 ### 1.4 验证测试视频
 
 ```bash
-ls -lh /Users/chunliu/work/github/video/people_small.mp4
-# 应存在，约 591KB / 12 秒 / 640x360
+ls -lh /Users/chunliu/work/github/video/fall_mix_input.mp4
+# 默认视频：约 12MB / 55 秒 / 1280x720 / 30fps（9 次跌倒样本，含标注时间点）
 ```
 
-这个视频来自 Pexels 公开素材，已裁成小片段，专门用来模拟"摄像头画面"。
+默认推流视频已换成 `fall_mix_input.mp4`：来自公开跌倒检测样本的剪辑合集，包含 9 次跌倒，每段从跌倒前约 2 秒开始，适合验证摔倒规则的姿态初筛、时序窗口和冷却节奏。统一视频目录里还有几个可选片段：
+
+| 文件 | 规格 | 用途 |
+|---|---|---|
+| `fall_mix_input.mp4` | 1280×720 / 30fps / 55s | **默认**；9 次跌倒样本，验证摔倒规则 |
+| `ice_3min.mp4` | 1280×720 / 25fps / 180s | 长时间推流稳定性、采样/冷却节奏、重复告警压制 |
+| `store-aisle-detection.mp4` | 720×404 / ~60fps / 65s | 固定监控视角的 person / 陌生人规则 |
+| `people_small.mp4` | 640×360 / 15fps / 12s | 低分辨率快速联调（旧默认） |
+
+跌倒标注时间点见 `video/README.md`（按片内秒数），可直接对照事件落库时间。
 
 ---
 
@@ -126,8 +135,11 @@ cd /Users/chunliu/work/github/home-monitor-co/app
 # 演示模式：不需要视频/容器/模型，用合成源跑通链路（最快熟悉界面）
 ./scripts/start_all.sh --stub
 
-# 换一个视频推流
-./scripts/start_all.sh --video /Users/chunliu/work/github/video/other.mp4
+# 换一个视频推流：纯文件名会在统一视频目录下查找
+./scripts/start_all.sh --video ice_3min.mp4
+
+# 也可以用绝对路径指定任意视频
+./scripts/start_all.sh --video /path/to/your_camera.mp4
 
 # 换推流路径（对应界面摄像头的 ingest_path）
 ./scripts/start_all.sh --path cam_backyard
@@ -145,7 +157,7 @@ cd /Users/chunliu/work/github/home-monitor-co/app
 ./scripts/start_all.sh --check
 ```
 
-参数可以组合，例如 `--video x.mp4 --path cam2 --port 9000`。完整列表见 `./scripts/start_all.sh --help`。
+参数可以组合，例如 `--video ice_3min.mp4 --path cam2 --port 9000`。`--video` 既接受纯文件名（自动在 `/Users/chunliu/work/github/video/` 下查找），也接受绝对路径；完整列表见 `./scripts/start_all.sh --help`。
 
 #### 停止
 
@@ -171,16 +183,18 @@ docker ps --format '{{.Names}}\t{{.Status}}' | grep -E 'goofy_austin|emqx10'
 
 ```bash
 cd /Users/chunliu/work/github/home-monitor-co/app
-./scripts/push_to_mediamtx.sh /Users/chunliu/work/github/video/people_small.mp4 cam_front_door 58554
+./scripts/push_to_mediamtx.sh fall_mix_input.mp4 cam_front_door 58554
 ```
 
 它会持续推流（前台运行，日志滚动），保持这个终端不要关。含义：
 
 ```
-用法: push_to_mediamtx.sh <视频路径> <推流路径> <RTSP端口>
-                          └─可省略─┘  └─可省略──┘ └─可省略─┘
-省略时默认: people_small.mp4 / cam_front_door / 58554
+用法: push_to_mediamtx.sh <视频> <推流路径> <RTSP端口>
+                          └可省略┘  └─可省略──┘ └─可省略─┘
+省略时默认: fall_mix_input.mp4 / cam_front_door / 58554
 ```
+
+`<视频>` 可写纯文件名（在统一视频目录下查找），也可写绝对路径；后两个参数省略时分别用 `cam_front_door` 和 `58554`。
 
 #### 步骤 3：验证拉流（终端 3，可选但建议）
 
@@ -189,7 +203,7 @@ cd /Users/chunliu/work/github/home-monitor-co/app
 ./scripts/probe_stream.sh
 # 预期输出：
 # 拉流: rtsp://127.0.0.1:58554/cam_front_door
-# 已连接: 640x360
+# 已连接: 1280x720（默认视频；若换成 people_small.mp4 则为 640x360）
 # 5 次取帧成功 5 次, 耗时 0.13s
 ```
 
@@ -201,12 +215,12 @@ cd /Users/chunliu/work/github/home-monitor-co/app
 cd /Users/chunliu/work/github/home-monitor-co/app
 
 # 真实模式
-.venv/bin/python -m camwatch.cli --host 0.0.0.0 --port 8080
+.venv/bin/python -m camwatch.cli --port 8080
 
 # 或演示模式（无需视频/模型）：CAMWATCH_STUB=1 .venv/bin/python -m camwatch.cli
 ```
 
-启动前可先自检：`CAMWATCH_STUB=0 .venv/bin/python -m camwatch.cli --check`（打印配置与依赖，不启动）。
+启动前可先自检：`CAMWATCH_STUB=0 .venv/bin/python -m camwatch.cli --check`（打印配置、依赖、姿态/人脸组件真实可用性与 VLM 服务可达性，不启动；VLM 不可达时会明确告警并返回非 0）。
 
 启动后打开 **http://localhost:8080**。
 
@@ -242,7 +256,7 @@ cd /Users/chunliu/work/github/home-monitor-co/app
 
 | 页签 | 你能做什么 |
 |---|---|
-| **运行状态** | 看每个摄像头的管道当前状态（巡检中 / 触发中 / 送 VLM / 冷却中）、采样帧数、YOLO 命中次数、VLM 调用次数；每行有「启动 / 停止」按钮；每 2 秒自动刷新 |
+| **运行状态** | 看每个摄像头的管道当前状态（巡检中 / 触发中 / 送 VLM / 冷却中）、采样帧数、YOLO 命中次数、VLM 调用次数与失败次数/降级态；每行有「启动 / 停止」按钮；每 2 秒自动刷新 |
 | **空间管理** | 新增 / 删除逻辑区域（客厅大门、楼梯、走廊、卧室…）；表单：名称 + 说明 |
 | **摄像头** | 新增 / 测试流 / 启停 / 删除摄像头；见下方 3.3 字段说明 |
 | **事件规则** | 查看预置的 5 类规则（摔倒、陌生人、宠物出现、窗户未关、漏水），点「编辑」改参数，点「+ 新建规则」加自定义规则；改完点「保存」即生效 |
@@ -291,7 +305,8 @@ cd /Users/chunliu/work/github/home-monitor-co/app
 > ./scripts/push_ctl.sh restart    # 重启推流
 >
 > # 临时换视频/换路径（不启动整套应用）：
-> PUSH_VIDEO=/Users/chunliu/work/github/video/other.mp4 PUSH_PATH=cam2 ./scripts/push_ctl.sh start
+> PUSH_VIDEO=ice_3min.mp4 PUSH_PATH=cam2 ./scripts/push_ctl.sh start
+> # 同样支持绝对路径：PUSH_VIDEO=/path/to/your_camera.mp4 ...
 > ```
 >
 > 这是管理"模拟摄像头推流"的**独立开关**：只控制 ffmpeg 推流，不动 camwatch 应用和容器。日常最常用的是无参数 `./scripts/push_ctl.sh` 一键切换。
@@ -300,7 +315,7 @@ cd /Users/chunliu/work/github/home-monitor-co/app
 
 ```bash
 cd /Users/chunliu/work/github/home-monitor-co/app
-./scripts/start_all.sh --video /Users/chunliu/work/github/video/other.mp4 --path cam2
+./scripts/start_all.sh --video ice_3min.mp4 --path cam2
 ```
 
 **方式二（手动）**：停掉旧推流，重新推：
@@ -311,7 +326,7 @@ pkill -f "rtsp://127.0.0.1:58554/cam_" ; pkill -f "push_to_mediamtx.sh"
 
 # 推新视频
 cd /Users/chunliu/work/github/home-monitor-co/app
-./scripts/push_to_mediamtx.sh /Users/chunliu/work/github/video/other.mp4 cam_front_door 58554
+./scripts/push_to_mediamtx.sh ice_3min.mp4 cam_front_door 58554
 ```
 
 **如果只有大视频，先裁成小片段**（省资源、推流更稳）：
@@ -495,7 +510,7 @@ cd /Users/chunliu/work/github/home-monitor-co/app
 | emqx neuron | 17000 / 19081 |
 | 告警主题 | `camwatch/incident/<camera_id>/<type>` |
 | 统一视频目录 | `/Users/chunliu/work/github/video/` |
-| 测试视频 | `people_small.mp4` |
+| 默认测试视频 | `fall_mix_input.mp4`（可用 `--video` / `PUSH_VIDEO` 指定其它，支持文件名或绝对路径） |
 | 应用目录 | `/Users/chunliu/work/github/home-monitor-co/app/` |
 | 配置文件 | `app/.env` |
 | 数据库 | `app/data/camwatch.db` |
@@ -507,7 +522,7 @@ cd /Users/chunliu/work/github/home-monitor-co/app
 # 整套启停（应用 + 容器检查 + 推流）
 ./scripts/start_all.sh                 # 真实模式 + 推流
 ./scripts/start_all.sh --stub          # 演示模式
-./scripts/start_all.sh --video X --path cam2 --port 9000
+./scripts/start_all.sh --video ice_3min.mp4 --path cam2 --port 9000
 ./scripts/start_all.sh --check         # 体检
 ./scripts/stop_all.sh                  # 兜底清理
 

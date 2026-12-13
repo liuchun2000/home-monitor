@@ -2,9 +2,10 @@
 # camwatch 一键启动：拉起依赖容器 -> 视频推流 -> 应用服务，Ctrl+C 优雅收尾。
 #
 # 用法：
-#   ./scripts/start_all.sh                    # 默认真实模式 + 推流（用统一视频目录的 people_small.mp4）
-#   ./scripts/start_all.sh --stub             # 演示模式：不推流、不开 MQTT，用合成源跑通链路
-#   ./scripts/start_all.sh --video /path.mp4  # 指定推流视频
+#   ./scripts/start_all.sh                         # 默认真实模式 + 推流（统一视频目录的 fall_mix_input.mp4：9 次跌倒样本）
+#   ./scripts/start_all.sh --stub                  # 演示模式：不推流、不开 MQTT，用合成源跑通链路
+#   ./scripts/start_all.sh --video fall_mix_input.mp4   # 按文件名指定（自动在统一视频目录下查找）
+#   ./scripts/start_all.sh --video /path/to/a.mp4       # 按路径指定任意视频（相对路径按当前目录解析）
 #   ./scripts/start_all.sh --path cam1        # 指定 mediamtx 推流路径
 #   ./scripts/start_all.sh --no-push          # 不推流（已有摄像头直连 / 已有推流时）
 #   ./scripts/start_all.sh --no-broker        # 不检查/启动 emqx
@@ -18,7 +19,17 @@ set -euo pipefail
 
 APP_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 VIDEO_DIR="/Users/chunliu/work/github/video"
-DEFAULT_VIDEO="$VIDEO_DIR/people_small.mp4"
+DEFAULT_VIDEO="$VIDEO_DIR/fall_mix_input.mp4"
+
+# --video / PUSH_VIDEO 支持两种写法：
+#   1) 纯文件名（如 fall_mix_input.mp4）→ 自动到 VIDEO_DIR 下查找
+#   2) 含 / 的路径（绝对或相对）→ 原样使用
+resolve_video() {
+  case "$1" in
+    */*) printf '%s' "$1" ;;
+    *)   printf '%s/%s' "$VIDEO_DIR" "$1" ;;
+  esac
+}
 MEDIAMTX_CONTAINER="goofy_austin"   # RTSP 宿主端口 58554
 EMQX_CONTAINER="emqx10"            # MQTT 宿主端口 60102
 RTSP_PORT=58554
@@ -40,7 +51,7 @@ usage() {
 while [ $# -gt 0 ]; do
   case "$1" in
     --stub)      MODE="stub"; DO_PUSH=0; shift ;;
-    --video)     VIDEO="${2:?--video 需要路径}"; shift 2 ;;
+    --video)     VIDEO="$(resolve_video "${2:?--video 需要路径或文件名}")"; shift 2 ;;
     --path)      PATH_NAME="${2:?--path 需要路径名}"; shift 2 ;;
     --no-push)   DO_PUSH=0; shift ;;
     --no-broker) DO_BROKER=0; shift ;;
@@ -95,7 +106,7 @@ command -v nc >/dev/null 2>&1 && ok "nc 已安装" || warn "缺少 nc，端口�
 [ -x "$APP_DIR/.venv/bin/python" ] && ok "Python venv 就绪 ($APP_DIR/.venv)" || { err "缺少 .venv，请先：python3.11 -m venv .venv && .venv/bin/pip install -r requirements.txt"; need_fail=1; }
 [ -f "$APP_DIR/.env" ] && ok ".env 已存在" || { err "缺少 .env，请先：cp .env.example .env"; need_fail=1; }
 if [ "$MODE" = "real" ] && [ "$DO_PUSH" = "1" ]; then
-  [ -f "$VIDEO" ] && ok "推流视频存在: $VIDEO ($(du -h "$VIDEO" | cut -f1))" || { err "视频不存在: $VIDEO（用 --video 指定或用 --stub）"; need_fail=1; }
+  [ -f "$VIDEO" ] && ok "推流视频存在: $VIDEO ($(du -h "$VIDEO" | cut -f1))" || { err "视频不存在: ${VIDEO}（用 --video 指定或用 --stub）"; need_fail=1; }
 fi
 if [ "$need_fail" != "0" ]; then
   err "依赖体检未通过，请按提示修复后重试"
@@ -118,7 +129,7 @@ if [ "$DO_BROKER" = "1" ]; then
       docker start "$EMQX_CONTAINER" >/dev/null && ok "emqx 已启动"
     fi
   else
-    warn "未找到 emqx 容器 $EMQX_CONTAINER，跳过（ MQTT 通知将连不上，可用 --no-broker 关闭提示）"
+    warn "未找到 emqx 容器 ${EMQX_CONTAINER}，跳过（ MQTT 通知将连不上，可用 --no-broker 关闭提示）"
   fi
   port_open "$MQTT_PORT" && ok "MQTT 端口 $MQTT_PORT 可连接" || warn "MQTT 端口 $MQTT_PORT 未监听（emqx 可能仍在启动，稍等）"
 else
@@ -134,7 +145,7 @@ if [ "$MODE" = "real" ]; then
       docker start "$MEDIAMTX_CONTAINER" >/dev/null && ok "mediamtx 已启动"
     fi
   else
-    err "未找到 mediamtx 容器 $MEDIAMTX_CONTAINER（真实模式需要它做推流中转；或用 --no-push + direct 摄像头）"
+    err "未找到 mediamtx 容器 ${MEDIAMTX_CONTAINER}（真实模式需要它做推流中转；或用 --no-push + direct 摄像头）"
     exit 1
   fi
   sleep 1
@@ -149,14 +160,24 @@ if [ "$DO_PUSH" = "1" ]; then
   "$APP_DIR/scripts/push_to_mediamtx.sh" "$VIDEO" "$PATH_NAME" "$RTSP_PORT" \
     > "$VIDEO_DIR/push.log" 2>&1 &
   PUSH_PID=$!
-  sleep 3
   if kill -0 "$PUSH_PID" 2>/dev/null; then
     ok "推流进程已启动 (PID $PUSH_PID)，日志: $VIDEO_DIR/push.log"
-    # 尝试拉流验证（非致命）
-    if "$APP_DIR/scripts/probe_stream.sh" "$RTSP_URL" >/dev/null 2>&1; then
-      ok "拉流验证通过：$RTSP_URL"
-    else
-      warn "拉流暂未成功（流可能仍在建立），稍后可在界面测试流"
+    # 等流真正可读再启动应用：mediamtx 在 ffmpeg 发布 path 之前会对 DESCRIBE 返回 404，
+    # 应用 worker 这时候拉流会刷 "[rtsp @ ...] method DESCRIBE failed: 404"。
+    # 探针探测期间的 ffmpeg 报错属正常重试，重定向掉，只在最终失败时输出。
+    READY=0
+    for i in $(seq 1 15); do
+      if "$APP_DIR/scripts/probe_stream.sh" "$RTSP_URL" >/dev/null 2>&1; then
+        ok "拉流验证通过：${RTSP_URL}（等待 ${i}s）"
+        READY=1
+        break
+      fi
+      kill -0 "$PUSH_PID" 2>/dev/null || break
+      sleep 1
+    done
+    if [ "$READY" != "1" ]; then
+      warn "拉流在 15s 内未就绪（应用仍会启动，worker 会自动重连）；可查看 $VIDEO_DIR/push.log"
+      tail -6 "$VIDEO_DIR/push.log" >&2 || true
     fi
   else
     err "推流进程启动失败，查看日志: $VIDEO_DIR/push.log"
@@ -169,8 +190,9 @@ fi
 
 # ---------- 4. 应用服务 ----------
 section "4/4 启动 camwatch 应用"
-APP_ARGS=(--host 0.0.0.0)
-[ -n "$PORT_OVERRIDE" ] && APP_ARGS+=(--port "$PORT_OVERRIDE")
+# D11：不再强制 --host 0.0.0.0，监听地址交给 .env 的 CAMWATCH_HOST
+#（默认 127.0.0.1）。需要局域网访问时显式设置 CAMWATCH_HOST 并配置 CAMWATCH_API_TOKEN。
+# 不用空数组传参：macOS 自带 bash 3.2 在 set -u 下展开 "${ARR[@]}" 会报 unbound variable。
 if [ "$MODE" = "stub" ]; then
   export CAMWATCH_STUB=1
   export CAMWATCH_MQTT_ENABLED=0
@@ -187,6 +209,10 @@ echo ""
 
 # 前台运行应用；子进程方式以便 trap 在退出时清理推流
 cd "$APP_DIR"
-"$APP_DIR/.venv/bin/python" -m camwatch.cli "${APP_ARGS[@]}" &
+if [ -n "$PORT_OVERRIDE" ]; then
+  "$APP_DIR/.venv/bin/python" -m camwatch.cli --port "$PORT_OVERRIDE" &
+else
+  "$APP_DIR/.venv/bin/python" -m camwatch.cli &
+fi
 APP_PID=$!
 wait "$APP_PID" || true

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import re
 import time
 from dataclasses import dataclass
@@ -18,6 +19,8 @@ try:
 except ImportError:  # pragma: no cover
     cv2 = None  # type: ignore[assignment]
 
+logger = logging.getLogger(__name__)
+
 
 @dataclass
 class VlmVerdict:
@@ -27,6 +30,8 @@ class VlmVerdict:
     raw: dict[str, Any]
     elapsed_s: float = 0.0
     error: str = ""
+    frames_used: int = 0          # 实际送进模型的帧数（可能因上下文预算被裁剪）
+    frames_dropped: int = 0       # 因上下文预算被丢弃的帧数
 
     @property
     def ok(self) -> bool:
@@ -65,15 +70,27 @@ class VlmClient:
         base_url: str,
         api_key: str,
         model: str,
-        timeout_s: float = 60.0,
+        timeout_s: float = 180.0,
         jpeg_quality: int = 80,
+        context_tokens: int = 8192,
+        tokens_per_image: int = 1100,
+        prompt_tokens: int = 400,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.model = model
         self.timeout_s = timeout_s
         self.jpeg_quality = jpeg_quality
+        # 上下文预算：Ollama 对每张图按固定 token 估算，超了直接 400
+        self.context_tokens = context_tokens
+        self.tokens_per_image = max(1, tokens_per_image)
+        self.prompt_tokens = max(0, prompt_tokens)
         self._client: Any = None
+
+    @property
+    def max_frames(self) -> int:
+        """按上下文预算能送的最大帧数（至少 1 帧）。"""
+        return max(1, (self.context_tokens - self.prompt_tokens) // self.tokens_per_image)
 
     def _http(self) -> Any:
         if self._client is None:
@@ -111,6 +128,15 @@ class VlmClient:
         started = time.monotonic()
         if not frames:
             return VlmVerdict(False, 0.0, "无帧可分析", {}, error="空帧列表")
+        # 上下文预算裁剪：宁可少送几帧，也不要让整次请求被 400 拒掉（D15）。
+        limit = self.max_frames
+        used = list(frames[:limit])
+        dropped = max(0, len(frames) - len(used))
+        if dropped:
+            logger.warning(
+                "VLM 输入裁剪: %d 帧 -> %d 帧（上下文 %d tokens，每图约 %d），丢弃 %d 帧",
+                len(frames), len(used), self.context_tokens, self.tokens_per_image, dropped,
+            )
         try:
             content: list[dict[str, Any]] = [
                 {
@@ -118,12 +144,13 @@ class VlmClient:
                     "text": (
                         f"{prompt}\n\n严格按以下 JSON Schema 输出，只输出 JSON 对象本身：\n"
                         f"{json.dumps(schema, ensure_ascii=False)}\n\n"
-                        "以下为按时间顺序排列的连续帧："
+                        "字段名必须是 Schema 里的英文字段，不得翻译、改写或增加其他字段。\n\n"
+                        f"以下为按时间顺序排列的连续帧（共 {len(used)} 帧）："
                     ),
                 }
             ]
-            for idx, frame in enumerate(frames, 1):
-                content.append({"type": "text", "text": f"[帧 {idx}/{len(frames)}]"})
+            for idx, frame in enumerate(used, 1):
+                content.append({"type": "text", "text": f"[帧 {idx}/{len(used)}]"})
                 content.append(
                     {
                         "type": "image_url",
@@ -138,7 +165,10 @@ class VlmClient:
                 "response_format": {"type": "json_object"},
             }
             resp = self._http().post("/chat/completions", json=payload)
-            resp.raise_for_status()
+            if resp.status_code >= 400:
+                # 把服务端错误正文带出来（如 "exceeds the available context size"），
+                # 否则 raise_for_status 只剩 "400 Bad Request"，无法定位原因。
+                raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:300]}")
             data = resp.json()
             text = data["choices"][0]["message"]["content"]
             raw = _extract_json(text)
@@ -155,10 +185,13 @@ class VlmClient:
                 reason=reason,
                 raw=raw,
                 elapsed_s=time.monotonic() - started,
+                frames_used=len(used),
+                frames_dropped=dropped,
             )
         except Exception as exc:  # noqa: BLE001
             return VlmVerdict(
-                False, 0.0, "", {}, elapsed_s=time.monotonic() - started, error=str(exc)
+                False, 0.0, "", {}, elapsed_s=time.monotonic() - started, error=str(exc),
+                frames_used=len(used), frames_dropped=dropped,
             )
 
 

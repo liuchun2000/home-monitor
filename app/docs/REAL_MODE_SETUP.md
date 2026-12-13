@@ -177,7 +177,10 @@ CAMWATCH_FACE_MIN_PX=48
 CAMWATCH_VLM_BASE_URL=http://127.0.0.1:11434/v1
 CAMWATCH_VLM_API_KEY=ollama
 CAMWATCH_VLM_MODEL=qwen2.5vl:7b
-CAMWATCH_VLM_TIMEOUT=120
+CAMWATCH_VLM_TIMEOUT=180
+CAMWATCH_VLM_CONTEXT_TOKENS=8192
+CAMWATCH_VLM_TOKENS_PER_IMAGE=1100
+CAMWATCH_VLM_PROMPT_TOKENS=400
 
 # 帧处理
 CAMWATCH_FRAME_WIDTH=640
@@ -185,7 +188,7 @@ CAMWATCH_JPEG_QUALITY=80
 CAMWATCH_RING_MAX_FRAMES=300
 
 # Web 服务
-CAMWATCH_HOST=0.0.0.0
+CAMWATCH_HOST=127.0.0.1
 CAMWATCH_PORT=8080
 CAMWATCH_AUTO_START=1
 CAMWATCH_LOG_LEVEL=INFO
@@ -199,12 +202,13 @@ CAMWATCH_LOG_LEVEL=INFO
 | `CAMWATCH_YOLO_DEVICE` | 无 NVIDIA GPU 填 `cpu`；有 CUDA 版 torch 可试 `cuda` |
 | `CAMWATCH_VLM_BASE_URL` | Ollama 默认 `http://127.0.0.1:11434/v1`；其他服务必须包含 `/v1` |
 | `CAMWATCH_VLM_MODEL` | 必须是 VLM 服务里实际存在的模型名（Ollama 要带 tag） |
-| `CAMWATCH_VLM_TIMEOUT` | 首次加载大模型较慢，建议 120 秒；仍超时再加大或换小模型 |
+| `CAMWATCH_VLM_TIMEOUT` | 7B 多图实测 10～113s，默认 180 秒；超时会被判成 VLM 失败并短重试 |
+| `CAMWATCH_VLM_CONTEXT_TOKENS` / `CAMWATCH_VLM_TOKENS_PER_IMAGE` | Ollama 按每图固定 ≈1050 tokens 估算（与分辨率无关），8 帧会超 8192 上下文并 400；客户端按预算自动裁帧，日志会打 `VLM 输入裁剪` |
 | `CAMWATCH_FRAME_WIDTH` | 送 YOLO 的帧会缩到这个宽度，640 是速度/精度折中 |
 | `CAMWATCH_RING_MAX_FRAMES` | 帧缓冲上限，300 足够；过大更吃内存 |
 | `CAMWATCH_POSE_ENABLED` | 关闭它等于退回"命中 person 就送 VLM"，摔倒误报会明显上升；只在姿态模型跑不动时关 |
 | `CAMWATCH_POSE_DEVICE` | 留空跟随 `CAMWATCH_YOLO_DEVICE`；姿态多跑一次推理，CPU 上会占 50～80ms/帧 |
-| `CAMWATCH_FACE_ENABLED` | 关掉后陌生人规则退回纯 VLM 判断（不稳定，只建议临时关） |
+| `CAMWATCH_FACE_ENABLED` | 关掉或缺少 insightface/onnxruntime 时人脸组件显式不可用，陌生人规则退回纯 VLM 判断（不稳定，只建议临时关）；`/api/health` 与界面会提示 |
 | `CAMWATCH_FACE_DIR` | 家人库目录，一个子目录一个姓名；界面「家人库」页上传的照片也存这里 |
 | `CAMWATCH_FACE_THRESHOLD` | 余弦相似度阈值。家人被认成陌生人→调低；陌生人被认成家人→调高 |
 
@@ -377,7 +381,7 @@ curl -s localhost:8080/api/faces | python3 -m json.tool
 ```bash
 cd app
 source .venv/bin/activate
-python -m camwatch.cli --host 0.0.0.0 --port 8080
+python -m camwatch.cli --port 8080
 ```
 
 浏览器打开：
@@ -499,7 +503,8 @@ yolov8n.pt              # 首次检测时自动下载的权重（若尚未手动
 | MediaMTX 收不到推流 | 摄像头是否支持主动推流；目标 IP 是否 camwatch 主机；路径是否与 `ingest_path` 一致；8554 是否被防火墙挡 |
 | YOLO 首次很慢/报错 | 正在下载 `yolov8n.pt`；网络无法访问模型站；CPU 推理慢；离线环境需手动放权重 |
 | 一直 `idle`，YOLO 不命中 | 画面里确实没有目标；规则 `trigger_classes` 与模型类别名不一致；`object_min_confidence` 太高 |
-| VLM 调用超时 | 模型太大、内存不足；把 `CAMWATCH_VLM_TIMEOUT` 调到 120/180；换小模型；减少 `vlm_max_frames` |
+| VLM 返回 400 "exceeds the available context size" | 帧数 × 每图 token 超上下文；客户端已自动裁帧，也可减小 `vlm_max_frames` 或增大 `CAMWATCH_VLM_CONTEXT_TOKENS` |
+| VLM 调用超时 | 模型太大、内存不足；把 `CAMWATCH_VLM_TIMEOUT` 调到 180 以上；换小模型；减少 `vlm_max_frames` |
 | VLM 返回非 JSON | 确认模型支持 `response_format=json_object`；检查 prompt；换更遵循指令的模型 |
 | 页面打不开 | 应用是否启动成功；`CAMWATCH_PORT` 是否改过；macOS 防火墙/局域网隔离 |
 | 改了 `.env` 没效果 | 需重启应用；检查是否有同名 shell 环境变量覆盖；相对路径是否基于正确工作目录 |
@@ -559,7 +564,7 @@ MediaMTX 和 Ollama 如果也要开机自启，需分别配置；Ollama App 可�
 
 ## 12. 安全与隐私
 
-- camwatch 当前**没有登录认证**，默认监听 `0.0.0.0`。只运行在可信局域网，**不要直接映射到公网**。
+- camwatch 默认只监听 `127.0.0.1`；设置 `CAMWATCH_API_TOKEN` 可启用 Bearer 令牌鉴权（管理页会提示输入）。需要局域网访问时显式改 `CAMWATCH_HOST` 并务必设置令牌，**不要直接映射到公网**。角色权限/CSRF 仍未实现。
 - 必须外网访问时，建议用 VPN 或带认证的反向代理，不要裸露 8080。
 - `.env` 含 RTSP 密码/VLM Key，不要提交到 Git；仓库已有 `.env.example` 供参考。
 - 卫生间建议只开摔倒/漏水规则，不开陌生人等描述类规则。

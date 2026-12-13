@@ -67,7 +67,7 @@ OpenCV 取帧 → YOLO 关联物初筛 → （姿态/人脸确定性初筛）→
 | `idle` | 巡检中（按 `idle_interval_s` 取帧） |
 | `triggered` | 命中关联物，加密采样中（按 `active_interval_s`） |
 | `vlm` | 正在请求 VLM 判定 |
-| `cooldown` | 判定后的冷却，防止重复告警 |
+| `cooldown` | 命中后的冷却，防止重复告警（未命中不冷却，VLM 失败短重试） |
 | `error` | 出错（详见运行状态页的错误信息） |
 
 流程如下：
@@ -193,13 +193,16 @@ CAMWATCH_FACE_MIN_PX=48
 CAMWATCH_VLM_BASE_URL=http://127.0.0.1:11434/v1
 CAMWATCH_VLM_API_KEY=ollama
 CAMWATCH_VLM_MODEL=qwen2.5vl:7b
-CAMWATCH_VLM_TIMEOUT=120
+CAMWATCH_VLM_TIMEOUT=180
+CAMWATCH_VLM_CONTEXT_TOKENS=8192
+CAMWATCH_VLM_TOKENS_PER_IMAGE=1100
+CAMWATCH_VLM_PROMPT_TOKENS=400
 
 CAMWATCH_FRAME_WIDTH=640
 CAMWATCH_JPEG_QUALITY=80
 CAMWATCH_RING_MAX_FRAMES=300
 
-CAMWATCH_HOST=0.0.0.0
+CAMWATCH_HOST=127.0.0.1
 CAMWATCH_PORT=8080
 CAMWATCH_AUTO_START=1
 CAMWATCH_LOG_LEVEL=INFO
@@ -285,7 +288,7 @@ curl http://127.0.0.1:11434/v1/models   # 应返回包含 qwen2.5vl:7b 的 JSON
 pip install insightface==0.7.3 onnxruntime==1.20.1
 ```
 
-首次识别下载 `buffalo_l` 权重约 300 MB。App Store 版 Chrome 之外、Apple Silicon 上编译 insightface 可能需要先 `pip install cmake`，装不上就先 `CAMWATCH_FACE_ENABLED=0`。
+首次识别下载 `buffalo_l` 权重约 300 MB。App Store 版 Chrome 之外、Apple Silicon 上编译 insightface 可能需要先 `pip install cmake`，装不上就先不装依赖（组件会显式判为不可用并退回纯 VLM）或 `CAMWATCH_FACE_ENABLED=0`；`/api/health` 与「家人库」页会显示回退提示。
 
 ### 4.5 启动与自检
 
@@ -293,7 +296,7 @@ pip install insightface==0.7.3 onnxruntime==1.20.1
 cd app
 source .venv/bin/activate
 python -m camwatch.cli --check                       # 只做配置/依赖自检
-python -m camwatch.cli --host 0.0.0.0 --port 8080    # 正式启动
+python -m camwatch.cli --port 8080                    # 正式启动（默认只监听 127.0.0.1）
 ```
 
 命令行参数：
@@ -303,7 +306,7 @@ python -m camwatch.cli --host 0.0.0.0 --port 8080    # 正式启动
 | `--host` | 监听地址，默认取 `CAMWATCH_HOST` |
 | `--port` | 监听端口，默认取 `CAMWATCH_PORT` |
 | `--reload` | 代码变更自动重载（开发用） |
-| `--check` | 只做配置与依赖自检后退出 |
+| `--check` | 配置/依赖/组件可用性/姿态权重/VLM 服务可达性自检后退出 |
 | `--env-file` | 指定 `.env` 路径 |
 
 打开 http://127.0.0.1:8080 （局域网其他设备用 `http://camwatch主机IP:8080`）。停止按 `Ctrl+C`。
@@ -399,7 +402,7 @@ python -m camwatch.cli --host 0.0.0.0 --port 8080    # 正式启动
 | `verdict_value` | `true` | 该字段等于此值算命中 |
 | `confidence_key` | `confidence` | 置信度字段 |
 | `confidence_threshold` | 0.6 | 置信度阈值 |
-| `cooldown_s` | 10.0 | 判定后冷却，防重复告警 |
+| `cooldown_s` | 10.0 | 仅命中后冷却，防重复告警；未命中立即回巡检，VLM 失败短重试 |
 | `severity` | `high` | 级别：`info`/`low`/`medium`/`high`/`critical` |
 | `save_evidence` | `true` | 是否保存窗口关键帧为证据图 |
 
@@ -439,7 +442,7 @@ python -m camwatch.cli --host 0.0.0.0 --port 8080    # 正式启动
 
 ### 6.5 预触发小图缓存与 ROI 裁剪
 
-- **预触发小图缓存（P1-3）**：后台以 `CAMWATCH_PREFETCH_FPS`（默认 4）抓 `CAMWATCH_PREFETCH_WIDTH`（默认 320px）小图进独立环形缓冲，不跑 YOLO。触发窗口 = 触发前小图 + 触发后全尺寸帧，让 VLM 看到"从站到倒"的过程。证据 `evidence.window_prefetch_frames` 记录用了几帧触发前画面。全局开关 `CAMWATCH_PREFETCH_ENABLED=0` 可关闭。
+- **预触发小图缓存（P1-3）**：后台以 `CAMWATCH_PREFETCH_FPS`（默认 4）抓 `CAMWATCH_PREFETCH_WIDTH`（默认 320px）小图进独立环形缓冲，不跑 YOLO。触发窗口 = 触发前小图 + 触发后全尺寸帧，让 VLM 看到"从站到倒"的过程。证据 `evidence.window_prefetch_frames` 按帧来源标记统计触发前预取小图帧数（另有 `window_main_frames`、`vlm_elapsed_s`）；`pre_buffer_s=0` 的规则前者恒为 0。全局开关 `CAMWATCH_PREFETCH_ENABLED=0` 可关闭。
 - **ROI 裁剪（P1-4）**：人框小于画面一半时，按 `CAMWATCH_ROI_PAD`（默认 1.2）外扩裁剪放大后再检测姿态/人脸，关键点映射回原帧按原帧尺寸评分；送 VLM 的仍是全幅画面。全局开关 `CAMWATCH_ROI_ENABLED=0` 可关闭。
 
 ### 6.6 预置的 5 类规则（代码实际默认值）
@@ -533,7 +536,11 @@ curl -s localhost:8080/api/faces | python3 -m json.tool
 | `CAMWATCH_VLM_BASE_URL` | `http://127.0.0.1:11434/v1` | OpenAI 兼容端点（含 `/v1`） |
 | `CAMWATCH_VLM_API_KEY` | `ollama` | VLM API Key |
 | `CAMWATCH_VLM_MODEL` | `qwen2.5vl:7b` | VLM 模型名 |
-| `CAMWATCH_VLM_TIMEOUT` | `60` | VLM 超时秒数（首次加载大模型建议 120） |
+| `CAMWATCH_VLM_TIMEOUT` | `180` | VLM 超时秒数（7B 多图实测 10～113s，别设太小） |
+| `CAMWATCH_VLM_CONTEXT_TOKENS` | `8192` | 模型可用上下文；Ollama 超了直接 400 |
+| `CAMWATCH_VLM_TOKENS_PER_IMAGE` | `1100` | 每图估算 token（与分辨率无关），用于裁帧 |
+| `CAMWATCH_VLM_PROMPT_TOKENS` | `400` | prompt/schema 预留 token |
+| `CAMWATCH_VLM_ERROR_RETRY_S` | `2.0` | VLM 请求失败后的短重试间隔（秒），不进入规则长冷却 |
 | `CAMWATCH_FRAME_WIDTH` | `640` | 送 YOLO 的帧缩放宽度 |
 | `CAMWATCH_JPEG_QUALITY` | `80` | 证据图 JPEG 质量 |
 | `CAMWATCH_RING_MAX_FRAMES` | `300` | 帧缓冲上限 |
@@ -543,7 +550,8 @@ curl -s localhost:8080/api/faces | python3 -m json.tool
 | `CAMWATCH_ROI_ENABLED` | `1` | ROI 裁剪开关 |
 | `CAMWATCH_ROI_PAD` | `1.2` | 人框外扩倍数 |
 | `CAMWATCH_ROI_MIN_GAIN` | `0.5` | 人框占画面 ≥50% 时不裁剪 |
-| `CAMWATCH_HOST` | `0.0.0.0` | 监听地址 |
+| `CAMWATCH_HOST` | `127.0.0.1` | 监听地址（默认只监听本机） |
+| `CAMWATCH_API_TOKEN` | 空 | 非空时启用 Bearer 令牌鉴权，保护全部 `/api` 与证据图接口 |
 | `CAMWATCH_PORT` | `8080` | 监听端口 |
 | `CAMWATCH_AUTO_START` | `1` | 自动启动管道 |
 | `CAMWATCH_LOG_LEVEL` | `INFO` | 日志级别 |
@@ -584,7 +592,7 @@ CAMWATCH_ROI_ENABLED=0       # 关闭 ROI 裁剪
 | POST | `/api/faces` | 录入家人（JSON：`name` + `image_b64`） |
 | POST | `/api/faces/reload` | 从目录重建人脸索引 |
 | GET | `/` | 单页管理界面 |
-| GET | `/evidence/...` | 证据图静态目录 |
+| GET | `/api/incidents/{id}/frame` | 证据图（鉴权接口；不再静态挂载 `/evidence`） |
 
 `PUT` 为局部更新：只覆盖请求中出现的字段，`id`、`created_at` 不可修改。
 
@@ -624,7 +632,8 @@ CAMWATCH_STUB=1 python tests/test_api.py   # HTTP：CRUD / probe / 启停 / 落�
 | YOLO 首次很慢/报错 | 正在下载 `yolov8n.pt`；离线环境手动放权重；CPU 推理慢 |
 | 一直 `idle`，YOLO 不命中 | 画面确实没目标；`trigger_classes` 与模型类别名不一致；`object_min_confidence` 太高；目标太小/画面太暗 |
 | 有人但没告警 | 看运行状态 `message`："未检出人脸""家人库为空""姿态未倒地"都会写明，比翻日志快 |
-| VLM 调用超时 | 模型太大/内存不足；`CAMWATCH_VLM_TIMEOUT` 调到 120/180；换小模型；减少 `vlm_max_frames` |
+| VLM 调用超时（400 "exceeds the available context size"） | Ollama 按每图固定 ≈1050 tokens 估算，超 8192 上下文直接 400；客户端会自动裁到 `max_frames`，也可减小规则的 `vlm_max_frames` 或提高 `CAMWATCH_VLM_CONTEXT_TOKENS` |
+| VLM 调用超时（读超时） | 模型太大/内存不足；`CAMWATCH_VLM_TIMEOUT` 调到 180 以上；换小模型；减少 `vlm_max_frames` |
 | VLM 返回非 JSON | 确认模型支持 `response_format=json_object`；检查 prompt；换更遵循指令的模型 |
 | 家人被判成陌生人 | 调低 `CAMWATCH_FACE_THRESHOLD`（如 0.38），补侧脸/不同光线照片；`/api/faces/reload` 重建索引 |
 | 姿态模型太慢 | `CAMWATCH_POSE_ENABLED=0` 退回 P0；或换 `yolov8n-pose.pt` + `CAMWATCH_FRAME_WIDTH=480` |
@@ -640,7 +649,7 @@ CAMWATCH_STUB=1 python tests/test_api.py   # HTTP：CRUD / probe / 启停 / 落�
 
 ## 12. 安全与隐私
 
-- camwatch **没有登录认证**，默认监听 `0.0.0.0`。只运行在可信局域网，**不要直接映射到公网**；需外网访问时用 VPN 或带认证的反向代理，不要裸露 8080。
+- camwatch 默认只监听 `127.0.0.1`，**没有角色权限与 CSRF 防护**，但已支持可选的 Bearer 令牌鉴权：设置 `CAMWATCH_API_TOKEN` 后，全部 `/api`、API 文档与证据图接口都需要 `Authorization: Bearer <token>`，管理页首次访问会提示输入并记在浏览器本地。需要局域网/外网访问时务必同时设置 `CAMWATCH_HOST` 与令牌，或走带认证的反向代理 / VPN，**不要直接裸露 8080**。
 - `.env` 含 RTSP 密码 / VLM Key，不要提交 Git；仓库已有 `.env.example` 供参考。
 - 本地 Ollama 让截图不出户；云端 VLM 会把图发到第三方，家庭场景优先本地。
 - 卫生间建议只开摔倒/漏水规则，不要开陌生人等 VLM 描述类规则。
