@@ -97,6 +97,19 @@ class Settings(BaseModel):
         default_factory=lambda: float(os.getenv("CAMWATCH_ROI_MIN_GAIN", "0.5"))
     )
 
+    # MQTT 通知（P2：把落库事件发布到 emqx 等 broker，可选）
+    mqtt_enabled: bool = Field(
+        default_factory=lambda: os.getenv("CAMWATCH_MQTT_ENABLED", "0") == "1"
+    )
+    mqtt_host: str = Field(default_factory=lambda: os.getenv("CAMWATCH_MQTT_HOST", "127.0.0.1"))
+    mqtt_port: int = Field(default_factory=lambda: int(os.getenv("CAMWATCH_MQTT_PORT", "1883")))
+    mqtt_username: str = Field(default_factory=lambda: os.getenv("CAMWATCH_MQTT_USERNAME", ""))
+    mqtt_password: str = Field(default_factory=lambda: os.getenv("CAMWATCH_MQTT_PASSWORD", ""))
+    mqtt_topic_prefix: str = Field(
+        default_factory=lambda: os.getenv("CAMWATCH_MQTT_TOPIC_PREFIX", "camwatch/incident")
+    )
+    mqtt_qos: int = Field(default_factory=lambda: int(os.getenv("CAMWATCH_MQTT_QOS", "1")))
+
     # 服务
     host: str = Field(default_factory=lambda: os.getenv("CAMWATCH_HOST", "0.0.0.0"))
     port: int = Field(default_factory=lambda: int(os.getenv("CAMWATCH_PORT", "8080")))

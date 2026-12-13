@@ -10,6 +10,6 @@ __pycache__/
 # 模型权重
 *.pt
 *.onnx
-
+.DS_Store
 # 本地配置
 .env

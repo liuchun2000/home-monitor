@@ -14,6 +14,9 @@ ultralytics==8.3.70          # YOLO  detector（会额外拉 torch / torchvision
 # --- VLM 客户端 ---
 httpx==0.28.1                # 调用 OpenAI 兼容 /chat/completions
 
+# --- P2 通知：事件发布到 MQTT broker（如本地 emqx）---
+paho-mqtt==2.1.0             # MQTT 客户端，on_incident 回调把事件发布到总线
+
 # --- P1 可选：人脸比对（陌生人初筛）---
 # 不装则 CAMWATCH_FACE_ENABLED 自动失效，陌生人规则退回纯 VLM 判断。
 # 安装：pip install insightface==0.7.3 onnxruntime==1.20.1

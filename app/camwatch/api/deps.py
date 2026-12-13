@@ -17,6 +17,7 @@ from typing import Any, Callable
 
 from ..config import Settings
 from ..db import Database
+from ..notify import Notifier, build_notifier
 from ..pipeline.supervisor import Supervisor
 from ..streaming.synthetic import SyntheticStream
 from ..vision.detector import Detector, StubDetector, YoloDetector
@@ -35,9 +36,12 @@ class AppState:
     stub: bool = False
     pose: Any = None
     face: Any = None
+    notifier: Notifier | None = None
 
     def shutdown(self) -> None:
         self.supervisor.stop_all()
+        if self.notifier is not None:
+            self.notifier.close()
         self.db.close()
 
 
@@ -99,10 +103,16 @@ def build_state(settings: Settings | None = None) -> AppState:
                 roi_min_gain_ratio=s.roi_min_gain_ratio,
             )
 
+    # P2：MQTT 通知。on_incident 在事件落库后被调用，把事件发布到 emqx 等总线。
+    # 演示模式默认不发到真实 broker，除非显式开启 CAMWATCH_MQTT_ENABLED=1。
+    notifier = build_notifier(s)
+    on_incident = notifier.publish if notifier is not None else None
+
     supervisor = Supervisor(
-        s, db, detector, vlm, stream_factory=stream_factory, pose=pose, face=face
+        s, db, detector, vlm, stream_factory=stream_factory, pose=pose, face=face,
+        on_incident=on_incident,
     )
-    return AppState(s, db, detector, vlm, supervisor, stub, pose, face)
+    return AppState(s, db, detector, vlm, supervisor, stub, pose, face, notifier)
 
 
 def get_state() -> AppState:
