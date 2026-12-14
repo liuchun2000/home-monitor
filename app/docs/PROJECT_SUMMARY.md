@@ -187,7 +187,7 @@ flowchart LR
 **P1-3 真实预触发窗口（✅ 已实现）**
 
 - 问题：原来 `FrameRing` 只保存采样帧；5 秒一帧时，触发前 2 秒可能没有足够帧。
-- 实现：独立预取线程用**独立的一条流**按 `prefetch_fps`（默认 4）抓 320px 小图进缩略 ring、不跑 YOLO；触发窗口 = 缩略 ring 的触发前段 + 主 ring 的触发后段。证据按帧来源标记记 `window_prefetch_frames` / `window_main_frames`（`pre_buffer_s=0` 时前者恒为 0）。`CAMWATCH_PREFETCH_ENABLED=0` 可退回旧行为。
+- 实现：每个 worker 仅一条 RTSP 连接，由唯一取帧线程持续解码并发布最新帧；同一线程按 `prefetch_fps`（默认 4）生成 320px 小图进缩略 ring，主循环按规则节拍消费最新帧、不直接操作 `VideoCapture`。触发窗口 = 缩略 ring 的触发前段 + 主 ring 的触发后段。证据按帧来源标记记 `window_prefetch_frames` / `window_main_frames`（`pre_buffer_s=0` 时前者恒为 0）。`CAMWATCH_PREFETCH_ENABLED=0` 可退回旧行为。
 - 备选：固定 `pre_buffer_s=0`，只使用触发后画面，但会丢失动作起因。
 
 **P1-4 ROI 与目标裁剪（✅ 已实现：姿态/人脸）**

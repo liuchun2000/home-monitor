@@ -153,6 +153,7 @@ class IncidentBase(BaseModel):
     severity: str
     title: str
     detail: str = ""
+    note: str = ""  # 用户事后添加的事件备注，与 VLM 原始判定依据分开保存
     evidence: dict[str, Any] = Field(default_factory=dict)
     frame_path: str = ""
     ts: str = Field(default_factory=now_iso)
@@ -178,4 +179,14 @@ class CameraStatus(BaseModel):
     incidents: int = 0
     last_sample_ts: float = 0.0
     last_error: str = ""
+    # 长跑稳定性观察：连接重建次数/原因/当前连接寿命，便于判断"是不是靠重连在续命"
+    stream_reconnects: int = 0
+    stream_reconnect_reason: str = ""
+    stream_opened_age_s: float = 0.0
+    # 单 RTSP 连接观测：始终只有一条连接，识别线程消费共享最新帧。
+    rtsp_connections: int = 1
+    decoded_frames: int = 0
+    dropped_frames: int = 0
+    decoded_fps: float = 0.0
+    last_frame_age_s: float = 0.0
     updated_at: float = 0.0

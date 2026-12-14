@@ -4,7 +4,7 @@
     cd app && .venv/bin/python tests/test_regressions.py
 
 覆盖本轮修掉的缺陷，全部用 stub / 临时目录，不需要真实摄像头、模型或 Ollama：
-  D1  VLM 等待期不驱动取帧与 YOLO
+  D1  VLM 等待期不驱动识别采样与 YOLO（后台解码继续）
   D2  pose_since 放行后清零，持续确认每次都重新累计
   D3  face=None 时门控退回 P0（纯 VLM）
   D4  人脸阈值统一由规则级 face_threshold 传入
@@ -13,19 +13,23 @@
   D7  VLM 失败短重试 + 降级标记，恢复后自动清除
   D8  仅命中后冷却，未命中立即回巡检
   D9  拉流探测有硬超时
-  D10 预取与主循环使用独立流
+  D10 单 RTSP 连接：预取与主循环共享同一取帧线程
   D11 可选令牌鉴权
   D12 overrides 白名单与类型校验
   D15 VLM 上下文预算裁帧、错误正文可观测（本地 Ollama 8 帧 400 的回归）
+  D16 通用 YOLO 漏检 person 时，摔倒规则仍由姿态模型独立触发
+  D17 CAMWATCH_VLM_ENABLED 默认开启；关闭时保留采样与门控，仅跳过 VLM
 """
 
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
@@ -280,14 +284,35 @@ def test_d9_probe_timeout():
 
 
 # --------------------------------------------------------------------------- D10
-def test_d10_separate_streams():
+def test_d10_single_shared_stream():
+    created = []
     s, db, space = make_env(prefetch_enabled=True, prefetch_fps=8.0, prefetch_width=160)
     rule = fast_rule(pre_buffer_s=0.3)
-    w = make_worker(rule, db, space, s)
-    assert w.prefetch_enabled and w._prefetch_stream is not None
-    assert w._prefetch_stream is not w._stream, "预取与主循环必须各自一条流"
+
+    def factory():
+        stream = SyntheticStream(fps=60)
+        created.append(stream)
+        return stream
+
+    w = make_worker(rule, db, space, s, stream_factory=factory)
+    assert w.prefetch_enabled and len(created) == 1, "预取与主循环只能创建一条流"
+    assert w._frame_source.stream is w._stream
+    assert w._frame_source.thumb_ring is w.thumb_ring
+    w.start()
+    deadline = time.time() + 2
+    while time.time() < deadline and w._frame_source.health()["decoded_frames"] < 3:
+        time.sleep(0.01)
+    first = w._frame_source.latest()
+    time.sleep(0.05)
+    second = w._frame_source.latest()
+    assert first and second and second.frame_id > first.frame_id, "共享最新帧应持续前进"
+    w.runtimes["fall"].state = PipelineState.VLM
+    before = w._frame_source.health()["decoded_frames"]
+    time.sleep(0.05)
+    after = w._frame_source.health()["decoded_frames"]
+    assert after > before, "VLM 等待期间唯一取帧线程应继续解码"
     w.stop(); db.close()
-    passed.append("D10 预取与主循环拆成独立 VideoCapture")
+    passed.append("D10 单 RTSP 连接，预取与主循环共享最新帧")
 
 
 # --------------------------------------------------------------------------- D11
@@ -386,6 +411,58 @@ def test_d15_context_budget_and_error_body():
     passed.append("D15 上下文预算裁帧 + 400 正文可观测")
 
 
+# --------------------------------------------------------------------------- D16
+def test_d16_pose_independent_of_detector_person():
+    """通用 YOLO 没检出 person 时，姿态模型仍应独立确认倒地并触发。"""
+    s, db, space = make_env()
+    rule = fast_rule(use_pose=True, pose_confirm_s=0.05, pose_fall_threshold=0.6)
+    detector = StubDetector([[]])
+    pose = StubPoseEstimator([{"is_fall": True, "score": 0.9}])
+    w = make_worker(rule, db, space, s, detector=detector, pose=pose)
+    rt = w.runtimes["fall"]
+    t0 = time.monotonic()
+
+    w._step_rule(rt, t0, object(), [], t0)
+    assert rt.state == PipelineState.IDLE and pose.calls == 1, "首帧应调用姿态模型并等待持续确认"
+    w._step_rule(rt, t0 + 0.06, object(), [], t0 + 0.06)
+    assert rt.state == PipelineState.TRIGGERED, "通用检测无 person 时，持续倒地仍应触发"
+    assert rt.gate_notes["pose"]["score"] == 0.9
+    assert rt.yolo_hits == 0, "姿态独立触发不应虚增 YOLO 命中数"
+    assert "通用 YOLO 未命中" in w.get_status().message
+    w.stop(); db.close()
+    passed.append("D16 姿态独立触发（通用 YOLO 漏检 person 不再阻断摔倒）")
+
+
+# --------------------------------------------------------------------------- D17
+def test_d17_skip_vlm_debug_switch():
+    with patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("CAMWATCH_VLM_ENABLED", None)
+        assert Settings().vlm_enabled is True, "未配置时必须默认调用 VLM"
+
+    s, db, space = make_env(vlm_enabled=False)
+    rule = fast_rule(use_pose=True, pose_confirm_s=0.05, pose_fall_threshold=0.6)
+    pose = StubPoseEstimator([{"is_fall": True, "score": 0.9}])
+    vlm = StubVlm([{"is_event": True, "confidence": 0.9}])
+    w = make_worker(rule, db, space, s, detector=StubDetector([["person"]]), pose=pose, vlm=vlm)
+    rt = w.runtimes["fall"]
+    t0 = time.monotonic()
+    frame = np.zeros((16, 16, 3), dtype="uint8")
+
+    w._step_rule(rt, t0, frame, [], t0)
+    w._step_rule(rt, t0 + 0.06, frame, [], t0 + 0.06)
+    assert rt.state == PipelineState.TRIGGERED, "关闭 VLM 不应绕过姿态门控"
+    w._step_rule(rt, t0 + 0.07, frame, [], t0 + 0.07)
+    w._step_rule(rt, t0 + 0.12, frame, [], t0 + 0.12)
+    assert vlm.calls == 0, "调试模式不得请求 VLM"
+    assert rt.vlm_future is None and rt.window == []
+    assert rt.state == PipelineState.TRIGGERED, "调试模式应继续加密采样"
+    assert "VLM 调试跳过" in w.get_status().message
+    assert w.get_status().incidents == 0
+    assert pose.calls >= 1, "关闭 VLM 前仍应执行姿态初筛"
+    w.stop(); db.close()
+    passed.append("D17 默认调用 VLM，关闭后仅跳过 VLM 并保留采样")
+
+
 if __name__ == "__main__":
     test_d1_no_busy_yolo_during_vlm()
     test_d2_pose_since_reset()
@@ -395,8 +472,10 @@ if __name__ == "__main__":
     test_d6_prefetch_source_count()
     test_d7_d8_vlm_failure_and_cooldown()
     test_d9_probe_timeout()
-    test_d10_separate_streams()
+    test_d10_single_shared_stream()
     test_d11_token_auth()
     test_d12_overrides_validation()
     test_d15_context_budget_and_error_body()
+    test_d16_pose_independent_of_detector_person()
+    test_d17_skip_vlm_debug_switch()
     print("PASS:", " / ".join(passed))

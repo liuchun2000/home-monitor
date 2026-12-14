@@ -60,7 +60,9 @@
   .formgrid .full{grid-column:1/-1}
   .chk{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--muted)}
   .adv{border-top:1px dashed var(--line);margin:14px 0 10px;padding-top:10px;font-size:12px;color:var(--muted)}
-  .thumb{width:88px;height:52px;object-fit:cover;border-radius:6px;border:1px solid var(--line);background:#f3f4f6}
+  .thumb{width:88px;height:52px;object-fit:cover;border-radius:6px;border:1px solid var(--line);background:#f3f4f6;cursor:zoom-in}
+  #evidenceModal .box{width:min(1200px,100%)}
+  #evidencePreview{display:block;max-width:100%;max-height:78vh;margin:0 auto;object-fit:contain;border-radius:8px;background:#f3f4f6}
   .toast{position:fixed;right:18px;bottom:18px;background:#111827;color:#fff;padding:9px 14px;border-radius:8px;font-size:13px;opacity:0;transform:translateY(8px);transition:.2s;z-index:80}
   .toast.on{opacity:1;transform:none}
   .stat{display:flex;gap:18px;flex-wrap:wrap;font-size:12px;color:var(--muted)}
@@ -202,10 +204,22 @@
   </div>
 </div>
 
+<!-- 事件证据放大弹窗 -->
+<div class="modal" id="evidenceModal" onclick="if(event.target===this) closeEvidenceModal()">
+  <div class="box">
+    <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:12px">
+      <h3 id="evidenceTitle" style="margin:0">事件证据</h3>
+      <button class="btn" onclick="closeEvidenceModal()">关闭</button>
+    </div>
+    <img id="evidencePreview" alt="事件证据大图"/>
+    <div class="muted" style="margin-top:8px;font-size:12px">点击弹窗外区域或按 Esc 关闭</div>
+  </div>
+</div>
+
 <div class="toast" id="toast"></div>
 
 <script>
-const S = { spaces: [], cameras: [], rules: [], status: [], incidents: [], faces: null, view: 'status', editing: null, timer: null, stub: false };
+const S = { spaces: [], cameras: [], rules: [], status: [], incidents: [], faces: null, view: 'status', editing: null, editingNoteId: null, timer: null, stub: false };
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -249,13 +263,46 @@ function fillEvidenceImages() {
   });
 }
 
+/* 证据大图同样走鉴权接口，不在 URL 中暴露令牌。 */
+async function showEvidenceModal(id) {
+  const item = S.incidents.find(i => i.id === id);
+  if (!item) return;
+  const modal = $('evidenceModal');
+  const img = $('evidencePreview');
+  $('evidenceTitle').textContent = `${item.title || '事件证据'} · ${(item.ts || '').slice(0, 19).replace('T', ' ')}`;
+  img.removeAttribute('src');
+  modal.classList.add('on');
+  try {
+    const res = await fetch(`/api/incidents/${id}/frame`, { headers: authHeaders() });
+    if (!res.ok) throw new Error(res.status === 404 ? '证据图不存在或已删除' : '证据图加载失败');
+    const blob = await res.blob();
+    if (img._objectUrl) URL.revokeObjectURL(img._objectUrl);
+    img._objectUrl = URL.createObjectURL(blob);
+    img.src = img._objectUrl;
+  } catch (e) {
+    closeEvidenceModal();
+    toast(e.message, true);
+  }
+}
+
+function closeEvidenceModal() {
+  $('evidenceModal').classList.remove('on');
+  const img = $('evidencePreview');
+  img.removeAttribute('src');
+  if (img._objectUrl) { URL.revokeObjectURL(img._objectUrl); img._objectUrl = null; }
+}
+
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && $('evidenceModal').classList.contains('on')) closeEvidenceModal();
+});
+
 /* ---------------- routing ---------------- */
 const TITLES = {
   status: ['运行状态', '每个摄像头一条管道：巡检 5s/帧 → 命中关联物切到加密采样 → 送 VLM 判定'],
   spaces: ['空间管理', '按家里的物理区域划分，摄像头绑定到空间'],
   cameras: ['摄像头', '拉流地址 + 启用哪些事件规则；保存后管道自动热更新'],
   rules: ['事件规则', '两阶段采样周期、关联物、P1 姿态/人脸初筛都在这里调'],
-  incidents: ['事件记录', 'VLM 判定命中后落库；证据图为窗口中间帧'],
+  incidents: ['事件记录', 'VLM 判定命中后落库；摔倒证据优先选取最清晰稳定的倒地帧，可添加备注或删除'],
   faces: ['家人库', '人脸比对是陌生人判定的确定性依据，VLM 只做辅助描述']
 };
 
@@ -293,7 +340,7 @@ async function loadStatus() {
   if (!S.status.length) { $('statusBody').className = 'empty'; $('statusBody').textContent = '还没有摄像头。先到「摄像头」页新增一个。'; return; }
   $('statusBody').className = '';
   $('statusBody').innerHTML = `<table><thead><tr>
-      <th>摄像头</th><th>状态</th><th>当前规则 / 消息</th><th>采样</th><th>预取</th><th>YOLO 命中</th><th>VLM</th><th>事件</th><th></th>
+      <th>摄像头</th><th>状态</th><th>当前规则 / 消息</th><th>采样</th><th>预取</th><th>连接</th><th>YOLO 命中</th><th>VLM</th><th>事件</th><th></th>
     </tr></thead><tbody>${S.status.map(s => {
       const [cls, label] = STATE_TAG[s.state] || ['', s.state];
       return `<tr>
@@ -301,7 +348,8 @@ async function loadStatus() {
         <td><span class="tag ${cls}">${label}</span></td>
         <td><div class="mono">${esc(s.active_rule || '—')}</div><div class="muted" style="font-size:12px">${esc(s.message || '')}</div>
             ${s.last_error ? `<div style="color:var(--bad);font-size:12px">${esc(s.last_error)}</div>` : ''}</td>
-        <td class="mono">${s.samples_total}</td><td class="mono" title="P1-3 后台预取小图帧数">${s.prefetch_frames ?? 0}</td><td class="mono">${s.yolo_hits}</td>
+        <td class="mono">${s.samples_total}</td><td class="mono" title="P1-3 后台预取小图帧数">${s.prefetch_frames ?? 0}</td>
+        <td class="mono" title="单 RTSP 连接；解码 ${s.decoded_fps ?? 0}fps；最新帧 ${s.last_frame_age_s ?? 0}s。累计重建次数 / 当前连接寿命：${esc(s.stream_reconnect_reason || '尚未重建')}">${s.rtsp_connections ?? 1}<span class="muted"> / ${Math.round(s.stream_opened_age_s ?? 0)}s</span><div class="muted" style="font-size:11px">${s.decoded_fps ?? 0}fps · ${s.last_frame_age_s ?? 0}s</div></td><td class="mono">${s.yolo_hits}</td>
         <td class="mono">${s.vlm_calls}</td><td class="mono">${s.incidents}</td>
         <td style="white-space:nowrap">
           <button class="btn sm" onclick="camAction('${s.camera_id}','start')">启动</button>
@@ -517,6 +565,8 @@ async function delRule(id) {
 
 /* ---------------- incidents ---------------- */
 async function loadIncidents() {
+  // 正在编辑备注时暂停自动刷新，避免 5 秒轮询冲掉未保存输入。
+  if (S.editingNoteId) return;
   const camId = $('incCam').value;
   const q = camId ? `?camera_id=${camId}&limit=200` : '?limit=200';
   const [items, cams] = await Promise.all([api('/api/incidents' + q), api('/api/cameras')]);
@@ -524,19 +574,58 @@ async function loadIncidents() {
   const camName = Object.fromEntries(cams.map(c => [c.id, c.name]));
   $('incBody').className = items.length ? '' : 'empty';
   if (!items.length) { $('incBody').textContent = '暂无事件。演示模式下等十几秒就会出现。'; return; }
-  $('incBody').innerHTML = `<table><thead><tr><th>时间</th><th>摄像头</th><th>类型</th><th>标题 / 依据</th><th>置信度</th><th>证据</th></tr></thead><tbody>
+  $('incBody').innerHTML = `<table><thead><tr><th>时间</th><th>摄像头</th><th>类型</th><th>标题 / 依据</th><th>置信度</th><th>证据</th><th>备注</th><th>操作</th></tr></thead><tbody>
     ${items.map(i => {
       const gates = i.evidence && i.evidence.gates ? Object.keys(i.evidence.gates).join('+') : '';
+      const frameInfo = i.evidence && i.evidence.evidence_frame;
+      const frameTip = frameInfo ? `选帧: ${frameInfo.strategy}，触发后 ${frameInfo.after_trigger_s ?? 0}s，姿态分 ${frameInfo.pose_score ?? '—'}` : '';
       return `<tr>
         <td class="mono">${esc((i.ts || '').slice(0, 19).replace('T', ' '))}</td>
         <td>${esc(camName[i.camera_id] || i.camera_id)}</td>
         <td><span class="tag ${i.severity === 'critical' ? 'bad' : i.severity === 'high' ? 'warn' : ''}">${esc(i.incident_type)}</span>${gates ? `<div class="muted" style="font-size:11px">初筛: ${esc(gates)}</div>` : ''}</td>
         <td><b>${esc(i.title)}</b><div class="muted" style="font-size:12px">${esc(i.detail || '')}</div></td>
         <td class="mono">${i.evidence && i.evidence.confidence != null ? Number(i.evidence.confidence).toFixed(2) : '—'}</td>
-        <td>${i.frame_path ? `<img class="thumb" data-frame="/api/incidents/${i.id}/frame" alt="证据" onerror="this.style.display='none'"/>` : '<span class="muted">—</span>'}</td>
+        <td>${i.frame_path ? `<img class="thumb" data-frame="/api/incidents/${i.id}/frame" alt="证据，点击放大" title="${esc((frameTip ? frameTip + ' · ' : '') + '点击放大')}" onclick="showEvidenceModal('${i.id}')" onerror="this.style.display='none'"/>` : '<span class="muted">—</span>'}</td>
+        <td style="min-width:220px">${i.note ? `<div style="white-space:pre-wrap;margin-bottom:6px">${esc(i.note)}</div>` : '<span class="muted">—</span>'}
+          <button class="btn sm" onclick="editIncidentNote('${i.id}')">${i.note ? '修改备注' : '添加备注'}</button></td>
+        <td style="white-space:nowrap"><button class="btn sm danger" onclick="delIncident('${i.id}')">删除</button></td>
       </tr>`;
     }).join('')}</tbody></table>`;
   fillEvidenceImages();
+}
+
+function editIncidentNote(id) {
+  const item = S.incidents.find(i => i.id === id);
+  if (!item) return;
+  S.editingNoteId = id;
+  const cell = [...document.querySelectorAll('#incBody tr')].find(row =>
+    row.querySelector('button[onclick^="editIncidentNote"]')?.getAttribute('onclick') === `editIncidentNote('${id}')`
+  )?.cells[6];
+  if (!cell) { S.editingNoteId = null; return; }
+  cell.innerHTML = `<textarea id="note_${id}" rows="3" maxlength="2000" placeholder="记录处置情况、误报原因等">${esc(item.note || '')}</textarea>
+    <div class="row" style="margin-top:6px"><button class="btn sm primary" onclick="saveIncidentNote('${id}')">保存</button>
+    <button class="btn sm" onclick="cancelIncidentNote()">取消</button></div>`;
+  $('note_' + id).focus();
+}
+
+function cancelIncidentNote() { S.editingNoteId = null; loadIncidents(); }
+
+async function saveIncidentNote(id) {
+  const input = $('note_' + id);
+  if (!input) return;
+  try {
+    await api(`/api/incidents/${id}/note`, { method: 'PATCH', body: JSON.stringify({ note: input.value }) });
+    S.editingNoteId = null; toast('备注已保存'); loadIncidents();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function delIncident(id) {
+  if (!confirm('确定删除该事件及其证据图？此操作不可恢复。')) return;
+  try {
+    await api(`/api/incidents/${id}`, { method: 'DELETE' });
+    if (S.editingNoteId === id) S.editingNoteId = null;
+    toast('事件已删除'); loadIncidents();
+  } catch (e) { toast(e.message, true); }
 }
 
 /* ---------------- faces ---------------- */

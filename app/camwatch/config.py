@@ -67,6 +67,8 @@ class Settings(BaseModel):
     face_min_px: int = Field(default_factory=lambda: int(os.getenv("CAMWATCH_FACE_MIN_PX", "48")))
 
     # VLM (OpenAI 兼容)
+    # 调试开关：默认不跳过 VLM；设为 0 时保留采样和 P1 门控，仅跳过 VLM 与事件判定。
+    vlm_enabled: bool = Field(default_factory=lambda: os.getenv("CAMWATCH_VLM_ENABLED", "1") == "1")
     vlm_base_url: str = Field(
         default_factory=lambda: os.getenv("CAMWATCH_VLM_BASE_URL", "http://127.0.0.1:11434/v1")
     )
@@ -103,6 +105,24 @@ class Settings(BaseModel):
     )
     prefetch_fps: float = Field(default_factory=lambda: float(os.getenv("CAMWATCH_PREFETCH_FPS", "4.0")))
     prefetch_width: int = Field(default_factory=lambda: int(os.getenv("CAMWATCH_PREFETCH_WIDTH", "320")))
+
+    # 长跑稳定性：RTSP 拉流跑几分钟后解码器会累积错误（灰块/卡帧），且不抛异常。
+    # 这里控制"什么时候判定连接已坏并重建"，0 = 关闭对应检测。
+    stream_max_age_s: float = Field(
+        default_factory=lambda: float(os.getenv("CAMWATCH_STREAM_MAX_AGE_S", "180"))
+    )
+    stream_max_consecutive_failures: int = Field(
+        default_factory=lambda: int(os.getenv("CAMWATCH_STREAM_MAX_FAILURES", "3"))
+    )
+    stream_failure_burst: int = Field(
+        default_factory=lambda: int(os.getenv("CAMWATCH_STREAM_FAILURE_BURST", "5"))
+    )
+    stream_failure_window_s: float = Field(
+        default_factory=lambda: float(os.getenv("CAMWATCH_STREAM_FAILURE_WINDOW_S", "60"))
+    )
+    stream_frozen_timeout_s: float = Field(
+        default_factory=lambda: float(os.getenv("CAMWATCH_STREAM_FROZEN_S", "90"))
+    )
 
     # P1-4 ROI 裁剪：远距离下人框很小，姿态关键点会抖。先把人框外扩裁出 ROI 再检测，
     # 检测坐标映射回原帧后仍按原帧尺寸评分（hip_rel 不能用 ROI 高度算）。

@@ -187,7 +187,7 @@ app/
 ├── .env.example          环境变量模板
 ├── mediamtx.yml          媒体网关示例配置
 ├── docs/                 部署指南 / MediaMTX / 方案总结 / 容量评估 / P1 姿态与人脸
-├── tests/                test_pipeline.py（P0）/ test_pose_face.py（初筛）/ test_prefetch_roi.py（预取+ROI）/ test_api.py（HTTP）
+├── tests/                test_pipeline（P0）/ test_pose_face（初筛）/ test_prefetch_roi（预取+ROI）/ test_stream_health（拉流重连）/ test_api（HTTP）
 └── camwatch/
     ├── config.py         配置读取（含 P1-3/P1-4 开关）
     ├── models.py         空间/摄像头/规则/事件/运行时状态模型
@@ -209,6 +209,7 @@ python tests/test_pose_face.py    # P1：姿态几何 / 持续确认 / 拦截与
 python tests/test_prefetch_roi.py # P1：ROI 纯函数/坐标映射/大目标跳过、预取攒帧+窗口、关闭回退
 CAMWATCH_STUB=1 python tests/test_api.py   # HTTP：CRUD / probe / 启停 / 落库 / 家人库接口
 python tests/test_mqtt_notify.py          # MQTT：payload / topic / Noop（加 --live 测真实 broker）
+python tests/test_stream_health.py       # 拉流健康：连续失败/灰块/卡帧/寿命到期 -> 自动重连，坏帧不喂模型
 python tests/test_regressions.py         # 缺陷回归：D1/D2/D3-D8/D9-D12（见 ASSESSMENT_2026-12-13 §11）
 ```
 

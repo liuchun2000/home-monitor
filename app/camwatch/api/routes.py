@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from pathlib import Path
 from typing import Any
@@ -29,6 +30,7 @@ from ..streaming.source import VideoStream, resolve_url
 from .deps import AppState, get_state
 
 router = APIRouter(prefix="/api")
+logger = logging.getLogger(__name__)
 
 
 # --------------------------------------------------------------------------- helpers
@@ -276,10 +278,36 @@ def list_incidents(
     return get_state().db.list_incidents(camera_id=camera_id, limit=limit)
 
 
+class IncidentNoteIn(BaseModel):
+    note: str = Field(default="", max_length=2000)
+
+
+@router.patch("/incidents/{incident_id}/note", response_model=Incident)
+def update_incident_note(incident_id: str, payload: IncidentNoteIn) -> Incident:
+    item = get_state().db.update_incident_note(incident_id, payload.note.strip())
+    if item is None:
+        raise HTTPException(404, "事件不存在")
+    return item
+
+
+@router.delete("/incidents/{incident_id}")
+def delete_incident(incident_id: str) -> dict[str, bool]:
+    item = get_state().db.delete_incident(incident_id)
+    if item is None:
+        raise HTTPException(404, "事件不存在")
+    # 证据图与事件一并清理；文件缺失不影响删除事件本身。
+    if item.frame_path:
+        try:
+            Path(item.frame_path).unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("事件已删除，但证据图清理失败 %s: %s", item.frame_path, exc)
+    return {"ok": True}
+
+
 @router.get("/incidents/{incident_id}/frame")
 def incident_frame(incident_id: str) -> FileResponse:
     st = get_state()
-    item = next((i for i in st.db.list_incidents(limit=1000) if i.id == incident_id), None)
+    item = st.db.get_incident(incident_id)
     if item is None:
         raise HTTPException(404, "事件不存在")
     path = Path(item.frame_path or "")

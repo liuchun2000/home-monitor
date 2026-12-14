@@ -200,6 +200,40 @@ class Database:
             )
         return incident
 
+    def get_incident(self, incident_id: str) -> Incident | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT data FROM incidents WHERE id=?", (incident_id,)
+            ).fetchone()
+        return Incident(**_load(row["data"], {})) if row else None
+
+    def update_incident_note(self, incident_id: str, note: str) -> Incident | None:
+        """只更新用户备注，保留事件时间、判定依据和证据图不变。"""
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT data FROM incidents WHERE id=?", (incident_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            item = Incident(**_load(row["data"], {}))
+            item.note = note
+            self._conn.execute(
+                "UPDATE incidents SET data=? WHERE id=?",
+                (item.model_dump_json(), incident_id),
+            )
+            return item
+
+    def delete_incident(self, incident_id: str) -> Incident | None:
+        """删除事件并返回原记录，调用方可据此清理对应证据图。"""
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT data FROM incidents WHERE id=?", (incident_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            self._conn.execute("DELETE FROM incidents WHERE id=?", (incident_id,))
+            return Incident(**_load(row["data"], {}))
+
     def list_incidents(self, camera_id: str | None = None, limit: int = 200) -> list[Incident]:
         sql = "SELECT data FROM incidents"
         args: list[Any] = []

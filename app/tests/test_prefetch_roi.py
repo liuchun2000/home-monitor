@@ -163,7 +163,7 @@ def test_prefetch_disabled_fallback():
         stream_factory=lambda: SyntheticStream(fps=60),
     )
     assert w.prefetch_enabled is False, "关闭预取时 worker 不应启动预取"
-    assert w._prefetch_thread is None
+    assert w._frame_source.prefetch_enabled is False
     w.start()
     deadline = time.time() + 6
     while time.time() < deadline:

@@ -77,20 +77,21 @@ docker start <mediamtx容器名> <emqx容器名>
 ### 1.4 验证测试视频
 
 ```bash
-ls -lh /Users/chunliu/work/github/video/fall_mix_input.mp4
-# 默认视频：约 12MB / 55 秒 / 1280x720 / 30fps（9 次跌倒样本，含标注时间点）
+ls -lh /Users/chunliu/work/github/video/fall_mix_demo.mp4
+# 默认视频：约 70 秒 / 1280x720 / 30fps（无人前奏 + 3 次间隔摔倒）
 ```
 
-默认推流视频已换成 `fall_mix_input.mp4`：来自公开跌倒检测样本的剪辑合集，包含 9 次跌倒，每段从跌倒前约 2 秒开始，适合验证摔倒规则的姿态初筛、时序窗口和冷却节奏。统一视频目录里还有几个可选片段：
+默认推流视频为 `fall_mix_demo.mp4`：由 `fall_mix_input.mp4`（9 次跌倒、几乎全程有人）重新剪辑而成，结构为「12 秒无人空房间 → 摔倒 → 长空房间隔 → 摔倒 → 长空房间隔 → 摔倒 → 无人收尾」。目的是能清楚区分两种采样状态：无人时巡检期低频采样（无 YOLO 命中），有人摔倒时切到高频加密采样 + 姿态门控 + VLM + 冷却。原片 `fall_mix_input.mp4` 保留，可用于密集跌倒压力测试。统一视频目录里还有几个可选片段：
 
 | 文件 | 规格 | 用途 |
 |---|---|---|
-| `fall_mix_input.mp4` | 1280×720 / 30fps / 55s | **默认**；9 次跌倒样本，验证摔倒规则 |
+| `fall_mix_demo.mp4` | 1280×720 / 30fps / 70s | **默认**；无人前奏 + 3 次间隔摔倒，演示巡检/加密采样区别 |
+| `fall_mix_input.mp4` | 1280×720 / 30fps / 55s | 原始密集样本（9 次跌倒），压力测试用 |
 | `ice_3min.mp4` | 1280×720 / 25fps / 180s | 长时间推流稳定性、采样/冷却节奏、重复告警压制 |
 | `store-aisle-detection.mp4` | 720×404 / ~60fps / 65s | 固定监控视角的 person / 陌生人规则 |
 | `people_small.mp4` | 640×360 / 15fps / 12s | 低分辨率快速联调（旧默认） |
 
-跌倒标注时间点见 `video/README.md`（按片内秒数），可直接对照事件落库时间。
+`fall_mix_input.mp4` 的跌倒标注时间点见 `video/README.md`（按片内秒数）；`fall_mix_demo.mp4` 中 3 次摔倒分别从成片约第 14s、38s、60s 开始。
 
 ---
 
@@ -152,6 +153,9 @@ cd /Users/chunliu/work/github/home-monitor-co/app
 # 已有推流/直连摄像头，不要再推视频
 ./scripts/start_all.sh --no-push
 
+# 推流无限循环（默认只播一遍，播完流断开；演示要反复触发告警时加这个）
+./scripts/start_all.sh --loop
+
 # 不接 MQTT（没有 emqx 时）
 ./scripts/start_all.sh --no-broker
 
@@ -189,7 +193,7 @@ docker ps -a --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}' | grep -E 'med
 
 ```bash
 cd /Users/chunliu/work/github/home-monitor-co/app
-./scripts/push_to_mediamtx.sh fall_mix_input.mp4 cam_front_door 58554
+./scripts/push_to_mediamtx.sh fall_mix_demo.mp4 cam_front_door 58554
 ```
 
 它会持续推流（前台运行，日志滚动），保持这个终端不要关。含义：
@@ -197,7 +201,7 @@ cd /Users/chunliu/work/github/home-monitor-co/app
 ```
 用法: push_to_mediamtx.sh <视频> <推流路径> <RTSP端口>
                           └可省略┘  └─可省略──┘ └─可省略─┘
-省略时默认: fall_mix_input.mp4 / cam_front_door / 58554
+省略时默认: fall_mix_demo.mp4 / cam_front_door / 58554
 ```
 
 `<视频>` 可写纯文件名（在统一视频目录下查找），也可写绝对路径；后两个参数省略时分别用 `cam_front_door` 和 `58554`。
@@ -459,6 +463,16 @@ CAMWATCH_MQTT_QOS=1
 
 > 生产提示：emqx 当前是匿名连接（已实测 return code=0）。正式用建议在 emqx 建专用账号、开启认证与 ACL，只允许 camwatch 发布到 `camwatch/#`、下游只读订阅，避免未授权设备灌消息。
 
+### 6.4.1 仅跳过 VLM 的调试模式
+
+默认 `CAMWATCH_VLM_ENABLED=1`，不跳过 VLM。若要排查视频解码问题，在 `app/.env` 设置：
+
+```ini
+CAMWATCH_VLM_ENABLED=0
+```
+
+重启应用后，YOLO、姿态/人脸初筛、加密采样和视频预取仍继续，但不会请求 VLM、不生成事件。运行状态会显示“VLM 调试跳过”。排查完改回 `1` 并重启；此开关不通过页面热更新。
+
 ### 6.5 告警降噪建议
 
 - 用规则里的 `cooldown_s`（默认 20 秒）防同一事件刷屏；
@@ -499,6 +513,7 @@ cd /Users/chunliu/work/github/home-monitor-co/app
 | 家人被判陌生人 | 调低 `CAMWATCH_FACE_THRESHOLD`（如 0.38），补几张侧脸照片，`/api/faces/reload` 重建索引 |
 | MQTT 收不到告警 | ①`.env` 的 `CAMWATCH_MQTT_ENABLED=1` ②端口 60102 ③用第 6.2 节脚本先用命令行订阅验证 broker |
 | 推流脚本报 ffmpeg 错 | 确认视频文件存在、路径无中文空格问题；`--check` 体检 |
+| 跑一阵子画面出灰块/卡住 | 已内置自动重连：日志出现 `error while decoding MB` 后，健康判定会在巡检期重建连接（默认连接寿命 180s，`CAMWATCH_STREAM_MAX_AGE_S` 可调小）。`/api/status` 看 `stream_reconnects` / `stream_reconnect_reason` / `stream_opened_age_s` 确认是否在重连 |
 | 修改配置没生效 | 摄像头/规则保存会自动同步；若手动改了 `.env`，需重启应用 |
 
 ---
@@ -516,7 +531,7 @@ cd /Users/chunliu/work/github/home-monitor-co/app
 | emqx neuron | 17000 / 19081 |
 | 告警主题 | `camwatch/incident/<camera_id>/<type>` |
 | 统一视频目录 | `/Users/chunliu/work/github/video/` |
-| 默认测试视频 | `fall_mix_input.mp4`（可用 `--video` / `PUSH_VIDEO` 指定其它，支持文件名或绝对路径） |
+| 默认测试视频 | `fall_mix_demo.mp4`（可用 `--video` / `PUSH_VIDEO` 指定其它，支持文件名或绝对路径） |
 | 应用目录 | `/Users/chunliu/work/github/home-monitor-co/app/` |
 | 配置文件 | `app/.env` |
 | 数据库 | `app/data/camwatch.db` |

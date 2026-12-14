@@ -58,6 +58,7 @@ class RuleRuntime:
         self.vlm_started_ts = 0.0     # VLM 提交时刻，用于统计端到端耗时
         self.vlm_elapsed_s = 0.0      # 最近一次 VLM 请求耗时（写进证据，便于延迟分解）
         self.vlm_errors = 0           # 连续 VLM 失败次数（失败升级用）
+        self.vlm_skip_logged = False  # 调试跳过提示只打印一次，避免持续采样刷屏
         self.yolo_hits = 0
         self.samples = 0
         # P1 初筛状态
@@ -101,20 +102,21 @@ class CameraWorker:
         self.prefetch_fps = max(1.0, float(settings.prefetch_fps))
         self.prefetch_width = max(80, int(settings.prefetch_width))
         self.thumb_ring = FrameRing(settings.ring_max_frames)
+        # 单 RTSP 连接：唯一取帧线程拥有 VideoCapture，主循环与预取共享它发布的帧。
         self._stream = (stream_factory() if stream_factory else self._default_stream())
-        self._stream_lock = threading.Lock()   # VideoCapture 非线程安全：保护主循环自己的 read
-        # D10：预取线程用独立的一条流（各自连接同一路 RTSP / 文件），
-        # 不再与主循环共享 VideoCapture 抢"最新帧"，两边节拍互不干扰。
-        self._prefetch_stream = None
-        if self.prefetch_enabled:
-            self._prefetch_stream = (stream_factory() if stream_factory else self._default_stream())
-            # 预取只要小图，直接让拉流侧按 prefetch_width 缩放，省一次大图 resize
-            if hasattr(self._prefetch_stream, "target_width"):
-                self._prefetch_stream.target_width = self.prefetch_width
+        self._tune_stream(self._stream)
         self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix=f"vlm-{camera.id}")
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
-        self._prefetch_thread: threading.Thread | None = None
+        from ..streaming.shared import SharedFrameSource
+        self._frame_source = SharedFrameSource(
+            self._stream,
+            thumb_ring=self.thumb_ring if self.prefetch_enabled else None,
+            thumbnail=self._thumbnail,
+            prefetch_enabled=self.prefetch_enabled,
+            prefetch_fps=self.prefetch_fps,
+            rebuild_allowed=self._stream_is_safe_to_rebuild,
+        )
         self._status_lock = threading.Lock()
         self._status = CameraStatus(
             camera_id=camera.id,
@@ -132,7 +134,31 @@ class CameraWorker:
             self.settings.media_rtsp_base,
             self.camera.ingest_path,
         )
-        return VideoStream(url, target_width=self.settings.frame_width)
+        return VideoStream(
+            url,
+            target_width=self.settings.frame_width,
+            max_age_s=self.settings.stream_max_age_s,
+            max_consecutive_failures=self.settings.stream_max_consecutive_failures,
+            failure_burst=self.settings.stream_failure_burst,
+            failure_window_s=self.settings.stream_failure_window_s,
+            frozen_timeout_s=self.settings.stream_frozen_timeout_s,
+        )
+
+    def _tune_stream(self, stream: Any) -> None:
+        """把健康判定参数套到任意流实现上（含测试注入的假流，缺失属性就跳过）。"""
+        if stream is None:
+            return
+        for attr, value in (
+            ("max_age_s", self.settings.stream_max_age_s),
+            ("max_consecutive_failures", self.settings.stream_max_consecutive_failures),
+            ("failure_burst", self.settings.stream_failure_burst),
+            ("failure_window_s", self.settings.stream_failure_window_s),
+            ("frozen_timeout_s", self.settings.stream_frozen_timeout_s),
+        ):
+            try:
+                setattr(stream, attr, value)
+            except Exception:  # noqa: BLE001 - 假流可能不允许赋值，忽略即可
+                pass
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -142,61 +168,21 @@ class CameraWorker:
             target=self._loop, name=f"camwatch-{self.camera.id}", daemon=True
         )
         self._thread.start()
-        if self.prefetch_enabled:
-            self._prefetch_thread = threading.Thread(
-                target=self._prefetch_loop,
-                name=f"camwatch-prefetch-{self.camera.id}",
-                daemon=True,
-            )
-            self._prefetch_thread.start()
+        self._frame_source.start()
         logger.info(
-            "摄像头管道启动: %s (%s) prefetch=%s",
+            "摄像头管道启动: %s (%s) prefetch=%s, RTSP连接数=1",
             self.camera.name, self.camera.pull_url, self.prefetch_enabled,
         )
 
     def stop(self, timeout: float = 5.0) -> None:
         self._stop.set()
-        for th in (self._thread, self._prefetch_thread):
-            if th and th.is_alive():
-                th.join(timeout=timeout)
-        for stream, lock in ((self._stream, self._stream_lock), (self._prefetch_stream, None)):
-            if stream is None:
-                continue
-            try:
-                if lock is not None:
-                    with lock:
-                        stream.close()
-                else:
-                    stream.close()
-            except Exception:  # noqa: BLE001
-                pass
+        self._frame_source.stop(timeout=min(1.0, timeout))
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=timeout)
         self._executor.shutdown(wait=False, cancel_futures=True)
         self._update_status(state=PipelineState.STOPPED, message="已停止")
 
     # ---------------------------------------------------------------- prefetch (P1-3)
-    def _prefetch_loop(self) -> None:
-        """后台按固定 fps 抓小图，塞进 thumb_ring。
-
-        D10：使用独立的 VideoCapture，不与主循环共享流、不互相 drain 掉"最新帧"。
-        只存画面（不跑 YOLO），检测仍由主循环按采样节拍做——这是"预取很便宜"的关键。
-        """
-        interval = 1.0 / self.prefetch_fps
-        logger.info("预取线程启动: %s @ %.1ffps w=%d", self.camera.id, self.prefetch_fps, self.prefetch_width)
-        while not self._stop.is_set():
-            started = time.monotonic()
-            try:
-                frame = self._prefetch_stream.read(latest=True) if self._prefetch_stream else None
-                if frame is not None:
-                    thumb = self._thumbnail(frame)
-                    self.thumb_ring.add(time.monotonic(), thumb, source="prefetch")
-                    with self._status_lock:
-                        self._status.prefetch_frames += 1
-            except Exception as exc:  # noqa: BLE001 - 预取失败不该断掉主管道
-                logger.debug("预取帧失败: %s", exc)
-            elapsed = time.monotonic() - started
-            self._stop.wait(max(0.0, interval - elapsed))
-        logger.info("预取线程结束: %s", self.camera.id)
-
     def _thumbnail(self, frame: Any) -> Any:
         """缩略化：优先 cv2，缺依赖时退回 numpy 切片（无需 opencv 也能自测）。"""
         try:
@@ -221,7 +207,7 @@ class CameraWorker:
         预取关闭或还没攒到帧时，退回原来从主 ring 取触发前帧的行为（完全兼容 P1-2）。
         """
         pre: list[FrameItem] = []
-        if self.prefetch_enabled:
+        if self.prefetch_enabled and pre_buffer_s > 0:
             pre = self.thumb_ring.window(trigger_ts - pre_buffer_s, trigger_ts)
         # 触发后片段从触发时刻起（含触发那一帧），与 pre 按时间无缝衔接、不重复
         post = self.ring.window(trigger_ts, end_ts)
@@ -291,9 +277,10 @@ class CameraWorker:
         while not self._stop.is_set():
             try:
                 now = time.monotonic()
-                # D1：VLM 结果轮询独立于取帧节拍。VLM 等待期间不读帧、不跑 YOLO，
-                # 只按 0.05s 低频轮询 future；否则一次 60s 超时会产生上千次无效推理。
+                # D1：VLM 等待期间不消费新帧、不跑 YOLO，只低频轮询 future；
+                # 后台共享帧源仍持续解码并更新最新帧与预取缓冲，恢复后直接取当前画面。
                 self._poll_vlm(now)
+                self._sync_stream_health()
                 due = self._next_due(now)
                 if due is None:
                     self._stop.wait(0.05)
@@ -303,17 +290,21 @@ class CameraWorker:
                     self._stop.wait(wait)
                     continue
 
-                with self._stream_lock:
-                    frame = self._stream.read(latest=True)
+                snapshot = self._frame_source.latest()
+                frame = snapshot.frame if snapshot is not None else None
                 if frame is None:
+                    health = self._stream_health()
+                    message = "等待流数据 / 自动重连中"
+                    if health.get("reconnect_reason"):
+                        message = f"流连接已重建（{str(health['reconnect_reason'])[:60]}），重新同步中"
                     self._update_status(
                         state=PipelineState.CONNECTING,
-                        message="等待流数据 / 自动重连中",
+                        message=message,
                         error=getattr(self._stream, "last_error", "") or "",
                     )
                     continue
 
-                ts = time.monotonic()
+                ts = snapshot.capture_ts
                 try:
                     detections = self.detector.detect(frame) if self.detector else []
                 except Exception as exc:  # noqa: BLE001
@@ -333,6 +324,33 @@ class CameraWorker:
                 self._update_status(state=PipelineState.ERROR, error=str(exc))
                 self._stop.wait(0.5)
         logger.info("worker loop 结束: %s", self.camera.id)
+
+    # ---------------------------------------------------------------- stream health
+    def _stream_health(self) -> dict[str, Any]:
+        return self._frame_source.health()
+
+    def _sync_stream_health(self) -> None:
+        """把连接重建次数/原因/寿命同步到 /api/status，便于判断是否靠重连续命。"""
+        health = self._stream_health()
+        if not health:
+            return
+        with self._status_lock:
+            self._status.stream_reconnects = int(health.get("reconnects", 0) or 0)
+            self._status.stream_reconnect_reason = str(health.get("reconnect_reason", "") or "")
+            self._status.stream_opened_age_s = float(health.get("opened_age_s", 0.0) or 0.0)
+            self._status.rtsp_connections = int(health.get("rtsp_connections", 1) or 1)
+            self._status.decoded_frames = int(health.get("decoded_frames", 0) or 0)
+            self._status.dropped_frames = int(health.get("dropped_frames", 0) or 0)
+            self._status.decoded_fps = float(health.get("decoded_fps", 0.0) or 0.0)
+            self._status.last_frame_age_s = float(health.get("last_frame_age_s", 0.0) or 0.0)
+            self._status.prefetch_frames = int(health.get("prefetch_frames", 0) or 0)
+
+    def _stream_is_safe_to_rebuild(self) -> bool:
+        """触发期/送 VLM 期不能断流：时序窗口正靠这条连接连续取帧，断了窗口就残缺。"""
+        return not any(
+            rt.state in (PipelineState.TRIGGERED, PipelineState.VLM)
+            for rt in self.runtimes.values()
+        )
 
     def _next_due(self, now: float) -> float | None:
         """下一次取帧时刻 = 所有规则下一次动作时刻的最小值。
@@ -409,10 +427,14 @@ class CameraWorker:
             self._submit_vlm(rt)
             return
 
-        # OBJECT：YOLO 命中关联物才切换采样节拍
+        # OBJECT：普通规则仍由通用 YOLO 命中关联物触发。
+        # 摔倒规则例外：姿态模型本身会检出 person 和关键点，必须独立运行，
+        # 否则通用 YOLO 把横躺的人误判成 dog/cat 时会漏掉整个人，姿态门控
+        # 连被调用的机会都没有（2026-12-14 真实采样复现）。
         wanted = set(rule.trigger_classes)
         hits = [d for d in detections if d.class_name in wanted and d.confidence >= rule.object_min_confidence]
-        if not hits:
+        pose_independent = rule.use_pose and self.pose is not None
+        if not hits and not pose_independent:
             rt.pose_since = 0.0
             rt.pose_hits = 0
             self._update_status(
@@ -425,6 +447,7 @@ class CameraWorker:
         # ---- P1 初筛：先确认"值不值得叫 VLM"，再决定是否加密采样
         rt.gate_notes = {}
         if rule.use_pose:
+            # hits 为空时姿态模型直接在全图检测；有通用检测框时仍用框做 ROI。
             passed, note = self._pose_gate(rt, ts, frame, hits)
             if not passed:
                 self._update_status(state=PipelineState.IDLE, rule=rule.id, message=note)
@@ -439,24 +462,29 @@ class CameraWorker:
         # D2：进入 TRIGGERED 时清掉持续确认状态，下一次巡检必须重新累计倒地时长
         rt.pose_since = 0.0
         rt.pose_hits = 0
-        rt.yolo_hits += 1
         rt.trigger_ts = ts
         rt.last_active_ts = ts
         rt.window = self._build_window(ts, ts, rule.pre_buffer_s)
-        names = ",".join(sorted({d.class_name for d in hits}))
+        names = ",".join(sorted({d.class_name for d in hits})) or "pose:person"
         gate = ""
         if "pose" in rt.gate_notes:
             gate = f"，姿态确认倒地({rt.gate_notes['pose'].get('score')})"
         elif "face" in rt.gate_notes:
             gate = f"，人脸确认陌生人(sim={rt.gate_notes['face'].get('similarity')})"
+        source = (
+            f"YOLO 命中关联物 [{names}]"
+            if hits else "姿态模型检出 person（通用 YOLO 未命中）"
+        )
         self._set_rule_state(
             rt,
             PipelineState.TRIGGERED,
-            f"YOLO 命中关联物 [{names}]{gate} → 采样周期 "
+            f"{source}{gate} → 采样周期 "
             f"{rule.idle_interval_s}s 切换为 {rule.active_interval_s}s",
         )
-        with self._status_lock:
-            self._status.yolo_hits += 1
+        if hits:
+            rt.yolo_hits += 1
+            with self._status_lock:
+                self._status.yolo_hits += 1
 
     # ---------------------------------------------------------------- P1 初筛
     def _pose_assessments(self, frame: Any, hits: list[Any]) -> list[Any] | None:
@@ -584,6 +612,25 @@ class CameraWorker:
     # ---------------------------------------------------------------- VLM
     def _submit_vlm(self, rt: RuleRuntime) -> None:
         rule = rt.rule
+        if not self.settings.vlm_enabled:
+            # 调试模式：仍保留完整采样、门控和窗口，但不发 HTTP、不产生事件。
+            # 停留在 TRIGGERED 可持续观察解码错误，避免反复重新触发。
+            held = max(0.0, rt.last_active_ts - rt.trigger_ts)
+            self._set_rule_state(
+                rt,
+                PipelineState.TRIGGERED,
+                f"VLM 调试跳过（CAMWATCH_VLM_ENABLED=0），持续加密采样 "
+                f"{rule.active_interval_s}s/帧，已运行 {held:.1f}s，窗口 {len(rt.window)} 帧",
+            )
+            rt.window = []
+            if not rt.vlm_skip_logged:
+                logger.info(
+                    "VLM 调试跳过 camera=%s rule=%s（保留采样，不产生事件）",
+                    self.camera.id, rule.id,
+                )
+                rt.vlm_skip_logged = True
+            return
+        rt.vlm_skip_logged = False
         frames = _pick_frames(rt.window, rule.vlm_max_frames)
         self._set_rule_state(rt, PipelineState.VLM, f"送 VLM 判定（{len(frames)} 帧）")
         rt.vlm_started_ts = time.monotonic()
@@ -696,8 +743,9 @@ class CameraWorker:
     ) -> None:
         rule = rt.rule
         frame_path = ""
+        evidence_frame: dict[str, Any] = {}
         if rule.save_evidence and rt.window:
-            frame_path = self._save_evidence(rt, incident_type)
+            frame_path, evidence_frame = self._save_evidence(rt, incident_type)
 
         incident = Incident(
             camera_id=self.camera.id,
@@ -728,6 +776,9 @@ class CameraWorker:
                 "yolo_hits": rt.yolo_hits,
                 # P1：姿态/人脸的初筛依据，便于事后回看"为什么这条被判为事件"
                 "gates": dict(rt.gate_notes),
+                # 截图选帧依据：摔倒优先选主环里姿态评分最高且已确认倒地的一帧，
+                # 避免把触发前站立/正在倒下的窗口中间帧当成事件证据。
+                "evidence_frame": evidence_frame,
             },
             frame_path=frame_path,
         )
@@ -741,21 +792,67 @@ class CameraWorker:
                 logger.warning("on_incident 回调失败: %s", exc)
         logger.info("事件落库: %s / %s -> %s", self.camera.name, incident_type, title)
 
-    def _save_evidence(self, rt: RuleRuntime, incident_type: str) -> str:
+    def _save_evidence(self, rt: RuleRuntime, incident_type: str) -> tuple[str, dict[str, Any]]:
+        """保存事件证据图，返回 (路径, 选帧依据)。
+
+        普通规则仍取窗口中间帧，但优先使用主环全尺寸帧。摔倒规则在触发后的
+        主环帧中重新做姿态评估，选 ``is_fall`` 且评分最高的一帧；同分时选更晚
+        的帧，以避开刚倒地、姿态尚未稳定的瞬间。没有可用姿态结果时退回主环
+        末帧，而不是冒险截取触发前的站立帧。
+        """
         if not rt.window:
-            return ""
+            return "", {}
         try:
             import cv2
         except ImportError:  # pragma: no cover
-            return ""
+            return "", {}
         folder = Path(self.settings.evidence_dir) / self.camera.id
         folder.mkdir(parents=True, exist_ok=True)
-        item = rt.window[len(rt.window) // 2]
+
+        main_items = [it for it in rt.window if it.source != "prefetch"]
+        candidates = main_items or rt.window
+        strategy = "main_window_middle" if main_items else "window_middle"
+        item = candidates[len(candidates) // 2]
+        best_assess: Any = None
+        best_item_ts = item.ts
+        if rt.rule.use_pose:
+            strategy = "fall_pose_best" if self.pose is not None else "fall_main_last"
+            item = candidates[-1]
+            if self.pose is not None:
+                for candidate in candidates:
+                    assessments = self._pose_assessments(candidate.frame, candidate.detections)
+                    if not assessments:
+                        continue
+                    assess = max(
+                        (a for a in assessments if getattr(a, "is_fall", False)),
+                        key=lambda a: a.score,
+                        default=None,
+                    )
+                    # 同分优先更晚的稳定躺姿帧；is_fall 必须为真，不能用
+                    # 最高分但仍是站立/弯腰的帧冒充摔倒证据。
+                    if assess is not None and (
+                        best_assess is None
+                        or (assess.score, candidate.ts) >= (best_assess.score, best_item_ts)
+                    ):
+                        item = candidate
+                        best_item_ts = candidate.ts
+                        best_assess = assess
+                if best_assess is None:
+                    strategy = "fall_main_last_no_pose"
+
         name = f"{int(time.time())}_{incident_type}_{item.ts:.2f}.jpg"
         path = folder / name
         try:
-            cv2.imwrite(str(path), item.frame)
-            return str(path)
+            if not cv2.imwrite(str(path), item.frame):
+                raise OSError("cv2.imwrite returned False")
+            return str(path), {
+                "strategy": strategy,
+                "source": item.source,
+                "frame_ts": round(item.ts, 3),
+                "after_trigger_s": round(max(0.0, item.ts - rt.trigger_ts), 3),
+                "pose_score": None if best_assess is None else round(best_assess.score, 3),
+                "pose": None if best_assess is None else best_assess.as_dict(),
+            }
         except Exception as exc:  # noqa: BLE001
             logger.warning("证据帧保存失败: %s", exc)
-            return ""
+            return "", {}

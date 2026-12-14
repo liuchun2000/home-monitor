@@ -2,10 +2,11 @@
 # camwatch 一键启动：拉起依赖容器 -> 视频推流 -> 应用服务，Ctrl+C 优雅收尾。
 #
 # 用法：
-#   ./scripts/start_all.sh                         # 默认真实模式 + 推流（统一视频目录的 fall_mix_input.mp4：9 次跌倒样本）
+#   ./scripts/start_all.sh                         # 默认真实模式 + 推流（fall_mix_input.mp4，只播一遍）
 #   ./scripts/start_all.sh --stub                  # 演示模式：不推流、不开 MQTT，用合成源跑通链路
 #   ./scripts/start_all.sh --video fall_mix_input.mp4   # 按文件名指定（自动在统一视频目录下查找）
 #   ./scripts/start_all.sh --video /path/to/a.mp4       # 按路径指定任意视频（相对路径按当前目录解析）
+#   ./scripts/start_all.sh --loop                  # 推流无限循环（默认只播一遍，播完流断开）
 #   ./scripts/start_all.sh --path cam1        # 指定 mediamtx 推流路径
 #   ./scripts/start_all.sh --no-push          # 不推流（已有摄像头直连 / 已有推流时）
 #   ./scripts/start_all.sh --no-broker        # 不检查/启动 emqx
@@ -22,6 +23,9 @@ set -euo pipefail
 
 APP_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 VIDEO_DIR="/Users/chunliu/work/github/video"
+# fall_mix_input.mp4：人物占画面足够大（person 置信 ~0.88），摔倒规则能真实触发。
+# 不要改回 fall_mix_demo.mp4：那段 70s 混剪里倒地的人只占很小一块，yolov8n 在 720p 全幅上
+# 只给出 0.06 置信（阈值 0.35），检测永远不命中，演示会"看起来很安静"。
 DEFAULT_VIDEO="$VIDEO_DIR/fall_mix_input.mp4"
 
 # --video / PUSH_VIDEO 支持两种写法：
@@ -50,6 +54,12 @@ DO_PUSH=1
 DO_BROKER=1
 CHECK_ONLY=0
 PORT_OVERRIDE=""
+# 推流是否循环播放。默认不循环（只播一遍，播完流断开）；--loop 打开循环。
+PUSH_LOOP="${CAMWATCH_PUSH_LOOP:-0}"
+case "$(printf '%s' "$PUSH_LOOP" | tr '[:upper:]' '[:lower:]')" in
+  0|false|no|off) PUSH_LOOP=0 ;;
+  *)              PUSH_LOOP=1 ;;
+esac
 
 usage() {
   sed -n '2,/^set -euo/p' "$0" | sed 's/^# \{0,1\}//' | sed '$d'
@@ -61,6 +71,8 @@ while [ $# -gt 0 ]; do
     --video)     VIDEO="$(resolve_video "${2:?--video 需要路径或文件名}")"; shift 2 ;;
     --path)      PATH_NAME="${2:?--path 需要路径名}"; shift 2 ;;
     --no-push)   DO_PUSH=0; shift ;;
+    --no-loop)   PUSH_LOOP=0; shift ;;
+    --loop)      PUSH_LOOP=1; shift ;;
     --no-broker) DO_BROKER=0; shift ;;
     --port)      PORT_OVERRIDE="${2:?--port 需要端口}"; shift 2 ;;
     --check)     CHECK_ONLY=1; shift ;;
@@ -133,7 +145,7 @@ command -v nc >/dev/null 2>&1 && ok "nc 已安装" || warn "缺少 nc，端口�
 [ -x "$APP_DIR/.venv/bin/python" ] && ok "Python venv 就绪 ($APP_DIR/.venv)" || { err "缺少 .venv，请先：python3.11 -m venv .venv && .venv/bin/pip install -r requirements.txt"; need_fail=1; }
 [ -f "$APP_DIR/.env" ] && ok ".env 已存在" || { err "缺少 .env，请先：cp .env.example .env"; need_fail=1; }
 if [ "$MODE" = "real" ] && [ "$DO_PUSH" = "1" ]; then
-  [ -f "$VIDEO" ] && ok "推流视频存在: $VIDEO ($(du -h "$VIDEO" | cut -f1))" || { err "视频不存在: ${VIDEO}（用 --video 指定或用 --stub）"; need_fail=1; }
+  [ -f "$VIDEO" ] && ok "推流视频存在: $VIDEO ($(du -h "$VIDEO" | cut -f1))，循环: $([ "$PUSH_LOOP" = "1" ] && echo 是 || echo 否)" || { err "视频不存在: ${VIDEO}（用 --video 指定或用 --stub）"; need_fail=1; }
 fi
 if [ "$need_fail" != "0" ]; then
   err "依赖体检未通过，请按提示修复后重试"
@@ -168,9 +180,9 @@ if [ "$MODE" = "real" ]; then
   [ -n "$MEDIAMTX_CONTAINER" ] || MEDIAMTX_CONTAINER="$(detect_container mediamtx "$RTSP_PORT")"
   if [ -n "$MEDIAMTX_CONTAINER" ] && docker_exists "$MEDIAMTX_CONTAINER"; then
     if docker_running "$MEDIAMTX_CONTAINER"; then
-      ok "mediamtx 容器运行中 ($MEDIAMTX_CONTAINER，RTSP 宿主端口 $RTSP_PORT)"
+      ok "mediamtx 容器运行中 (${MEDIAMTX_CONTAINER}，RTSP 宿主端口 $RTSP_PORT)"
     else
-      warn "启动 mediamtx 容器 $MEDIAMTX_CONTAINER…"
+      warn "启动 mediamtx 容器 ${MEDIAMTX_CONTAINER}…"
       docker start "$MEDIAMTX_CONTAINER" >/dev/null && ok "mediamtx 已启动"
     fi
   else
@@ -179,7 +191,7 @@ if [ "$MODE" = "real" ]; then
     list_containers >&2
     err "可选处理："
     err "  1) 显式指定容器名：CAMWATCH_MEDIAMTX_CONTAINER=<名字> $0"
-    err "  2) 若容器映射端口不是 $RTSP_PORT：CAMWATCH_RTSP_PORT=<端口> $0"
+    err "  2) 若容器映射端口不是 ${RTSP_PORT}：CAMWATCH_RTSP_PORT=<端口> $0"
     err "  3) 不用推流中转：$0 --no-push + 摄像头 source_type=direct"
     exit 1
   fi
@@ -191,7 +203,9 @@ fi
 section "3/4 视频推流"
 if [ "$DO_PUSH" = "1" ]; then
   RTSP_URL="rtsp://127.0.0.1:${RTSP_PORT}/${PATH_NAME}"
-  ok "后台推流: $VIDEO -> $RTSP_URL"
+  ok "后台推流: $VIDEO -> $RTSP_URL (循环: $([ "$PUSH_LOOP" = "1" ] && echo 是 || echo 否))"
+  # 循环开关通过环境变量传给推流脚本（也支持它自己的 --loop/--no-loop）
+  CAMWATCH_PUSH_LOOP="$PUSH_LOOP" \
   "$APP_DIR/scripts/push_to_mediamtx.sh" "$VIDEO" "$PATH_NAME" "$RTSP_PORT" \
     > "$VIDEO_DIR/push.log" 2>&1 &
   PUSH_PID=$!

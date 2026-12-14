@@ -8,8 +8,9 @@
 #   ./scripts/push_ctl.sh status      # 查看状态（含拉流实测）
 #   ./scripts/push_ctl.sh restart     # 重启推流
 #
-# 可通过环境变量覆盖：PUSH_VIDEO / PUSH_PATH / PUSH_RTSP_PORT
+# 可通过环境变量覆盖：PUSH_VIDEO / PUSH_PATH / PUSH_RTSP_PORT / PUSH_LOOP
 #   PUSH_VIDEO=fall_mix_input.mp4 PUSH_PATH=cam2 ./scripts/push_ctl.sh start
+#   PUSH_LOOP=1 ./scripts/push_ctl.sh restart    # 循环重播（默认只播一遍）
 #   PUSH_VIDEO=/path/a.mp4 PUSH_PATH=cam2 ./scripts/push_ctl.sh start
 # PUSH_VIDEO 支持纯文件名（在统一视频目录下查找）或含 / 的路径（原样使用）
 #
@@ -25,7 +26,15 @@ resolve_video() {
     *)   printf '%s/%s' "$VIDEO_DIR" "$1" ;;
   esac
 }
+# 默认用 fall_mix_input.mp4：人物占画面够大，摔倒规则能真触发。
+# fall_mix_demo.mp4 里倒地的人置信只有 0.06（阈值 0.35），推它等于"演示永远安静"。
 VIDEO="$(resolve_video "${PUSH_VIDEO:-fall_mix_input.mp4}")"
+# 循环开关：PUSH_LOOP / CAMWATCH_PUSH_LOOP，默认 0（只播一遍）；1/true/yes/on 打开循环
+PUSH_LOOP="${PUSH_LOOP:-${CAMWATCH_PUSH_LOOP:-0}}"
+case "$(printf '%s' "$PUSH_LOOP" | tr '[:upper:]' '[:lower:]')" in
+  0|false|no|off) PUSH_LOOP=0 ;;
+  *)              PUSH_LOOP=1 ;;
+esac
 PATH_NAME="${PUSH_PATH:-cam_front_door}"
 RTSP_PORT="${PUSH_RTSP_PORT:-58554}"
 RTSP_URL="rtsp://127.0.0.1:${RTSP_PORT}/${PATH_NAME}"
@@ -77,6 +86,7 @@ do_start() {
   [ -f "$VIDEO" ] || { err "视频不存在: $VIDEO"; exit 1; }
   command -v ffmpeg >/dev/null 2>&1 || { err "缺少 ffmpeg"; exit 1; }
 
+  CAMWATCH_PUSH_LOOP="$PUSH_LOOP" \
   nohup "$APP_DIR/scripts/push_to_mediamtx.sh" "$VIDEO" "$PATH_NAME" "$RTSP_PORT" \
     > "$LOG_FILE" 2>&1 &
   local pid=$!
@@ -84,7 +94,7 @@ do_start() {
   sleep 3
   if kill -0 "$pid" 2>/dev/null; then
     ok "推流已启动 (PID $pid)"
-    echo "  源视频: $VIDEO"
+    echo "  源视频: $VIDEO (循环: $([ "$PUSH_LOOP" = "1" ] && echo 是 || echo 否))"
     echo "  目标:   $RTSP_URL"
     echo "  日志:   $LOG_FILE"
     # 拉流验证（非致命）
