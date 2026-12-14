@@ -6,7 +6,8 @@
 #   ./scripts/push_to_mediamtx.sh fall_mix_input.mp4       # 按文件名指定（在统一视频目录下查找）
 #   ./scripts/push_to_mediamtx.sh /path/to/a.mp4 cam2 58554  # 按路径指定任意视频 + 路径 + 端口
 #
-# 本机 mediamtx 容器 goofy_austin：RTSP 宿主端口 58554（容器内 8554）。
+# 本机 mediamtx 容器：RTSP 宿主端口 58554（容器内 8554）。容器名是随机生成的，
+# 重启/重建后会变，start_all.sh 会按镜像名与端口自动探测，这里无需关心名字。
 # 推流后可在另一终端用拉流脚本验证：
 #   ./scripts/probe_stream.sh
 

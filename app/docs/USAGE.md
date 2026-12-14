@@ -3,7 +3,7 @@
 本文是**照做版**：从启动服务、在界面配置、更换视频/摄像头，到把告警对接到外部系统，每一步都给出命令和预期结果。
 
 > 环境前提（本机已具备，若换机器见下文「环境准备」）：
-> - macOS + Docker（容器 `goofy_austin`=mediamtx、`emqx10`=emqx 已存在）
+> - macOS + Docker（mediamtx、emqx 两个容器已存在；**容器名是随机生成的，重启/重建后会变**，脚本按镜像名+端口自动探测，无需改名）
 > - Python 3.11 + 项目 venv `app/.venv`（依赖已装）
 > - `ffmpeg`（推流用）、`nc`（端口探测用）
 > - 无真实摄像头时，用公开视频推流到 mediamtx 代替摄像头
@@ -57,17 +57,22 @@ CAMWATCH_HOST=127.0.0.1
 CAMWATCH_PORT=8080
 ```
 
-> 换机器时按你的实际 docker 端口映射改这两处。查看映射：`docker port goofy_austin`、`docker port emqx10`。
+> 换机器时按你的实际 docker 端口映射改这两处。查看映射：
+> ```bash
+> docker ps --format 'table {{.Names}}\t{{.Image}}\t{{.Ports}}' | grep -E 'mediamtx|emqx'
+> ```
+> 端口不是 58554/60102 时，也可以用 `CAMWATCH_RTSP_PORT` / `CAMWATCH_MQTT_PORT` 环境变量覆盖一键脚本的默认值。
 
 ### 1.3 确认容器
 
 ```bash
-docker ps --format '{{.Names}}\t{{.Status}}' | grep -E 'goofy_austin|emqx10'
-# 应看到两个容器都是 Up。若没启动：
-docker start goofy_austin emqx10
+# 容器名随机，按镜像名找（不要按名字找，重启后会变）
+docker ps -a --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}' | grep -E 'mediamtx|emqx'
+# 应看到两个容器都是 Up。若没启动（把 <mediamtx容器名> / <emqx容器名> 换成上面查到的名字）：
+docker start <mediamtx容器名> <emqx容器名>
 ```
 
-> 一键脚本会自动检查并 `docker start` 这两个容器（前提是容器已存在）。若容器不存在，需先按 `docs/MEDIAMTX_GUIDE.md` 创建。
+> 一键脚本会自动探测并 `docker start` 这两个容器（前提是容器已存在），探测顺序：镜像含 mediamtx/emqx → 宿主机端口 58554/60102。也可显式指定：`CAMWATCH_MEDIAMTX_CONTAINER=<名字> CAMWATCH_EMQX_CONTAINER=<名字> ./scripts/start_all.sh`。若容器不存在，需先按 `docs/MEDIAMTX_GUIDE.md` 创建。
 
 ### 1.4 验证测试视频
 
@@ -116,7 +121,7 @@ cd /Users/chunliu/work/github/home-monitor-co/app
 === 2/4 媒体与消息容器 ===
 [OK] emqx 容器运行中 (emqx10)
 [OK] MQTT 端口 60102 可连接
-[OK] mediamtx 容器运行中 (goofy_austin)
+[OK] mediamtx 容器运行中 (amazing_sutherland，RTSP 宿主端口 58554)   # 容器名以实际为准
 [OK] RTSP 端口 58554 可连接
 === 3/4 视频推流 ===
 [OK] 后台推流: ... -> rtsp://127.0.0.1:58554/cam_front_door
@@ -172,9 +177,10 @@ cd /Users/chunliu/work/github/home-monitor-co/app
 #### 步骤 1：启动容器
 
 ```bash
-docker start goofy_austin emqx10
+# 容器名换成 docker ps 里查到的实际名字（随机生成，重启后会变）
+docker start <mediamtx容器名> <emqx容器名>
 # 验证
-docker ps --format '{{.Names}}\t{{.Status}}' | grep -E 'goofy_austin|emqx10'
+docker ps -a --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}' | grep -E 'mediamtx|emqx'
 ```
 
 两个容器都应显示 `Up`。
@@ -228,7 +234,7 @@ cd /Users/chunliu/work/github/home-monitor-co/app
 
 - 终端 4（应用）：Ctrl+C
 - 终端 2（推流）：Ctrl+C
-- 容器：`docker stop goofy_austin emqx10`（可选，通常保持运行）
+- 容器：`docker stop <mediamtx容器名> <emqx容器名>`（可选，通常保持运行）
 
 ---
 
@@ -474,7 +480,7 @@ cd /Users/chunliu/work/github/home-monitor-co/app
 
 # 连带停止容器（可选）：
 ./scripts/stop_all.sh --containers
-# 或单独：docker stop goofy_austin emqx10
+# 或单独：docker stop <mediamtx容器名> <emqx容器名>
 ```
 
 `stop_all.sh` 只清理 camwatch 相关进程（应用 / uvicorn / 推到 `58554/cam_*` 的 ffmpeg），不会误杀其他 ffmpeg。

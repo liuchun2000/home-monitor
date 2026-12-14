@@ -12,6 +12,9 @@
 #   ./scripts/start_all.sh --port 9000        # 覆盖应用端口（默认取 .env）
 #   ./scripts/start_all.sh --check            # 只体检不启动
 #
+# 容器名自动探测（按镜像 mediamtx/emqx，其次按宿主端口），无需改名；也可显式指定：
+#   CAMWATCH_MEDIAMTX_CONTAINER=xxx CAMWATCH_EMQX_CONTAINER=xxx CAMWATCH_RTSP_PORT=58554 ./scripts/start_all.sh
+#
 # 停止：应用进程 Ctrl+C 会自动清理它启动的推流进程。
 # 若异常退出遗留推流：./scripts/stop_all.sh
 
@@ -30,10 +33,14 @@ resolve_video() {
     *)   printf '%s/%s' "$VIDEO_DIR" "$1" ;;
   esac
 }
-MEDIAMTX_CONTAINER="goofy_austin"   # RTSP 宿主端口 58554
-EMQX_CONTAINER="emqx10"            # MQTT 宿主端口 60102
-RTSP_PORT=58554
-MQTT_PORT=60102
+# 容器名不再写死：docker run 不带 --name 时名字是随机生成的（goofy_austin / amazing_sutherland …），
+# 容器重建或 Docker 重启后名字就会变，只剩镜像和端口映射不变。
+# 因此按「镜像名 → 宿主机端口」两级自动探测；也可用环境变量显式指定：
+#   CAMWATCH_MEDIAMTX_CONTAINER=xxx  CAMWATCH_EMQX_CONTAINER=xxx  CAMWATCH_RTSP_PORT=58554
+RTSP_PORT="${CAMWATCH_RTSP_PORT:-58554}"    # mediamtx 宿主端口（容器内 8554）
+MQTT_PORT="${CAMWATCH_MQTT_PORT:-60102}"    # emqx 宿主端口（容器内 1883）
+MEDIAMTX_CONTAINER="${CAMWATCH_MEDIAMTX_CONTAINER:-}"
+EMQX_CONTAINER="${CAMWATCH_EMQX_CONTAINER:-}"
 
 # ---------- 参数解析 ----------
 MODE="real"
@@ -74,6 +81,26 @@ docker_running() {
 }
 docker_exists() {
   docker inspect "$1" >/dev/null 2>&1
+}
+# 按「镜像关键字 + 宿主机端口」探测容器名，找不到输出空串。
+# 优先级：镜像与端口都匹配 > 仅镜像匹配 > 仅端口匹配
+# （避免 emqx 关键字误命中 emqx/neuron 这类其它容器）。
+detect_container() {
+  local img="$1" port="$2" lines
+  lines="$(docker ps -a --format '{{.Names}}|{{.Image}}|{{.Ports}}' 2>/dev/null || true)"
+  [ -n "$lines" ] || return 0
+  printf '%s\n' "$lines" | awk -F'|' -v k="$img" -v p=":$port->" '
+    {
+      im = index(tolower($2), tolower(k)); pt = index($3, p)
+      if (im && pt) { print $1; found = 1; exit }
+      if (im && !img_only) img_only = $1
+      if (pt && !port_only) port_only = $1
+    }
+    END { if (!found) { if (img_only) print img_only; else if (port_only) print port_only } }'
+}
+# 打印当前容器清单，便于报错时自查
+list_containers() {
+  docker ps -a --format 'table {{.Names}}\t{{.Image}}\t{{.Ports}}' 2>/dev/null || true
 }
 port_open() {
   nc -z -w 2 127.0.0.1 "$1" 2>/dev/null
@@ -121,7 +148,8 @@ fi
 # ---------- 2. 依赖容器 ----------
 section "2/4 媒体与消息容器"
 if [ "$DO_BROKER" = "1" ]; then
-  if docker_exists "$EMQX_CONTAINER"; then
+  [ -n "$EMQX_CONTAINER" ] || EMQX_CONTAINER="$(detect_container emqx "$MQTT_PORT")"
+  if [ -n "$EMQX_CONTAINER" ] && docker_exists "$EMQX_CONTAINER"; then
     if docker_running "$EMQX_CONTAINER"; then
       ok "emqx 容器运行中 ($EMQX_CONTAINER)"
     else
@@ -129,7 +157,7 @@ if [ "$DO_BROKER" = "1" ]; then
       docker start "$EMQX_CONTAINER" >/dev/null && ok "emqx 已启动"
     fi
   else
-    warn "未找到 emqx 容器 ${EMQX_CONTAINER}，跳过（ MQTT 通知将连不上，可用 --no-broker 关闭提示）"
+    warn "未找到 emqx 容器（镜像含 emqx，或把宿主机 $MQTT_PORT 映射到 1883），跳过（MQTT 通知将连不上，可用 --no-broker 关闭提示）"
   fi
   port_open "$MQTT_PORT" && ok "MQTT 端口 $MQTT_PORT 可连接" || warn "MQTT 端口 $MQTT_PORT 未监听（emqx 可能仍在启动，稍等）"
 else
@@ -137,15 +165,22 @@ else
 fi
 
 if [ "$MODE" = "real" ]; then
-  if docker_exists "$MEDIAMTX_CONTAINER"; then
+  [ -n "$MEDIAMTX_CONTAINER" ] || MEDIAMTX_CONTAINER="$(detect_container mediamtx "$RTSP_PORT")"
+  if [ -n "$MEDIAMTX_CONTAINER" ] && docker_exists "$MEDIAMTX_CONTAINER"; then
     if docker_running "$MEDIAMTX_CONTAINER"; then
-      ok "mediamtx 容器运行中 ($MEDIAMTX_CONTAINER)"
+      ok "mediamtx 容器运行中 ($MEDIAMTX_CONTAINER，RTSP 宿主端口 $RTSP_PORT)"
     else
-      warn "启动 mediamtx 容器…"
+      warn "启动 mediamtx 容器 $MEDIAMTX_CONTAINER…"
       docker start "$MEDIAMTX_CONTAINER" >/dev/null && ok "mediamtx 已启动"
     fi
   else
-    err "未找到 mediamtx 容器 ${MEDIAMTX_CONTAINER}（真实模式需要它做推流中转；或用 --no-push + direct 摄像头）"
+    err "未找到 mediamtx 容器：当前没有镜像含 mediamtx 的容器，也没有容器把宿主机 $RTSP_PORT 映射到 8554。"
+    err "现有容器："
+    list_containers >&2
+    err "可选处理："
+    err "  1) 显式指定容器名：CAMWATCH_MEDIAMTX_CONTAINER=<名字> $0"
+    err "  2) 若容器映射端口不是 $RTSP_PORT：CAMWATCH_RTSP_PORT=<端口> $0"
+    err "  3) 不用推流中转：$0 --no-push + 摄像头 source_type=direct"
     exit 1
   fi
   sleep 1
