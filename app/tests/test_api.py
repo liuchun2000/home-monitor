@@ -45,6 +45,7 @@ def main() -> None:
     # --- 页面与健康检查
     r = client.get("/")
     assert r.status_code == 200 and "camwatch" in r.text, "管理页面应可打开"
+    assert "cameraModal" in r.text and "function editCam" in r.text, "摄像头编辑弹窗与脚本应随页面提供"
     h = client.get("/api/health").json()
     assert h["stub"] is True, "应为演示模式"
     assert h["pose"] and h["face"], "演示模式应注入姿态与人脸 stub"
@@ -91,6 +92,38 @@ def main() -> None:
 
     client.post(f"/api/cameras/{cam['id']}/stop")
 
+    # --- 摄像头全字段编辑（含事件规则绑定与参数覆盖）
+    r = client.put(
+        f"/api/cameras/{cam['id']}",
+        json={
+            "name": "大门-改",
+            "space_id": space["id"],
+            "source_type": "mediamtx",
+            "pull_url": "",
+            "ingest_path": "cam_front_door_v2",
+            "enabled": False,
+            "rules": [{"rule_id": "stranger", "enabled": True, "overrides": {"idle_interval_s": 0.2}}],
+        },
+    )
+    assert r.status_code == 200, r.text
+    edited = r.json()
+    assert edited["name"] == "大门-改", "名称应可改"
+    assert edited["space_id"] == space["id"], "所属空间应可改"
+    assert edited["source_type"] == "mediamtx"
+    assert edited["pull_url"].endswith("cam_front_door_v2"), "编辑时 mediamtx 也应自动补全拉流地址"
+    assert edited["enabled"] is False, "启用状态应可改"
+    assert [x["rule_id"] for x in edited["rules"]] == ["stranger"], "事件规则绑定应可改"
+    assert edited["rules"][0]["overrides"]["idle_interval_s"] == 0.2, "摄像头级参数覆盖应可改"
+    # 局部更新：只改名称，其余字段（含已绑定规则）不得丢失
+    r = client.put(f"/api/cameras/{cam['id']}", json={"name": "大门-局部"})
+    assert r.status_code == 200
+    partial = r.json()
+    assert partial["name"] == "大门-局部"
+    assert [x["rule_id"] for x in partial["rules"]] == ["stranger"], "PUT 局部更新不应丢失已绑定规则"
+    # 校验 space_id 存在
+    r = client.put(f"/api/cameras/{cam['id']}", json={"space_id": "not-exist"})
+    assert r.status_code == 400, "应校验 space_id 存在"
+
     # --- 家人库
     faces = client.get("/api/faces").json()
     assert faces["enabled"] is True and faces["backend"] == "StubFaceRecognizer"
@@ -108,6 +141,7 @@ def main() -> None:
     passed.append("页面/健康检查")
     passed.append("空间-摄像头-规则 CRUD")
     passed.append("probe / start / stop")
+    passed.append("摄像头全字段编辑 + 规则绑定/覆盖可改")
     passed.append("管道落库 + 姿态证据")
     passed.append("家人库接口与规则局部更新")
     print("PASS:", " / ".join(passed))

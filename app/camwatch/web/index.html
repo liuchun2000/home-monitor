@@ -193,6 +193,20 @@
   </main>
 </div>
 
+<!-- 摄像头编辑弹窗 -->
+<div class="modal" id="cameraModal" onclick="if(event.target===this) closeCameraModal()">
+  <div class="box">
+    <h3 id="cameraModalTitle">编辑摄像头</h3>
+    <div class="formgrid" id="cameraForm"></div>
+    <div class="adv">事件规则绑定：勾选即绑定到该摄像头，取消勾选则解除绑定（保留该摄像头已有的参数覆盖）。改完保存即热更新管道。</div>
+    <div id="cameraRuleList" class="row" style="gap:14px"></div>
+    <div class="row" style="margin-top:16px;justify-content:flex-end">
+      <button class="btn" onclick="closeCameraModal()">取消</button>
+      <button class="btn primary" onclick="saveCamera()">保存</button>
+    </div>
+  </div>
+</div>
+
 <!-- 规则编辑弹窗 -->
 <div class="modal" id="ruleModal">
   <div class="box">
@@ -220,7 +234,7 @@
 <div class="toast" id="toast"></div>
 
 <script>
-const S = { spaces: [], cameras: [], rules: [], status: [], incidents: [], faces: null, view: 'status', editing: null, editingNoteId: null, timer: null, stub: false };
+const S = { spaces: [], cameras: [], rules: [], status: [], incidents: [], faces: null, view: 'status', editing: null, editingCamera: null, editingNoteId: null, timer: null, stub: false };
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -294,7 +308,9 @@ function closeEvidenceModal() {
 }
 
 document.addEventListener('keydown', e => {
-  if (e.key === 'Escape' && $('evidenceModal').classList.contains('on')) closeEvidenceModal();
+  if (e.key !== 'Escape') return;
+  if ($('evidenceModal').classList.contains('on')) closeEvidenceModal();
+  if ($('cameraModal').classList.contains('on')) closeCameraModal();
 });
 
 /* ---------------- routing ---------------- */
@@ -424,6 +440,7 @@ async function loadCameras() {
       <td class="mono" style="max-width:280px;word-break:break-all">${esc(c.pull_url || '—')}</td>
       <td>${(c.rules || []).map(r => `<span class="tag">${esc(ruleName[r.rule_id] || r.rule_id)}</span>`).join(' ') || '<span class="muted">无</span>'}</td>
       <td style="white-space:nowrap">
+        <button class="btn sm primary" onclick="editCam('${c.id}')">编辑</button>
         <button class="btn sm" onclick="probeCam('${c.id}')">测试流</button>
         <button class="btn sm" onclick="toggleCam('${c.id}', ${!c.enabled})">${c.enabled ? '停用' : '启用'}</button>
         <button class="btn sm danger" onclick="delCam('${c.id}')">删除</button>
@@ -447,6 +464,58 @@ async function createCamera() {
     await api('/api/cameras', { method: 'POST', body: JSON.stringify(payload) });
     $('camName').value = ''; $('camUrl').value = ''; $('camIngest').value = '';
     toast('已新增，管道即将启动'); loadCameras();
+  } catch (e) { toast(e.message, true); }
+}
+
+/* 打开摄像头编辑弹窗：所有字段 + 事件规则绑定都可改 */
+function editCam(id) {
+  const c = S.cameras.find(x => x.id === id);
+  if (!c) return;
+  S.editingCamera = c;
+  $('cameraModalTitle').textContent = '编辑摄像头 · ' + c.name;
+  const typeOpts = ['direct', 'mediamtx', 'file', 'device'].map(t =>
+    `<option value="${t}" ${c.source_type === t ? 'selected' : ''}>${t}</option>`).join('');
+  const spaceOpts = S.spaces.map(s =>
+    `<option value="${s.id}" ${c.space_id === s.id ? 'selected' : ''}>${esc(s.name)}</option>`).join('');
+  $('cameraForm').innerHTML = `
+    <div class="field"><label>名称</label><input id="ceName" value="${esc(c.name)}" /></div>
+    <div class="field"><label>所属空间</label><select id="ceSpace">${spaceOpts}</select></div>
+    <div class="field"><label>来源类型</label><select id="ceType">${typeOpts}</select></div>
+    <div class="field"><label>拉流地址 pull_url</label><input id="ceUrl" value="${esc(c.pull_url || '')}" placeholder="rtsp://192.168.1.10:554/stream1" /></div>
+    <div class="field"><label>推流路径 ingest_path</label><input id="ceIngest" value="${esc(c.ingest_path || '')}" placeholder="cam_front_door（mediamtx 用）" /></div>
+    <div class="field"><label>启用状态</label><label class="chk"><input id="ceEnabled" type="checkbox" ${c.enabled ? 'checked' : ''}/> 启用该摄像头</label></div>`;
+  const bound = Object.fromEntries((c.rules || []).map(r => [r.rule_id, r]));
+  $('cameraRuleList').innerHTML = S.rules.length
+    ? S.rules.map(r => `<label class="chk"><input type="checkbox" data-rule="${r.id}" ${bound[r.id] ? 'checked' : ''}/> ${esc(r.name)}</label>`).join('')
+    : '<span class="muted">暂无规则，请先到「事件规则」页创建</span>';
+  $('cameraModal').classList.add('on');
+}
+
+function closeCameraModal() { $('cameraModal').classList.remove('on'); S.editingCamera = null; }
+
+async function saveCamera() {
+  const c = S.editingCamera;
+  if (!c) return;
+  const name = $('ceName').value.trim();
+  if (!name) return toast('填个摄像头名', true);
+  const space_id = $('ceSpace').value;
+  if (!space_id) return toast('先建一个空间', true);
+  const bound = Object.fromEntries((c.rules || []).map(r => [r.rule_id, r]));
+  const rules = [...$('cameraRuleList').querySelectorAll('input[data-rule]:checked')].map(i => {
+    const old = bound[i.dataset.rule];
+    return { rule_id: i.dataset.rule, enabled: old ? old.enabled : true, overrides: old ? (old.overrides || {}) : {} };
+  });
+  const payload = {
+    name, space_id,
+    source_type: $('ceType').value,
+    pull_url: $('ceUrl').value.trim(),
+    ingest_path: $('ceIngest').value.trim(),
+    enabled: $('ceEnabled').checked,
+    rules,
+  };
+  try {
+    await api(`/api/cameras/${c.id}`, { method: 'PUT', body: JSON.stringify(payload) });
+    closeCameraModal(); toast('已保存，管道已热更新'); loadCameras();
   } catch (e) { toast(e.message, true); }
 }
 

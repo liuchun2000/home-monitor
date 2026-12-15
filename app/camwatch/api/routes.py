@@ -172,7 +172,14 @@ def update_camera(camera_id: str, payload: dict[str, Any]) -> Camera:
     if cam is None:
         raise HTTPException(404, "摄像头不存在")
     _validate_camera_rules(payload.get("rules"))
+    if "space_id" in payload and payload["space_id"] and st.db.get_space(payload["space_id"]) is None:
+        raise HTTPException(400, "space_id 不存在")
     cam = Camera(**_merge(cam, payload))
+    # 与 create_camera 对称：mediamtx 未填拉流地址时按 ingest_path 自动解析
+    if cam.source_type == "mediamtx" and not cam.pull_url and cam.ingest_path:
+        cam.pull_url = resolve_url(
+            cam.pull_url, cam.source_type, st.settings.media_rtsp_base, cam.ingest_path
+        )
     st.db.save_camera(_touch(cam))
     st.supervisor.sync()   # 签名变化会重建 worker，实现热更新
     return cam
