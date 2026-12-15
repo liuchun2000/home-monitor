@@ -103,6 +103,8 @@ def health() -> dict[str, Any]:
         "detector_ready": comp["detector_ready"],
         "vlm_reachable": vlm_ok,
         "vlm_error": vlm_error,
+        # C3：全局 VLM 队列的实时状态（未装配时为 None）
+        "vlm_queue": st.vlm_executor.stats() if st.vlm_executor is not None else None,
         "errors": comp["errors"],
     }
 

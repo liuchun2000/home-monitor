@@ -32,6 +32,9 @@ class VlmVerdict:
     error: str = ""
     frames_used: int = 0          # 实际送进模型的帧数（可能因上下文预算被裁剪）
     frames_dropped: int = 0       # 因上下文预算被丢弃的帧数
+    # 错误分类：只有瞬态错误值得有限重试；确定性错误重试只会拖延迟、刷屏。
+    retryable: bool = False       # 该错误是否为瞬态、值得重试
+    error_class: str = ""         # 错误类别（http_transient/http_permanent/network/parse/config）
 
     @property
     def ok(self) -> bool:
@@ -62,6 +65,48 @@ def _extract_json(text: str) -> dict[str, Any]:
     if start < 0 or end <= start:
         raise ValueError(f"VLM 未返回 JSON: {text[:200]!r}")
     return json.loads(text[start : end + 1])
+
+
+# 确定性错误：重试多少次都一样，直接判失败，不再触发新一轮门控/候选。
+# 4xx 里 429(限流) 是唯一值得退避重试的例外，归入瞬态。
+_RETRYABLE_STATUS = {408, 429, 500, 502, 503, 504}
+_NETWORK_KEYWORDS = (
+    "timeout", "timed out", "connect", "connection", "reset", "eof",
+    "unavailable", "temporarily", "overload", "network", "broken pipe",
+)
+_CONFIG_KEYWORDS = (
+    "未安装", "not installed", "importerror", "no module", "404", "not found",
+    "model", "401", "403", "unauthorized", "forbidden", "authentication",
+)
+
+
+def classify_vlm_error(error: str, status_code: int | None = None) -> tuple[bool, str]:
+    """判定一次 VLM 失败是否值得重试。
+
+    返回 ``(retryable, error_class)``。分类依据（按优先级）：
+      1. HTTP 状态码：429/5xx/408 瞬态；其余 4xx 确定性。
+      2. 网络关键词（超时/连接失败等）→ 瞬态。
+      3. 配置/认证类（缺依赖、404、401/403、模型名错）→ 确定性。
+      4. JSON 解析失败（模型稳定输出非 JSON）→ 确定性。
+
+    未知错误判为**可重试**，保持与旧版"任何错误都短重试"的行为兼容；
+    真正的边界由 ``vlm_max_retries`` 限定，不会无限重试。
+    """
+    low = (error or "").lower()
+    if status_code is not None:
+        if status_code in _RETRYABLE_STATUS:
+            return True, "http_transient"
+        if 400 <= status_code < 500:
+            return False, "http_permanent"
+        if status_code >= 500:
+            return True, "http_transient"
+    if any(k in low for k in _CONFIG_KEYWORDS) and "json" not in low:
+        return False, "config"
+    if any(k in low for k in _NETWORK_KEYWORDS):
+        return True, "network"
+    if "json" in low or "空内容" in error:
+        return False, "parse"
+    return True, "unknown"  # 保守兼容：未知错误仍走有限短重试，由 max_retries 兜底
 
 
 class VlmClient:
@@ -137,6 +182,7 @@ class VlmClient:
                 "VLM 输入裁剪: %d 帧 -> %d 帧（上下文 %d tokens，每图约 %d），丢弃 %d 帧",
                 len(frames), len(used), self.context_tokens, self.tokens_per_image, dropped,
             )
+        status_code: int | None = None
         try:
             content: list[dict[str, Any]] = [
                 {
@@ -165,6 +211,7 @@ class VlmClient:
                 "response_format": {"type": "json_object"},
             }
             resp = self._http().post("/chat/completions", json=payload)
+            status_code = resp.status_code
             if resp.status_code >= 400:
                 # 把服务端错误正文带出来（如 "exceeds the available context size"），
                 # 否则 raise_for_status 只剩 "400 Bad Request"，无法定位原因。
@@ -189,9 +236,11 @@ class VlmClient:
                 frames_dropped=dropped,
             )
         except Exception as exc:  # noqa: BLE001
+            retryable, error_class = classify_vlm_error(str(exc), status_code)
             return VlmVerdict(
                 False, 0.0, "", {}, elapsed_s=time.monotonic() - started, error=str(exc),
                 frames_used=len(used), frames_dropped=dropped,
+                retryable=retryable, error_class=error_class,
             )
 
 

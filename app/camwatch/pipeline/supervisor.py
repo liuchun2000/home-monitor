@@ -34,6 +34,7 @@ OVERRIDE_FIELDS: frozenset[str] = frozenset({
     "cooldown_s", "severity", "save_evidence",
     "use_pose", "pose_fall_threshold", "pose_confirm_s",
     "use_face", "face_threshold", "face_empty_as_stranger",
+    "motion_hold_s", "motion_threshold", "candidate_first", "candidate_notify",  # C1/C2（trigger_mode 仍不可覆盖）
 })
 
 

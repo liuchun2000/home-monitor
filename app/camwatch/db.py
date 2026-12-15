@@ -222,6 +222,35 @@ class Database:
             )
             return item
 
+    def update_incident_review(
+        self, incident_id: str, review_status: str, *, verdict: dict[str, Any] | None = None
+    ) -> Incident | None:
+        """C2：把先发的候选事件更新为最终复核结果（confirmed / false_positive）。
+
+        只改 evidence 里的复核字段，保留事件时间/标题/证据图/用户备注不变；
+        复核是事后追加语义，不该重写事发时刻。
+        """
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT data FROM incidents WHERE id=?", (incident_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            item = Incident(**_load(row["data"], {}))
+            evidence = dict(item.evidence or {})
+            evidence["review_status"] = review_status
+            evidence["reviewed"] = True
+            if verdict:
+                evidence["review_verdict"] = verdict
+            item.evidence = evidence
+            # 一等字段与 evidence 副本同步；旧数据没有该字段时由默认值兜底。
+            item.review_status = review_status
+            self._conn.execute(
+                "UPDATE incidents SET data=? WHERE id=?",
+                (item.model_dump_json(), incident_id),
+            )
+            return item
+
     def delete_incident(self, incident_id: str) -> Incident | None:
         """删除事件并返回原记录，调用方可据此清理对应证据图。"""
         with self._lock, self._conn:

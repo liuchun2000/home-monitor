@@ -333,6 +333,9 @@ python -m camwatch.cli --port 8080                    # 正式启动（默认只
 | YOLO 命中 | `yolo_hits` |
 | VLM | `vlm_calls` |
 | 事件 | `incidents` |
+| 候选/复核 | C2：`candidates_sent`（先行候选）/ `reviews_done`（复核完成）/ `false_positives`（复核误报），未启用 C2 时恒为 0 |
+| VLM 重试 | 块①：`vlm_retries`（瞬态重试次数）/ `vlm_hard_failures`（确定性失败或重试耗尽） |
+| VLM 队列 | 块② C3：`/api/health` 的 `vlm_queue`（`queued/inflight/max_inflight/submitted/dropped/displaced/completed`） |
 
 每行还有"启动""停止"按钮。若改了配置但状态没更新，可点右上角"刷新"或手动同步管道（见 [API](#9-rest-api-参考)）。
 
@@ -381,6 +384,7 @@ python -m camwatch.cli --port 8080                    # 正式启动（默认只
 |---|---|
 | `object` | YOLO 命中 `trigger_classes` 关联物后才加密采样并送 VLM |
 | `schedule` | 无关联物，定时快照送 VLM；只在开/关状态翻转时产生事件，不重复告警 |
+| `motion` | C1：门控逻辑同 object，但 IDLE 评估节拍由廉价运动信号动态决定（运动期高频、静止兜底），降低发现延迟 |
 
 ### 6.2 两阶段采样参数
 
@@ -470,6 +474,46 @@ python -m camwatch.cli --port 8080                    # 正式启动（默认只
 {"gates": {"pose": {"score": 0.87, "angle_deg": 78.4, "held_s": 5.0}}}
 {"gates": {"face": {"similarity": 0.21, "threshold": 0.45, "faces": 1}}}
 ```
+
+### 6.4.1 C1 运动触发与 C2 候选先行（可选增强）
+
+两项都是**默认关闭的可选增强**，用于降低端到端延迟，不改变既有 OBJECT/SCHEDULE 行为。
+
+**C1 分级触发（`trigger_mode=motion`）** — 解决"发现被绑在低频巡检上"的延迟根因：
+
+- 取帧线程用缩略帧做灰度帧差（纯像素运算，成本远低于 YOLO），检出运动就记一次时间戳；规则的 IDLE 评估节拍随之动态切换：**运动期**（或姿态门控正在累计倒地时）用 `active_interval_s` 高频发现，否则退回 `idle_interval_s` 兜底巡检。
+- **静止倒地不漏检**：人摔倒后不动、运动信号消失，仍靠兜底巡检评估，只是回到 5s 节拍。运动保持窗口 `motion_hold_s`（默认 8s）应 ≥ 持续确认 + 窗口时长，避免确认中途被切回低频。
+- 门控（姿态/人脸）、加密采样、VLM 判定全部复用 OBJECT 流程，`motion` 只改"评估节拍来源"，不改状态机。
+- 全局开关 `CAMWATCH_MOTION_ENABLED`（默认 1）；只有存在 motion 模式规则时才真正计算帧差。相关配置还有 `CAMWATCH_MOTION_FPS`（帧差节拍，默认 4）、`CAMWATCH_MOTION_DIFF_WIDTH`（缩略宽度，默认 160）。
+- 规则级参数：`motion_hold_s`、`motion_threshold`。注意 gating 仍与姿态串联，窗帘/光影误触发会被姿态门控挡下。
+- 验收口径（详见 `ASSESSMENT §8`）：延迟分解中"等待巡检"一项接近 0、发现延迟降到亚秒级、误报不高于基线。
+
+**C2 候选先行告警（`candidate_first=true`）** — 解决"慢 VLM 串行复核"的延迟：
+
+- P1 门控通过后**立即**落库一条候选事件（独立类型 `<规则id>_candidate`，如 `fall_candidate`），把"候选到通知"压到 <3s；VLM 返回后更新这条事件：
+  - VLM 命中 → `review_status=confirmed`，升级为正式事件；
+  - VLM 未命中 → `review_status=false_positive`。
+- **粗判是否发告警**由规则级 `candidate_notify` 决定（块③）：
+  - `true`（默认）：门控通过即对外告警（`review_status=pending`），先发的通知不撤回，误报以复核状态记在事件里；
+  - `false`：粗判**只落本地记录**（`review_status=coarse_only`、`coarse_notified=false`、**不发通知**）；VLM 命中后升级并**补发一条正式事件告警**（类型 `<规则id>`），未命中静默标 `false_positive`（误报零打扰）。
+- 事件增加一等字段 `is_candidate` / `review_status` / `coarse_notified`（不再只藏在 `evidence` 里，API/前端可直接筛选与显示徽标）。
+- 复核由 `_reconcile_candidate` 完成；相关计数在 `/api/status`：`candidates_sent`/`reviews_done`/`false_positives`。
+- **竞态修复（块①）**：发新候选前，若上一轮候选仍悬挂（异常路径残留），先标记 `superseded`，杜绝其永远 `pending`。
+- 验收口径：候选到通知 P95 ≤ 3s、最终误报不高于基线、VLM 调用量 ≤ P0 的 30%。
+
+**块① VLM 错误分类重试** — 只对瞬态错误重试，确定性错误直接判失败：
+
+- 错误按来源分类（`vision/vlm.py:classify_vlm_error`）：HTTP `429/5xx/408`、网络超时/连接失败 → **瞬态，可重试**；`400/401/403/404`、缺依赖、JSON 解析失败 → **确定性，不重试**；未知错误保守仍走有限重试（由 `CAMWATCH_VLM_MAX_RETRIES` 兜底，默认 2 次）。
+- 瞬态失败 → 短冷却后**对同一帧窗口重提交 VLM**（复用缓存帧，不重走门控、不重发候选）；确定性失败或重试耗尽 → 硬失败：先在发的候选标 `failed`、回巡检（不永久静默）。
+- 配置：`CAMWATCH_VLM_ERROR_CLASSIFY`（默认 1 开启分类）、`CAMWATCH_VLM_MAX_RETRIES`（默认 2）、`CAMWATCH_VLM_ERROR_RETRY_S`（默认 2.0s）。计数：`vlm_retries` / `vlm_hard_failures`。
+
+**块② C3 全局 VLM 队列 + 并发上限** — 把多路并发在客户端收敛，从根上消除"并发过载→超时→重试"雪崩：
+
+- 所有 worker 共享一个全局调度器（`vision/vlm_executor.py:GlobalVlmExecutor`），按规则 `severity` 定优先级（`critical/high > medium > low`，摔倒/漏水优先），有界队列满时高优先级可挤占低优先级、否则返回可重试的 `queue_full`；并发上限 `CAMWATCH_VLM_MAX_CONCURRENCY`（默认 **1**，对齐 Ollama 默认 `OLLAMA_NUM_PARALLEL=1` 串行；设 2 需配套 `OLLAMA_NUM_PARALLEL=2` 且显存足够）。
+- 默认 `CAMWATCH_VLM_GLOBAL_QUEUE=0`（透传，行为与 C3 前完全一致，兼容单路部署/测试）；开启后所有 VLM 请求经全局队列，队列状态见 `/api/health` 的 `vlm_queue`（`queued/inflight/max_inflight/submitted/dropped/displaced/completed`）。
+- 关于"批量"：Ollama 的 batch 是 token 级内部概念，应用层没有跨请求 batch；应用层能控的是"每请求帧数"（`vlm_max_frames` + `max_frames` 上下文预算裁剪，已在 `VlmClient` 做）。C3 的收益是**并发恒定**而非批量合并。
+
+> C1/C2/C3 源于 `ASSESSMENT_2026-12-13.md` 的延迟改造路线（C1→C2→C3 顺序评估）。三块改动均默认关闭/兼容，可按需开启。
 
 ### 6.5 预触发小图缓存与 ROI 裁剪
 
@@ -572,6 +616,11 @@ curl -s localhost:8080/api/faces | python3 -m json.tool
 | `CAMWATCH_VLM_TOKENS_PER_IMAGE` | `1100` | 每图估算 token（与分辨率无关），用于裁帧 |
 | `CAMWATCH_VLM_PROMPT_TOKENS` | `400` | prompt/schema 预留 token |
 | `CAMWATCH_VLM_ERROR_RETRY_S` | `2.0` | VLM 请求失败后的短重试间隔（秒），不进入规则长冷却 |
+| `CAMWATCH_VLM_ERROR_CLASSIFY` | `1` | 块①：按错误类型分类重试（瞬态重试、确定性不重试） |
+| `CAMWATCH_VLM_MAX_RETRIES` | `2` | 块①：瞬态错误最多重试次数（不含首次） |
+| `CAMWATCH_VLM_GLOBAL_QUEUE` | `0` | 块② C3：全局 VLM 队列开关（默认关闭=透传） |
+| `CAMWATCH_VLM_MAX_CONCURRENCY` | `1` | 块② C3：全局在途 VLM 并发上限（对齐 Ollama `OLLAMA_NUM_PARALLEL`） |
+| `CAMWATCH_VLM_QUEUE_MAX` | `8` | 块② C3：全局队列等待位容量，满时按优先级挤占/丢弃 |
 | `CAMWATCH_FRAME_WIDTH` | `640` | 送 YOLO 的帧缩放宽度 |
 | `CAMWATCH_JPEG_QUALITY` | `80` | 证据图 JPEG 质量 |
 | `CAMWATCH_RING_MAX_FRAMES` | `300` | 帧缓冲上限 |
@@ -579,6 +628,9 @@ curl -s localhost:8080/api/faces | python3 -m json.tool
 | `CAMWATCH_PREFETCH_ENABLED` | `1` | 预触发小图缓存开关 |
 | `CAMWATCH_PREFETCH_FPS` | `4.0` | 后台预取帧率 |
 | `CAMWATCH_PREFETCH_WIDTH` | `320` | 预取小图宽度 |
+| `CAMWATCH_MOTION_ENABLED` | `1` | C1：运动信号开关（仅有 motion 规则时算帧差） |
+| `CAMWATCH_MOTION_FPS` | `4.0` | C1：帧差检测节拍 |
+| `CAMWATCH_MOTION_DIFF_WIDTH` | `160` | C1：帧差缩略图宽度 |
 | `CAMWATCH_ROI_ENABLED` | `1` | ROI 裁剪开关 |
 | `CAMWATCH_ROI_PAD` | `1.2` | 人框外扩倍数 |
 | `CAMWATCH_ROI_MIN_GAIN` | `0.5` | 人框占画面 ≥50% 时不裁剪 |
@@ -596,6 +648,11 @@ CAMWATCH_POSE_ENABLED=0      # 摔倒退回 P0：person 命中即送 VLM
 CAMWATCH_FACE_ENABLED=0      # 陌生人退回 P0：纯 VLM 判断
 CAMWATCH_PREFETCH_ENABLED=0  # 关闭预触发小图
 CAMWATCH_ROI_ENABLED=0       # 关闭 ROI 裁剪
+CAMWATCH_MOTION_ENABLED=0    # C1：关闭运动信号（motion 规则退回兜底巡检）
+CAMWATCH_VLM_ERROR_CLASSIFY=0  # 块①：关闭错误分类（回到"任何错误一律短重试"）
+CAMWATCH_VLM_GLOBAL_QUEUE=0    # 块② C3：关闭全局队列（退回每 worker 各自并发）
+# C2 是规则级开关：把规则的 candidate_first 设回 false 即关闭候选先行；
+# candidate_notify=false 则粗判只落本地记录、不告警，VLM 命中后才补发正式告警
 ```
 
 ---

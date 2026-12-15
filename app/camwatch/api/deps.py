@@ -25,6 +25,7 @@ from ..vision.detector import Detector, StubDetector, YoloDetector
 from ..vision.face import StubFaceRecognizer
 from ..vision.pose import StubPoseEstimator
 from ..vision.vlm import StubVlm, VlmAnalyzer, VlmClient
+from ..vision.vlm_executor import GlobalVlmExecutor
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +41,8 @@ class AppState:
     pose: Any = None
     face: Any = None
     notifier: Notifier | None = None
+    # C3：全局 VLM 调度器（enabled=False 时为透传包装），供状态 API 与 shutdown 用
+    vlm_executor: GlobalVlmExecutor | None = None
     # D3/D14：组件"声明启用"与"真正可用"分开记录，供 /api/health 与 --check 暴露
     component_errors: dict[str, str] = field(default_factory=dict)
 
@@ -54,6 +57,8 @@ class AppState:
 
     def shutdown(self) -> None:
         self.supervisor.stop_all()
+        if self.vlm_executor is not None:
+            self.vlm_executor.close()
         if self.notifier is not None:
             self.notifier.close()
         self.db.close()
@@ -134,17 +139,28 @@ def build_state(settings: Settings | None = None) -> AppState:
                 component_errors["face"] = str(exc)
                 logger.warning("人脸比对不可用，陌生人规则退回纯 VLM 判断: %s", exc)
 
+    # C3：用全局调度器包装 VLM（默认透传，行为不变）。所有 worker 共享这一个实例，
+    # 由它统一做优先级排队 + 并发限流 + 有界队列，避免多路并发压垮 Ollama。
+    vlm_executor = GlobalVlmExecutor(
+        vlm,
+        enabled=s.vlm_global_queue_enabled,
+        max_concurrency=s.vlm_max_concurrency,
+        queue_max=s.vlm_queue_max,
+    )
+    vlm_for_workers: VlmAnalyzer = vlm_executor
+
     # P2：MQTT 通知。on_incident 在事件落库后被调用，把事件发布到 emqx 等总线。
     # 演示模式默认不发到真实 broker，除非显式开启 CAMWATCH_MQTT_ENABLED=1。
     notifier = build_notifier(s)
     on_incident = notifier.publish if notifier is not None else None
 
     supervisor = Supervisor(
-        s, db, detector, vlm, stream_factory=stream_factory, pose=pose, face=face,
+        s, db, detector, vlm_for_workers, stream_factory=stream_factory, pose=pose, face=face,
         on_incident=on_incident,
     )
     return AppState(
-        s, db, detector, vlm, supervisor, stub, pose, face, notifier,
+        s, db, detector, vlm_for_workers, supervisor, stub, pose, face, notifier,
+        vlm_executor=vlm_executor,
         component_errors=component_errors,
     )
 

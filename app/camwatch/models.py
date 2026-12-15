@@ -71,6 +71,7 @@ CONFIDENCE_MIN, CONFIDENCE_MAX = 0.0, 1.0
 class TriggerMode(str, Enum):
     OBJECT = "object"        # YOLO 命中关联物后才加密采样并送 VLM
     SCHEDULE = "schedule"    # 无关联物的事件(如窗户)，纯定时快照送 VLM
+    MOTION = "motion"        # C1：廉价运动信号驱动的按需评估（门控同 OBJECT）
 
 
 class PipelineState(str, Enum):
@@ -81,6 +82,21 @@ class PipelineState(str, Enum):
     VLM = "vlm"              # 正在请求 VLM
     COOLDOWN = "cooldown"    # 判定后冷却
     ERROR = "error"
+
+
+class ReviewStatus(str, Enum):
+    """候选事件的复核状态（Incident.review_status，同时兼容旧 evidence 副本）。"""
+    CONFIRMED = "confirmed"          # VLM 复核确认，升级为正式事件
+    FALSE_POSITIVE = "false_positive"  # VLM 复核否定，先发的候选为误报
+    PENDING = "pending"              # 候选已发、VLM 复核中
+    COARSE_ONLY = "coarse_only"      # 粗判本地记录、不告警，待 VLM 复核后才决定是否升级
+    FAILED = "failed"                # VLM 确定性失败/重试耗尽，未能复核
+    SUPERSEDED = "superseded"        # 被新一轮候选取代（竞态修复：旧候选不再悬挂）
+
+
+# 运动检测边界
+MOTION_HOLD_MIN_S, MOTION_HOLD_MAX_S = 0.1, 120.0
+MOTION_THRESHOLD_MIN, MOTION_THRESHOLD_MAX = 0.001, 1.0
 
 
 # --------------------------------------------------------------------------- space
@@ -162,19 +178,40 @@ class EventRuleBase(_TimeLocalized):
     # 关掉后沿用旧的"库空跳过"保守行为（宁可放过，不误报）。仅 use_face=True 时有意义。
     face_empty_as_stranger: bool = True
 
+    # ---- C1 分级触发（默认关闭，保持既有巡检行为）----
+    # trigger_mode=motion 时，取帧线程用缩略帧帧差产生廉价运动信号：
+    # 运动期把 IDLE 评估节拍从 idle_interval_s 提到 active_interval_s（高频发现），
+    # 运动信号消失后退回 idle_interval_s 兜底（静止倒地仍能被巡检到）。
+    motion_hold_s: float = Field(
+        default=8.0, ge=MOTION_HOLD_MIN_S, le=MOTION_HOLD_MAX_S
+    )  # 一次运动信号保持多久算"运动期"，应覆盖"持续确认+窗口"时长
+    motion_threshold: float = Field(
+        default=0.02, ge=MOTION_THRESHOLD_MIN, le=MOTION_THRESHOLD_MAX
+    )  # 缩略帧灰度差像素占比阈值，超过即判定有运动
+
+    # ---- C2 候选先行告警（默认关闭，保持既有"VLM 命中才落库"行为）----
+    # 开启后：P1 门控通过即落库并发一条 candidate 事件（<3s），VLM 返回后
+    # 命中→升级 confirmed、未命中→标记 false_positive（先发的通知不撤回）。
+    candidate_first: bool = False
+    # 候选事件是否对外告警：True=门控通过即告警（晚到 VLM 复核只更新状态）；
+    # False=粗判只落本地记录(coarse_only)、不告警，VLM 命中后才升级正式事件并补发告警、
+    # 未命中则静默标记误报（彻底消除"误报通知无法撤回"的痛点）。
+    # 仅 candidate_first=True 时有意义。
+    candidate_notify: bool = True
+
     @model_validator(mode="after")
     def _check_sampling_relations(self) -> "EventRuleBase":
         """跨字段硬约束：只拦必然导致窗口失效的组合。
 
-        - OBJECT 模式靠时序窗口判定，window_s 必须 > 0（SCHEDULE 单帧快照例外）。
+        - OBJECT / MOTION 模式靠时序窗口判定，window_s 必须 > 0（SCHEDULE 单帧快照例外）。
         - 加密采样要能攒出多帧，active_interval_s 必须 < window_s。
           否则窗口只有 1~2 帧，VLM 看不到"从直立到倒地"的过程（见 ASSESSMENT §6）。
-        pose_confirm_s 与 idle 节拍的耦合属于性能/延迟问题，不做硬约束（见 C1），
-        仅在文档与管理页提示。
+        pose_confirm_s 与 idle 节拍的耦合属于性能/延迟问题，不做硬约束（C1 用运动信号
+        把 IDLE 节拍动态提到高频来缓解），仅在文档与管理页提示。
         """
-        if self.trigger_mode == TriggerMode.OBJECT and self.window_s <= 0:
+        if self.trigger_mode in (TriggerMode.OBJECT, TriggerMode.MOTION) and self.window_s <= 0:
             raise ValueError(
-                "object 模式要求 window_s > 0（否则窗口退化为单帧）："
+                "object/motion 模式要求 window_s > 0（否则窗口退化为单帧）："
                 "单帧快照类事件请改用 trigger_mode=schedule"
             )
         if self.window_s > 0 and self.active_interval_s >= self.window_s:
@@ -229,6 +266,11 @@ class IncidentBase(_TimeLocalized):
     evidence: dict[str, Any] = Field(default_factory=dict)
     frame_path: str = ""
     ts: str = Field(default_factory=now_iso)
+    # C2 增强：候选粗判一等字段（旧实现只在 evidence 里放 review_status）。
+    # 默认 False/空，保证旧数据和普通事件读到的是一致视图。
+    is_candidate: bool = False
+    review_status: str = ""
+    coarse_notified: bool = False    # 粗判是否已对外告警（candidate_notify 决定）
 
 
 class Incident(IncidentBase):
@@ -249,6 +291,11 @@ class CameraStatus(BaseModel):
     vlm_errors: int = 0      # VLM 请求失败累计次数（含超时、连接失败、JSON 解析失败）
     degraded: bool = False   # 最近一次 VLM 请求是否失败：供 /api/status 显示明确降级态
     incidents: int = 0
+    candidates_sent: int = 0   # C2：先行发出的候选事件累计数
+    reviews_done: int = 0      # C2：VLM 复核完成的候选事件数
+    false_positives: int = 0   # C2：复核判定为误报的候选事件数
+    vlm_retries: int = 0       # 块①：瞬态错误的有限重试次数
+    vlm_hard_failures: int = 0 # 块①：确定性错误/重试耗尽，未复核即失败的次数
     last_sample_ts: float = 0.0
     last_error: str = ""
     # 长跑稳定性观察：连接重建次数/原因/当前连接寿命，便于判断"是不是靠重连在续命"

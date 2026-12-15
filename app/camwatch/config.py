@@ -88,6 +88,27 @@ class Settings(BaseModel):
     vlm_error_retry_s: float = Field(
         default_factory=lambda: float(os.getenv("CAMWATCH_VLM_ERROR_RETRY_S", "2.0"))
     )
+    # 错误分类重试（块①）：只对瞬态错误（429/5xx/网络）有限重试，确定性错误（4xx/
+    # 缺依赖/JSON）直接判失败。重试对同一帧窗口重新提交，不重走门控、不重发候选。
+    vlm_error_classify: bool = Field(
+        default_factory=lambda: os.getenv("CAMWATCH_VLM_ERROR_CLASSIFY", "1") == "1"
+    )
+    vlm_max_retries: int = Field(
+        default_factory=lambda: int(os.getenv("CAMWATCH_VLM_MAX_RETRIES", "2"))
+    )  # 瞬态错误最多重试次数（不含首次）
+
+    # C3 全局 VLM 队列（默认关闭，单路/现有部署行为不变）：
+    # 所有 worker 共享一个调度器，按 severity 优先级排队，并发上限对齐 Ollama。
+    # 开启多路前需配套设置 OLLAMA_NUM_PARALLEL（默认 1 串行）。
+    vlm_global_queue_enabled: bool = Field(
+        default_factory=lambda: os.getenv("CAMWATCH_VLM_GLOBAL_QUEUE", "0") == "1"
+    )
+    vlm_max_concurrency: int = Field(
+        default_factory=lambda: int(os.getenv("CAMWATCH_VLM_MAX_CONCURRENCY", "1"))
+    )  # 全局在途 VLM 请求上限；1=对齐 Ollama 默认串行
+    vlm_queue_max: int = Field(
+        default_factory=lambda: int(os.getenv("CAMWATCH_VLM_QUEUE_MAX", "8"))
+    )  # 等待位容量，满时按优先级挤占/丢弃
     # Ollama OpenAI 兼容层按每张图固定约 1050 tokens 估算（与图片分辨率无关），
     # 8 帧 ≈ 8400 tokens 超过默认 8192 上下文会直接 400。客户端据此裁帧，避免请求必失败。
     vlm_context_tokens: int = Field(
@@ -113,6 +134,18 @@ class Settings(BaseModel):
     )
     prefetch_fps: float = Field(default_factory=lambda: float(os.getenv("CAMWATCH_PREFETCH_FPS", "4.0")))
     prefetch_width: int = Field(default_factory=lambda: int(os.getenv("CAMWATCH_PREFETCH_WIDTH", "320")))
+
+    # C1 分级触发：取帧线程用缩略帧帧差产生廉价运动信号，驱动 motion 模式规则的按需评估。
+    # 默认开启；只有存在 trigger_mode=motion 的规则时才真正计算帧差（零多余开销）。
+    motion_enabled: bool = Field(
+        default_factory=lambda: os.getenv("CAMWATCH_MOTION_ENABLED", "1") == "1"
+    )
+    motion_fps: float = Field(
+        default_factory=lambda: float(os.getenv("CAMWATCH_MOTION_FPS", "4.0"))
+    )  # 帧差检测节拍（复用预取缩略帧，不新增取帧）
+    motion_diff_width: int = Field(
+        default_factory=lambda: int(os.getenv("CAMWATCH_MOTION_DIFF_WIDTH", "160"))
+    )  # 帧差用缩略图宽度，越小越省 CPU
 
     # 流缓冲延迟：摄像头链路延迟/抖动较大时，先把帧在内存缓冲几秒再送识别，
     # 事件识别相应晚几秒（可接受），换取更稳的取帧与更完整的时序窗口。0 = 关闭。

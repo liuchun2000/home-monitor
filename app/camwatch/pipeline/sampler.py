@@ -23,9 +23,12 @@ from typing import Any, Callable
 
 from ..config import Settings
 from ..db import Database
-from ..models import Camera, CameraStatus, EventRule, Incident, PipelineState, TriggerMode, now_iso
+from ..models import (
+    Camera, CameraStatus, EventRule, Incident, PipelineState, ReviewStatus, TriggerMode, now_iso,
+)
 from ..vision.detector import Detector
-from ..vision.vlm import VlmAnalyzer, VlmVerdict
+from ..vision.vlm import VlmAnalyzer, VlmVerdict, classify_vlm_error
+from ..vision.vlm_executor import priority_for_severity
 from .ring import FrameItem, FrameRing
 
 logger = logging.getLogger(__name__)
@@ -65,6 +68,12 @@ class RuleRuntime:
         self.pose_since = 0.0         # 连续"疑似倒地"的起始时刻（monotonic）
         self.pose_hits = 0            # 连续倒地帧数
         self.gate_notes: dict[str, Any] = {}   # 本次触发时姿态/人脸的判断依据，写进事件证据
+        # C2 候选先行：门控通过后先发一条 candidate 事件，VLM 返回后按复核结果更新它。
+        self.candidate_incident_id: str = ""  # 已发候选事件的 id（空=本轮未发）
+        self.candidate_is_cached: bool = False  # 当前候选只落本地、不告警（candidate_notify=False）
+        # 块①：重试对同一帧窗口重提交，不重走门控/不重发候选。
+        self.retry_frames: list[Any] = []      # 首次送 VLM 的帧，重试复用
+        self.retry_pending: bool = False       # 冷却到期后是否要重试同一帧窗口
 
 
 class CameraWorker:
@@ -93,6 +102,9 @@ class CameraWorker:
         self.face = face
         self.on_incident = on_incident
         self.runtimes: dict[str, RuleRuntime] = {r.id: RuleRuntime(r) for r in rules}
+        # C1：仅当存在 motion 模式规则且全局开关开启时才算帧差，零多余开销。
+        motion_rules = [r for r in rules if r.trigger_mode == TriggerMode.MOTION]
+        self.motion_rules = motion_rules
         self.ring = FrameRing(settings.ring_max_frames)
         # P1-3：预触发小图缓冲。后台线程按固定 fps 抓缩略帧，
         # 触发时用它的触发前片段 + 主 ring 的触发后片段拼窗口，解决"缓冲只有一帧"。
@@ -117,6 +129,11 @@ class CameraWorker:
             prefetch_fps=self.prefetch_fps,
             rebuild_allowed=self._stream_is_safe_to_rebuild,
             buffer_s=float(getattr(self.settings, "stream_buffer_s", 0.0) or 0.0),
+            motion_enabled=bool(getattr(self.settings, "motion_enabled", False)) and bool(motion_rules),
+            motion_fps=float(getattr(self.settings, "motion_fps", 4.0)),
+            motion_diff_width=int(getattr(self.settings, "motion_diff_width", 160)),
+            motion_threshold=max((r.motion_threshold for r in motion_rules), default=0.02),
+            motion_hold_s=max((r.motion_hold_s for r in motion_rules), default=8.0),
         )
         self._status_lock = threading.Lock()
         self._status = CameraStatus(
@@ -353,6 +370,20 @@ class CameraWorker:
             for rt in self.runtimes.values()
         )
 
+    def _eval_interval(self, rt: RuleRuntime, now: float) -> float:
+        """C1：IDLE 评估节拍。运动期/姿态累计期走高频，否则退回兜底巡检。
+
+        - motion 模式 + 帧源有运动信号 → active_interval_s（把"发现"提速到亚秒级）；
+        - 姿态门控已见倒地候选（pose_since>0）→ 强制维持高频，避免确认被切回 5s 而失败；
+        - 其余（含静止倒地靠兜底巡检）→ idle_interval_s。
+        """
+        rule = rt.rule
+        if rule.trigger_mode == TriggerMode.MOTION and self._frame_source.motion_active(now):
+            return rule.active_interval_s
+        if rt.pose_since > 0.0 and rule.use_pose:
+            return rule.active_interval_s
+        return rule.idle_interval_s
+
     def _next_due(self, now: float) -> float | None:
         """下一次取帧时刻 = 所有规则下一次动作时刻的最小值。
 
@@ -363,7 +394,7 @@ class CameraWorker:
         for rt in self.runtimes.values():
             rule = rt.rule
             if rt.state == PipelineState.IDLE:
-                dues.append(rt.last_eval_ts + rule.idle_interval_s)
+                dues.append(rt.last_eval_ts + self._eval_interval(rt, now))
             elif rt.state == PipelineState.TRIGGERED:
                 dues.append(rt.last_active_ts + rule.active_interval_s)
             elif rt.state == PipelineState.COOLDOWN:
@@ -387,9 +418,15 @@ class CameraWorker:
 
         if rt.state == PipelineState.COOLDOWN:
             if now >= rt.cooldown_until:
-                rt.state = PipelineState.IDLE
-                rt.last_eval_ts = now
-                self._set_rule_state(rt, PipelineState.IDLE, "回到巡检")
+                if rt.retry_pending and rt.retry_frames:
+                    # 块①：瞬态错误重试——复用同一帧窗口，不重走门控、不重发候选。
+                    rt.retry_pending = False
+                    self._set_rule_state(rt, PipelineState.VLM, "瞬态失败后重试同一帧窗口")
+                    self._launch_vlm(rt, rt.retry_frames)
+                else:
+                    rt.state = PipelineState.IDLE
+                    rt.last_eval_ts = now
+                    self._set_rule_state(rt, PipelineState.IDLE, "回到巡检")
             return
 
         if rt.state == PipelineState.VLM:
@@ -415,8 +452,8 @@ class CameraWorker:
                 )
             return
 
-        # ---------------- IDLE：按本规则自己的巡检周期评估
-        if ts - rt.last_eval_ts + 1e-9 < rule.idle_interval_s:
+        # ---------------- IDLE：按本规则自己的评估节拍（C1 动态）评估
+        if ts - rt.last_eval_ts + 1e-9 < self._eval_interval(rt, now):
             return
         rt.last_eval_ts = ts
         rt.samples += 1
@@ -490,6 +527,39 @@ class CameraWorker:
             rt.yolo_hits += 1
             with self._status_lock:
                 self._status.yolo_hits += 1
+
+        # C2 候选先行：门控通过即以候选态落库（不等 VLM），把首次告警延迟压到 <3s。
+        # 块③：候选使用独立事件类型 xxx_candidate；candidate_notify 决定粗判是否告警。
+        if rule.candidate_first:
+            # 竞态修复：若上一轮候选仍悬挂（异常路径残留），先标记 superseded，
+            # 杜绝它永远 pending。正常流程下 candidate_incident_id 已在复核时清空。
+            if rt.candidate_incident_id:
+                self.db.update_incident_review(
+                    rt.candidate_incident_id, ReviewStatus.SUPERSEDED.value
+                )
+            notify_coarse = bool(rule.candidate_notify)
+            review_status = (
+                ReviewStatus.PENDING.value if notify_coarse
+                else ReviewStatus.COARSE_ONLY.value
+            )
+            gate_reason = f"P1 门控通过（{source}{gate}），VLM 复核中"
+            candidate_verdict = VlmVerdict(
+                is_event=True, confidence=0.0, reason=gate_reason, raw={}
+            )
+            prefix = "[候选] " if notify_coarse else "[粗判·本地] "
+            candidate = self._emit(
+                rt,
+                candidate_verdict,
+                f"{rule.id}_candidate",   # 独立事件类型，便于筛选/统计
+                rule.severity,
+                f"{prefix}{rule.name}：{gate_reason}",
+                review_status=review_status,
+                notify=notify_coarse,
+            )
+            rt.candidate_incident_id = candidate.id
+            rt.candidate_is_cached = not notify_coarse
+            with self._status_lock:
+                self._status.candidates_sent += 1
 
     # ---------------------------------------------------------------- P1 初筛
     def _pose_assessments(self, frame: Any, hits: list[Any]) -> list[Any] | None:
@@ -650,18 +720,32 @@ class CameraWorker:
             return
         rt.vlm_skip_logged = False
         frames = _pick_frames(rt.window, rule.vlm_max_frames)
+        # 块①：缓存首次帧，瞬态错误重试时复用同一帧窗口，不重走门控、不重发候选。
+        rt.retry_frames = frames
         self._set_rule_state(rt, PipelineState.VLM, f"送 VLM 判定（{len(frames)} 帧）")
+        self._launch_vlm(rt, frames)
+
+    def _launch_vlm(self, rt: RuleRuntime, frames: list[Any]) -> None:
+        """把一批帧提交给 VLM（首次与重试共用）。"""
+        rule = rt.rule
         rt.vlm_started_ts = time.monotonic()
+        # C3：全局队列按 severity 定优先级（摔倒/漏水 > 陌生人 > 宠物）。
+        # StubVlm/VlmClient 不接受 priority，统一由 _submit_vlm_kwargs 生成安全参数。
+        submit_kwargs = dict(
+            verdict_key=rule.verdict_key,
+            verdict_value=rule.verdict_value,
+            confidence_key=rule.confidence_key,
+            confidence_threshold=rule.confidence_threshold,
+        )
+        if hasattr(self.vlm, "stats"):  # GlobalVlmExecutor 才支持 priority
+            submit_kwargs["priority"] = priority_for_severity(rule.severity)
         try:
             rt.vlm_future = self._executor.submit(
                 self.vlm.analyze,
                 frames,
                 rule.vlm_prompt,
                 rule.vlm_schema,
-                verdict_key=rule.verdict_key,
-                verdict_value=rule.verdict_value,
-                confidence_key=rule.confidence_key,
-                confidence_threshold=rule.confidence_threshold,
+                **submit_kwargs,
             )
         except Exception as exc:  # noqa: BLE001
             self._finish_vlm(rt, VlmVerdict(False, 0.0, "", {}, error=str(exc)))
@@ -694,35 +778,136 @@ class CameraWorker:
         if verdict.error:
             rt.vlm_errors += 1
             retry_s = float(self.settings.vlm_error_retry_s)
-            rt.cooldown_until = now + retry_s
-            self._set_rule_state(
-                rt, PipelineState.COOLDOWN,
-                f"VLM 请求失败（第 {rt.vlm_errors} 次），{retry_s:.1f}s 后重试：{verdict.error[:120]}",
-            )
-            self._update_status(
-                error=f"VLM 错误: {verdict.error}", vlm_failure=True
-            )
+            self._update_status(error=f"VLM 错误: {verdict.error}", vlm_failure=True)
             logger.warning(
-                "VLM 请求失败 camera=%s rule=%s 第%d次: %s",
-                self.camera.id, rule.id, rt.vlm_errors, verdict.error,
+                "VLM 请求失败 camera=%s rule=%s 第%d次 [%s]: %s",
+                self.camera.id, rule.id, rt.vlm_errors,
+                verdict.error_class or "unknown", verdict.error,
             )
+            # 块①：错误分类 + 有限重试。确定性错误或重试耗尽 → 直接硬失败，
+            # 不重走门控、不重发候选，候选记录标记 failed，避免 pending 悬挂与刷屏。
+            classify = bool(getattr(self.settings, "vlm_error_classify", True))
+            if classify and not verdict.error_class:
+                # 直接构造的 verdict（如测试/重试提交失败）没有分类信息，现场补分类。
+                retryable, eclass = classify_vlm_error(verdict.error)
+                verdict.retryable, verdict.error_class = retryable, eclass
+            retryable = (not classify) or verdict.retryable
+            max_retries = int(getattr(self.settings, "vlm_max_retries", 2))
+            if retryable and rt.vlm_errors <= max_retries:
+                # 有缓存帧 → 到期对同一窗口重试；无缓存帧（如测试直接构造失败）→
+                # 仍走短 COOLDOWN 兼容旧行为，到期回巡检。
+                can_retry_frames = bool(rt.retry_frames)
+                rt.retry_pending = can_retry_frames
+                rt.cooldown_until = now + retry_s
+                with self._status_lock:
+                    self._status.vlm_retries += 1
+                self._set_rule_state(
+                    rt, PipelineState.COOLDOWN,
+                    f"VLM 瞬态失败（{verdict.error_class or 'unknown'}，第 {rt.vlm_errors} 次），"
+                    f"{retry_s:.1f}s 后{'重试同一帧窗口' if can_retry_frames else '重试'}："
+                    f"{verdict.error[:100]}",
+                )
+            else:
+                self._hard_fail_vlm(rt, verdict)
             return
 
+        rt.retry_pending = False
         rt.vlm_errors = 0
         self._update_status(vlm_failure=False)
-        emitted = self._handle_verdict(rt, verdict)
-        if emitted:
+        if rt.candidate_incident_id:
+            # C2：先发的候选事件按 VLM 复核结果更新，不再新建事件（避免重复告警）。
+            hit = self._reconcile_candidate(rt, verdict)
+            rt.candidate_incident_id = ""
+        else:
+            hit = self._handle_verdict(rt, verdict)
+        if hit:
             rt.cooldown_until = now + rule.cooldown_s
             self._set_rule_state(
                 rt, PipelineState.COOLDOWN,
-                f"判定命中 is_event=True conf={verdict.confidence:.2f}，冷却 {rule.cooldown_s}s",
+                f"判定命中 conf={verdict.confidence:.2f}，冷却 {rule.cooldown_s}s"
+                + ("（候选已升级 confirmed）" if rule.candidate_first else ""),
             )
         else:
             rt.cooldown_until = now
             self._set_rule_state(
                 rt, PipelineState.IDLE,
-                f"判定未命中 conf={verdict.confidence:.2f}，回到巡检（不冷却）",
+                f"判定未命中 conf={verdict.confidence:.2f}，回到巡检（不冷却）"
+                + ("（候选标记 false_positive）" if rule.candidate_first else ""),
             )
+
+    def _hard_fail_vlm(self, rt: RuleRuntime, verdict: VlmVerdict) -> None:
+        """块①：确定性错误或重试耗尽——判失败并体面收尾，不再重试。
+
+        - 候选事件（若已发）标记 failed，杜绝 pending 永久悬挂；
+        - 清掉重试状态，回巡检；下一次事件仍可正常触发（不永久静默）。
+        """
+        rule = rt.rule
+        now = time.monotonic()
+        rt.retry_pending = False
+        rt.retry_frames = []
+        with self._status_lock:
+            self._status.vlm_hard_failures += 1
+        # 候选先行时：已发的候选无法被复核，标记 failed（通知不撤回，但库里如实记录）。
+        if rt.candidate_incident_id:
+            self.db.update_incident_review(
+                rt.candidate_incident_id, ReviewStatus.FAILED.value,
+                verdict={"error": verdict.error, "error_class": verdict.error_class},
+            )
+            rt.candidate_incident_id = ""
+            rt.candidate_is_cached = False
+        rt.cooldown_until = now
+        self._set_rule_state(
+            rt, PipelineState.IDLE,
+            f"VLM 失败且不可重试（{verdict.error_class or 'unknown'}）：{verdict.error[:80]}，回巡检",
+        )
+
+    def _reconcile_candidate(self, rt: RuleRuntime, verdict: VlmVerdict) -> bool:
+        """C2/块③：VLM 复核候选事件。
+
+        - notify_coarse（PENDING）：命中→confirmed（先发通知不撤回）；未命中→false_positive。
+        - coarse_only：命中→把粗判记录标 confirmed，并**新落一条正式事件补发告警**；
+          未命中→false_positive 静默（误报零打扰，正是粗判不发的核心收益）。
+
+        返回是否命中（供冷却判断）。VLM 失败不入这里（由错误分支处理）。
+        """
+        rule = rt.rule
+        hit = bool(verdict.is_event)
+        status = ReviewStatus.CONFIRMED.value if hit else ReviewStatus.FALSE_POSITIVE.value
+        verdict_data = {
+            "is_event": verdict.is_event,
+            "confidence": verdict.confidence,
+            "reason": verdict.reason,
+            "raw": verdict.raw,
+            "elapsed_s": round(rt.vlm_elapsed_s, 3),
+        }
+        updated = self.db.update_incident_review(
+            rt.candidate_incident_id, status, verdict=verdict_data
+        )
+        with self._status_lock:
+            self._status.reviews_done += 1
+            if not hit:
+                self._status.false_positives += 1
+        if updated is None:
+            # 候选记录异常丢失（如被用户删除）：命中时至少补落一条正式事件。
+            logger.warning("候选事件不存在: %s，命中时退回正常落库", rt.candidate_incident_id)
+            if hit:
+                self._emit(
+                    rt, verdict, rule.id, rule.severity,
+                    f"{rule.name}：{verdict.reason or 'VLM 判定命中'}",
+                )
+        else:
+            logger.info(
+                "候选复核: %s / %s -> %s (conf=%.2f)",
+                self.camera.name, rt.candidate_incident_id, status, verdict.confidence,
+            )
+        # 粗判本地记录（不告警）：命中后补发正式告警事件。
+        if hit and rt.candidate_is_cached:
+            self._emit(
+                rt, verdict, rule.id, rule.severity,
+                f"{rule.name}：{verdict.reason or 'VLM 复核确认'}",
+            )
+        rt.candidate_is_cached = False
+        return hit
 
     def _handle_verdict(self, rt: RuleRuntime, verdict: VlmVerdict) -> bool:
         """返回是否产生了事件（供 _finish_vlm 决定冷却）。"""
@@ -758,7 +943,15 @@ class CameraWorker:
         incident_type: str,
         severity: str,
         title: str,
-    ) -> None:
+        *,
+        review_status: str | None = None,
+        notify: bool = True,
+    ) -> Incident:
+        """落库并按 notify 决定是否发通知，返回 Incident。
+
+        review_status 非 None 时标记为候选/复核态（C2），并同步到一等字段。
+        notify=False 用于块③粗判本地记录：落库但不告警。
+        """
         rule = rt.rule
         frame_path = ""
         evidence_frame: dict[str, Any] = {}
@@ -800,15 +993,26 @@ class CameraWorker:
             },
             frame_path=frame_path,
         )
+        if review_status is not None:
+            incident.evidence["review_status"] = review_status
+            incident.evidence["candidate_first"] = True
+            # 一等字段（块③）：供 API/前端直接筛选，不再只藏在 evidence 里。
+            incident.is_candidate = True
+            incident.review_status = review_status
+        incident.coarse_notified = bool(notify)
         self.db.add_incident(incident)
         with self._status_lock:
             self._status.incidents += 1
-        if self.on_incident:
+        if notify and self.on_incident:
             try:
                 self.on_incident(incident)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("on_incident 回调失败: %s", exc)
-        logger.info("事件落库: %s / %s -> %s", self.camera.name, incident_type, title)
+        logger.info(
+            "事件落库: %s / %s -> %s（notify=%s%s）", self.camera.name, incident_type,
+            title, notify, "，粗判本地记录" if not notify else "",
+        )
+        return incident
 
     def _save_evidence(self, rt: RuleRuntime, incident_type: str) -> tuple[str, dict[str, Any]]:
         """保存事件证据图，返回 (路径, 选帧依据)。

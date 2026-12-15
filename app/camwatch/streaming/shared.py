@@ -39,6 +39,11 @@ class SharedFrameSource:
         reconnect_interval_s: float = 2.0,
         rebuild_allowed: Callable[[], bool] | None = None,
         buffer_s: float = 0.0,
+        motion_enabled: bool = False,
+        motion_fps: float = 4.0,
+        motion_diff_width: int = 160,
+        motion_threshold: float = 0.02,
+        motion_hold_s: float = 8.0,
     ) -> None:
         self.stream = stream
         self.thumb_ring = thumb_ring
@@ -64,6 +69,17 @@ class SharedFrameSource:
         self._thread: threading.Thread | None = None
         self._release_thread: threading.Thread | None = None
         self._next_prefetch = 0.0
+        # C1 运动信号：取帧线程按 motion_fps 对缩略帧做帧差，命中记一次时间戳。
+        # 只在 motion_enabled 且存在 motion 规则时启用（由 worker 决定传入）。
+        self.motion_enabled = bool(motion_enabled)
+        self.motion_fps = max(1.0, float(motion_fps))
+        self.motion_diff_width = max(32, int(motion_diff_width))
+        self.motion_threshold = float(motion_threshold)
+        self.motion_hold_s = max(0.1, float(motion_hold_s))
+        self._motion_lock = threading.Lock()
+        self._motion_last_ts = 0.0       # 最近一次检出运动的时刻（monotonic）
+        self._prev_motion_thumb: Any = None
+        self._next_motion = 0.0
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -104,6 +120,61 @@ class SharedFrameSource:
             if item is None or now - item.capture_ts > self.max_frame_age_s:
                 return None
             return item
+
+    def motion_active(self, now: float) -> bool:
+        """C1：当前是否处于运动期（供 motion 模式规则的 IDLE 评估节拍用）。"""
+        if not self.motion_enabled:
+            return False
+        with self._motion_lock:
+            return (now - self._motion_last_ts) < self.motion_hold_s
+
+    def _motion_thumbnail(self, frame: Any) -> Any:
+        """帧差用的小缩略图：灰度化 + 缩到 motion_diff_width，最小化 CPU。"""
+        try:
+            import numpy as np
+            import cv2  # type: ignore
+            h, w = frame.shape[:2]
+            if w > self.motion_diff_width:
+                scale = self.motion_diff_width / float(w)
+                small = cv2.resize(
+                    frame, (self.motion_diff_width, max(1, int(h * scale))),
+                    interpolation=cv2.INTER_AREA,
+                )
+            else:
+                small = frame
+            if small.ndim == 3:
+                small = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+            return np.asarray(small, dtype=np.int16)
+        except Exception:  # noqa: BLE001 - 缺依赖/异常帧时退回廉价 numpy 灰度切片
+            try:
+                import numpy as np
+                step = max(1, frame.shape[1] // self.motion_diff_width)
+                gray = np.asarray(frame[::step, ::step], dtype=np.int16)
+                return gray.mean(axis=2) if gray.ndim == 3 else gray
+            except Exception:
+                return None
+
+    def _detect_motion(self, frame: Any, capture_ts: float) -> None:
+        """按 motion_fps 对缩略帧做灰度差，变化像素占比超阈值即记一次运动。"""
+        if capture_ts < self._next_motion:
+            return
+        self._next_motion = capture_ts + 1.0 / self.motion_fps
+        thumb = self._motion_thumbnail(frame)
+        if thumb is None:
+            return
+        with self._motion_lock:
+            prev = self._prev_motion_thumb
+            self._prev_motion_thumb = thumb
+            if prev is None or prev.shape != thumb.shape:
+                return
+            try:
+                import numpy as np
+                diff = np.abs(thumb - prev)
+                ratio = float(np.count_nonzero(diff > 24)) / diff.size
+            except Exception:  # noqa: BLE001
+                return
+            if ratio >= self.motion_threshold:
+                self._motion_last_ts = capture_ts
 
     def health(self) -> dict[str, Any]:
         with self._lock:
@@ -158,6 +229,8 @@ class SharedFrameSource:
     def _publish_and_prefetch(self, frame: Any, capture_ts: float) -> None:
         """发布一帧并按节拍生成预取缩略图。缓冲开启时由释放线程调用。"""
         self._publish(frame, capture_ts)
+        if self.motion_enabled:
+            self._detect_motion(frame, capture_ts)
         if not self.prefetch_enabled:
             return
         if capture_ts < self._next_prefetch:

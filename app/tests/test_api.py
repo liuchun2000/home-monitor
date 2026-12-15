@@ -36,6 +36,9 @@ def main() -> None:
         # 显式关闭流缓冲：测试进程 import api.main 时会把本地 .env 灌进环境变量，
         # 不能让本机配置的缓冲秒数拖慢/影响端到端等待时间（缓冲行为由 test_stream_health 覆盖）。
         stream_buffer_s=0.0,
+        # 同理，.env 里的 MQTT 配置也会被灌进环境变量；测试临时库里的演示告警
+        # 不能发到本机真实 broker，否则订阅端会收到 API 查询不到的“幽灵事件”。
+        mqtt_enabled=False,
     )
     state = build_state(settings)
     set_state(state)
