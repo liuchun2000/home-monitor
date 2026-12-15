@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -37,6 +38,7 @@ class SharedFrameSource:
         max_frame_age_s: float = 2.0,
         reconnect_interval_s: float = 2.0,
         rebuild_allowed: Callable[[], bool] | None = None,
+        buffer_s: float = 0.0,
     ) -> None:
         self.stream = stream
         self.thumb_ring = thumb_ring
@@ -46,8 +48,13 @@ class SharedFrameSource:
         self.max_frame_age_s = max(0.1, float(max_frame_age_s))
         self.reconnect_interval_s = max(0.01, float(reconnect_interval_s))
         self.rebuild_allowed = rebuild_allowed or (lambda: True)
+        # 链路延迟/抖动较大时，先在内存里缓冲几秒再交给识别（识别晚几秒是可接受的），
+        # 缓冲的帧按原始到达节奏延迟 buffer_s 秒发布，时间轴整体平移、内部相对时序不变。
+        self.buffer_s = max(0.0, float(buffer_s))
         self._stop = threading.Event()
         self._lock = threading.Lock()
+        self._delay_lock = threading.Lock()
+        self._delay_q: deque[tuple[float, Any]] = deque()
         self._latest: FrameSnapshot | None = None
         self._frame_id = 0
         self._decoded_frames = 0
@@ -55,26 +62,36 @@ class SharedFrameSource:
         self._prefetch_frames = 0
         self._decode_times: list[float] = []
         self._thread: threading.Thread | None = None
+        self._release_thread: threading.Thread | None = None
+        self._next_prefetch = 0.0
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
             return
         self._stop.clear()
+        if self.buffer_s > 0:
+            self._release_thread = threading.Thread(
+                target=self._release_delay, name="camwatch-delay-release", daemon=True
+            )
+            self._release_thread.start()
         self._thread = threading.Thread(target=self._run, name="camwatch-shared-stream", daemon=True)
         self._thread.start()
 
     def stop(self, timeout: float = 1.0) -> None:
         self._stop.set()
-        th = self._thread
-        if th and th.is_alive():
-            th.join(timeout=timeout)
+        for th in (self._thread, self._release_thread):
+            if th and th.is_alive():
+                th.join(timeout=timeout)
         # read() 可能阻塞在媒体 socket 上；关闭连接以解除阻塞，不无限等待。
         try:
             self.stream.close()
         except Exception:  # noqa: BLE001
             pass
-        if th and th.is_alive():
-            th.join(timeout=timeout)
+        for th in (self._thread, self._release_thread):
+            if th and th.is_alive():
+                th.join(timeout=timeout)
+        with self._delay_lock:
+            self._delay_q.clear()
 
     @property
     def thread(self) -> threading.Thread | None:
@@ -105,6 +122,7 @@ class SharedFrameSource:
                 "prefetch_frames": self._prefetch_frames,
                 "decoded_fps": round(fps, 1),
                 "last_frame_age_s": round(now - latest.capture_ts, 2) if latest else 0.0,
+                "buffer_s": round(self.buffer_s, 2),
                 "thread_alive": bool(self._thread and self._thread.is_alive()),
             }
         base.update(self._stream_health())
@@ -123,6 +141,8 @@ class SharedFrameSource:
         with self._lock:
             self._latest = None
             self._decode_times.clear()
+        with self._delay_lock:
+            self._delay_q.clear()
 
     def _publish(self, frame: Any, capture_ts: float) -> FrameSnapshot:
         with self._lock:
@@ -135,17 +155,51 @@ class SharedFrameSource:
                 self._decode_times = self._decode_times[-512:]
             return item
 
+    def _publish_and_prefetch(self, frame: Any, capture_ts: float) -> None:
+        """发布一帧并按节拍生成预取缩略图。缓冲开启时由释放线程调用。"""
+        self._publish(frame, capture_ts)
+        if not self.prefetch_enabled:
+            return
+        if capture_ts < self._next_prefetch:
+            return
+        interval = 1.0 / self.prefetch_fps
+        thumb = self._thumbnail(frame)
+        self.thumb_ring.add(capture_ts, thumb, source="prefetch")
+        with self._lock:
+            self._prefetch_frames += 1
+        # 以实际节拍为基准，慢机器上不补生成积压的小图。
+        self._next_prefetch = self._next_prefetch_ts(capture_ts)
+        if self._next_prefetch <= capture_ts:
+            self._next_prefetch = capture_ts + interval
+
+    def _release_delay(self) -> None:
+        """延迟缓冲释放线程：帧至少缓冲 buffer_s 秒后才发布，时间轴整体后移 buffer_s。"""
+        while not self._stop.is_set():
+            now = time.monotonic()
+            due: list[tuple[float, Any]] = []
+            with self._delay_lock:
+                while self._delay_q and now - self._delay_q[0][0] >= self.buffer_s:
+                    due.append(self._delay_q.popleft())
+            for arrival_ts, frame in due:
+                if self._stop.is_set():
+                    break
+                # 用到达时间 + buffer_s 作为发布时刻，保持帧间相对时序不变。
+                self._publish_and_prefetch(frame, arrival_ts + self.buffer_s)
+            # 没到期的帧等待下一个短周期再检查（吸收到达抖动/突发）。
+            self._stop.wait(0.01)
+
     def _next_prefetch_ts(self, capture_ts: float) -> float:
         interval = 1.0 / self.prefetch_fps
         return capture_ts + interval - (capture_ts % interval)
 
     def _run(self) -> None:
-        interval = 1.0 / self.prefetch_fps
-        next_prefetch = 0.0
         next_open = 0.0
         last_reconnects = -1
         needs_flush = True
-        logger.info("共享帧源启动：单 RTSP 连接，prefetch=%s", self.prefetch_enabled)
+        logger.info(
+            "共享帧源启动：单 RTSP 连接，prefetch=%s，buffer=%.1fs",
+            self.prefetch_enabled, self.buffer_s,
+        )
         while not self._stop.is_set():
             try:
                 if not self.stream.is_opened:
@@ -184,16 +238,22 @@ class SharedFrameSource:
                     continue
                 needs_flush = False
                 capture_ts = time.monotonic()
-                self._publish(frame, capture_ts)
-                if self.prefetch_enabled and capture_ts >= next_prefetch:
-                    thumb = self._thumbnail(frame)
-                    self.thumb_ring.add(capture_ts, thumb, source="prefetch")
-                    with self._lock:
-                        self._prefetch_frames += 1
-                    # 以实际节拍为基准，慢机器上不补生成积压的小图。
-                    next_prefetch = self._next_prefetch_ts(capture_ts)
-                    if next_prefetch <= capture_ts:
-                        next_prefetch = capture_ts + interval
+                if self.buffer_s > 0:
+                    # 延迟缓冲：只入队，由释放线程按 buffer_s 延迟发布，吸收网络抖动。
+                    # 防御：缓冲不应无限增长。按约 30fps 估算容量上限；
+                    # 满了丢"新到帧"而不是"最旧帧"，否则最早的帧还没到期就被丢掉，
+                    # 队列永远凑不齐 buffer_s 的延迟，延迟发布就会失效。
+                    cap = max(16, int(self.buffer_s * max(30.0, self.prefetch_fps)) + 8)
+                    drop = False
+                    with self._delay_lock:
+                        if len(self._delay_q) >= cap:
+                            drop = True
+                        else:
+                            self._delay_q.append((capture_ts, frame))
+                    if drop:
+                        self._count_drop()
+                else:
+                    self._publish_and_prefetch(frame, capture_ts)
             except Exception as exc:  # noqa: BLE001 - 单帧异常不应杀死唯一生产者
                 logger.warning("共享帧源取帧异常: %s", exc)
                 self._count_drop()

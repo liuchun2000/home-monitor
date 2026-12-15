@@ -500,6 +500,7 @@ const RULE_FIELDS = [
   ['severity', '级别', 'select:info,low,medium,high,critical'],
   ['use_pose', '启用姿态初筛', 'bool'], ['pose_fall_threshold', '倒地分阈值', 'number'], ['pose_confirm_s', '持续确认(s)', 'number'],
   ['use_face', '启用人脸初筛', 'bool'], ['face_threshold', '人脸相似度阈值', 'number'],
+  ['face_empty_as_stranger', '家人库空时见到人即陌生人', 'bool'],
   ['verdict_key', '判定字段', 'text'], ['save_evidence', '保存证据图', 'bool'],
   ['vlm_prompt', 'VLM 提示词', 'textarea'],
 ];
@@ -531,6 +532,7 @@ function newRule() {
   const blank = { name: '新规则', trigger_mode: 'object', trigger_classes: ['person'], idle_interval_s: 5, active_interval_s: 0.3,
     pre_buffer_s: 1, window_s: 3, vlm_max_frames: 6, confidence_threshold: 0.6, cooldown_s: 10, severity: 'medium',
     use_pose: false, pose_fall_threshold: 0.6, pose_confirm_s: 1.5, use_face: false, face_threshold: 0.45,
+    face_empty_as_stranger: true,
     verdict_key: 'is_event', save_evidence: true, vlm_prompt: '' };
   S.editing = { mode: 'new' };
   $('ruleModalTitle').textContent = '新建规则';
@@ -635,7 +637,7 @@ async function loadFaces() {
   const people = Object.entries(S.faces.people || {});
   $('faceBody').innerHTML = people.length
     ? people.map(([n, c]) => `<div class="card" style="margin:0"><b>${esc(n)}</b><div class="muted" style="font-size:12px">${c} 张有效人脸</div></div>`).join('')
-    : `<div class="empty">家人库为空。空的家人库不会触发陌生人告警（宁可放过，也不误报）。</div>`;
+    : `<div class="empty">家人库为空。陌生人规则的「家人库空时见到人即陌生人」开关开启时，检出人脸即触发事件；关掉则库空跳过（宁可放过，也不误报）。</div>`;
   if (!S.faces.enabled) $('faceBody').innerHTML += `<div class="empty" style="color:var(--warn)">当前未启用人脸比对（CAMWATCH_FACE_ENABLED=0 或演示模式）。</div>`;
   if (S.faces.fallback) $('faceBody').innerHTML += `<div class="empty" style="color:var(--warn)">${esc(S.faces.message || '人脸比对不可用，陌生人规则已退回纯 VLM 判断')}</div>`;
 }

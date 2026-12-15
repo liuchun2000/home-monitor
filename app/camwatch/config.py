@@ -45,7 +45,8 @@ class Settings(BaseModel):
     pose_model: str = Field(
         default_factory=lambda: os.getenv("CAMWATCH_POSE_MODEL", "yolov8n-pose.pt")
     )
-    pose_conf: float = Field(default_factory=lambda: float(os.getenv("CAMWATCH_POSE_CONF", "0.5")))
+    # 倒地目标的检测框置信度明显偏低（实测横躺人框约 0.47），0.5 会把倒地帧整帧漏掉。
+    pose_conf: float = Field(default_factory=lambda: float(os.getenv("CAMWATCH_POSE_CONF", "0.35")))
     pose_device: str = Field(
         default_factory=lambda: os.getenv("CAMWATCH_POSE_DEVICE")
         or os.getenv("CAMWATCH_YOLO_DEVICE", "cpu")
@@ -105,6 +106,12 @@ class Settings(BaseModel):
     )
     prefetch_fps: float = Field(default_factory=lambda: float(os.getenv("CAMWATCH_PREFETCH_FPS", "4.0")))
     prefetch_width: int = Field(default_factory=lambda: int(os.getenv("CAMWATCH_PREFETCH_WIDTH", "320")))
+
+    # 流缓冲延迟：摄像头链路延迟/抖动较大时，先把帧在内存缓冲几秒再送识别，
+    # 事件识别相应晚几秒（可接受），换取更稳的取帧与更完整的时序窗口。0 = 关闭。
+    stream_buffer_s: float = Field(
+        default_factory=lambda: float(os.getenv("CAMWATCH_STREAM_BUFFER_S", "0"))
+    )
 
     # 长跑稳定性：RTSP 拉流跑几分钟后解码器会累积错误（灰块/卡帧），且不抛异常。
     # 这里控制"什么时候判定连接已坏并重建"，0 = 关闭对应检测。

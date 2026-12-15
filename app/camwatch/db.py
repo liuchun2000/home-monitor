@@ -307,6 +307,8 @@ def _default_rules() -> list[EventRule]:
             # 陌生人用人脸库先把家人排除，只把确认非家人的画面送 VLM
             use_face=True,
             face_threshold=0.45,
+            # 家人库空时见到人即陌生人（默认 True），关掉则库空跳过
+            face_empty_as_stranger=True,
             vlm_prompt=(
                 "你是家庭安全监控分析助手。下面按时间顺序给出同一摄像头的连续画面。"
                 "请判断画面中是否出现了不属于这个家庭的人（陌生人、快递员、上门维修人员等）。"

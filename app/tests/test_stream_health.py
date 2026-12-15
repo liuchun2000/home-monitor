@@ -309,6 +309,43 @@ def test_s8_stale_latest_rejected():
     passed.append("S8 过旧最新帧拒绝")
 
 
+def test_s9_buffer_delays_publish_without_stalling():
+    """流缓冲：帧整体延迟 buffer_s 发布，且高速/突发流下不会卡死延迟管线。"""
+    buffer_s = 0.35
+    source = SharedFrameSource(SyntheticStream(fps=60), buffer_s=buffer_s)
+    t0 = time.monotonic()
+    source.start()
+    deadline = time.time() + 3
+    while time.time() < deadline and source.health()["decoded_frames"] == 0:
+        time.sleep(0.01)
+    first_delay = time.monotonic() - t0
+    snap = source.latest()
+    time.sleep(0.15)
+    progressed = source.health()["decoded_frames"] > 1
+    source.stop()
+    health = source.health()
+    assert first_delay >= buffer_s * 0.8, f"首帧发布过早：{first_delay:.2f}s < {buffer_s}s"
+    assert snap is not None and progressed, "缓冲到点后应持续发布新帧"
+    assert health["buffer_s"] == round(buffer_s, 2)
+    assert health["thread_alive"] is False, "停止后取帧线程必须退出"
+
+    # 无节拍的高速流：不能被"丢最旧帧"把队列卡在未到期状态（曾导致 decoded_frames 恒为 0）
+    class BurstStream(SyntheticStream):
+        def read(self, *, latest: bool = True):
+            self._frame_no += 1
+            return self._render(self._frame_no)
+
+    fast = SharedFrameSource(BurstStream(), buffer_s=0.2)
+    fast.start()
+    deadline = time.time() + 2
+    while time.time() < deadline and fast.health()["decoded_frames"] == 0:
+        time.sleep(0.02)
+    fast_health = fast.health()
+    fast.stop()
+    assert fast_health["decoded_frames"] > 0, "高速流下延迟发布不应失效"
+    passed.append("S9 流缓冲延迟发布 + 高速流不卡死")
+
+
 if __name__ == "__main__":
     test_s1_consecutive_grab_failures_reconnect()
     test_s2_garbage_frames_reconnect()
@@ -320,4 +357,5 @@ if __name__ == "__main__":
     test_s6_sampler_uses_settings_and_guards_trigger()
     test_s7_single_source_latest_and_thumbnail()
     test_s8_stale_latest_rejected()
+    test_s9_buffer_delays_publish_without_stalling()
     print("PASS:", " / ".join(passed))

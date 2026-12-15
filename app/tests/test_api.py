@@ -33,6 +33,9 @@ def main() -> None:
         evidence_dir=str(tmp / "ev"),
         face_dir=str(tmp / "faces"),
         auto_start=True,
+        # 显式关闭流缓冲：测试进程 import api.main 时会把本地 .env 灌进环境变量，
+        # 不能让本机配置的缓冲秒数拖慢/影响端到端等待时间（缓冲行为由 test_stream_health 覆盖）。
+        stream_buffer_s=0.0,
     )
     state = build_state(settings)
     set_state(state)

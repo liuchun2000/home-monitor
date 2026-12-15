@@ -273,6 +273,10 @@ class YoloPoseEstimator:
                 row = row.cpu().numpy() if hasattr(row, "cpu") else np.asarray(row)  # type: ignore[union-attr]
             except Exception:  # noqa: BLE001
                 continue
+            # 无检测时 ultralytics 可能给出空关键点张量（如 shape (0,51)），
+            # 直接评分会凭默认宽高比算出伪造的 0.2 分，必须跳过。
+            if getattr(row, "ndim", 0) != 2 or row.shape[0] == 0:
+                continue
             if boxes_obj is not None and i < len(boxes_obj):
                 try:
                     bbox = tuple(float(v) for v in boxes_obj.xyxy[i].tolist())

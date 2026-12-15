@@ -11,6 +11,8 @@
   4. 人脸门控：命中家人库 → 不告警
   5. 人脸门控：确认陌生人 → 放行并落库，证据里带人脸依据
   6. 门控未注入（None）时退回 P0 行为，不因缺模型而卡死
+  8. 家人库空 + face_empty_as_stranger=True（默认）→ 见到人即陌生人，放行落库
+  9. 家人库空 + face_empty_as_stranger=False → 跳过，不告警
 """
 
 from __future__ import annotations
@@ -175,6 +177,36 @@ def test_gate_missing_falls_back():
     passed.append("组件缺失时退回 P0 行为（不至于整条管道停摆）")
 
 
+# --------------------------------------------------------------------------- 8. 库空 + 开关开 → 陌生人
+def test_face_empty_gallery_stranger_on():
+    """家人库空 + face_empty_as_stranger=True（默认）：见到人即陌生人，放行落库。"""
+    rule = fast_rule("stranger_empty_on", use_face=True, face_empty_as_stranger=True)
+    # gallery_size=0 模拟家人库为空；识别器此时 known=False、unknown=False
+    face = StubFaceRecognizer([{"faces": 1, "similarity": 0.0, "gallery_size": 0}])
+    st, db, vlm, detector = run_worker(rule, face=face, seconds=2.5)
+
+    assert st.incidents >= 1, f"库空且开关开启应视为陌生人并触发，实际: {st.model_dump()}"
+    inc = db.list_incidents()
+    gate = inc[0].evidence.get("gates", {}).get("face", {}) if inc else {}
+    assert gate.get("gallery_empty") is True, f"证据应标注库空依据: {gate}"
+    assert gate.get("empty_policy") == "stranger", f"证据应标注库空策略: {gate}"
+    db.close()
+    passed.append("家人库空 + 开关开启（默认）→ 见到人即陌生人，触发并标注依据")
+
+
+# --------------------------------------------------------------------------- 9. 库空 + 开关关 → 跳过
+def test_face_empty_gallery_stranger_off():
+    """家人库空 + face_empty_as_stranger=False：沿用旧的库空跳过，不告警。"""
+    rule = fast_rule("stranger_empty_off", use_face=True, face_empty_as_stranger=False)
+    face = StubFaceRecognizer([{"faces": 1, "similarity": 0.0, "gallery_size": 0}])
+    st, db, vlm, detector = run_worker(rule, face=face, seconds=1.2)
+
+    assert st.incidents == 0, "库空且开关关闭时应跳过，不告警"
+    assert vlm.calls == 0, "库空跳过时不该调用 VLM"
+    db.close()
+    passed.append("家人库空 + 开关关闭 → 跳过不告警（保留旧保守行为）")
+
+
 if __name__ == "__main__":
     test_assess_pose_geometry()
     test_pose_requires_sustained()
@@ -183,4 +215,6 @@ if __name__ == "__main__":
     test_face_unknown_triggers()
     test_face_no_face_skips()
     test_gate_missing_falls_back()
+    test_face_empty_gallery_stranger_on()
+    test_face_empty_gallery_stranger_off()
     print("PASS:", " / ".join(passed))

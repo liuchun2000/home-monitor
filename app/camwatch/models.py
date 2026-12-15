@@ -111,6 +111,10 @@ class EventRuleBase(BaseModel):
     # 陌生人：用人脸库比对把"家人"先排除掉，只把确认非家人的画面送 VLM。
     use_face: bool = False
     face_threshold: float = 0.45        # 余弦相似度阈值，低于此值视为陌生人
+    # 家人库为空时：是否把检出的人脸直接视为陌生人并放行告警。
+    # 默认 True——没有家人库就等于没有已知家人，出现人即陌生人；
+    # 关掉后沿用旧的"库空跳过"保守行为（宁可放过，不误报）。仅 use_face=True 时有意义。
+    face_empty_as_stranger: bool = True
 
 
 class EventRule(EventRuleBase):

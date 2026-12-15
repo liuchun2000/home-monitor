@@ -116,6 +116,7 @@ class CameraWorker:
             prefetch_enabled=self.prefetch_enabled,
             prefetch_fps=self.prefetch_fps,
             rebuild_allowed=self._stream_is_safe_to_rebuild,
+            buffer_s=float(getattr(self.settings, "stream_buffer_s", 0.0) or 0.0),
         )
         self._status_lock = threading.Lock()
         self._status = CameraStatus(
@@ -470,7 +471,11 @@ class CameraWorker:
         if "pose" in rt.gate_notes:
             gate = f"，姿态确认倒地({rt.gate_notes['pose'].get('score')})"
         elif "face" in rt.gate_notes:
-            gate = f"，人脸确认陌生人(sim={rt.gate_notes['face'].get('similarity')})"
+            note = rt.gate_notes["face"]
+            if note.get("gallery_empty"):
+                gate = "，家人库空→见到人即陌生人"
+            else:
+                gate = f"，人脸确认陌生人(sim={note.get('similarity')})"
         source = (
             f"YOLO 命中关联物 [{names}]"
             if hits else "姿态模型检出 person（通用 YOLO 未命中）"
@@ -557,12 +562,14 @@ class CameraWorker:
     def _face_gate(
         self, rt: RuleRuntime, ts: float, frame: Any, hits: list[Any]
     ) -> tuple[bool, str]:
-        """人脸比对：任一检测到的人脸"确认是陌生人"就放行；家人、没脸、库为空都跳过。
+        """人脸比对：任一检测到的人脸"确认是陌生人"就放行；家人、没脸都跳过。
 
         D4：阈值来源统一为规则级 rule.face_threshold，直接传给识别器，
         避免"识别器用全局阈值判 known、门控用规则阈值判放行"的语义耦合。
         D5：per_face 逐脸判断，家人 + 陌生人同框不再被"最像家人的那张脸"掩盖。
         D3：组件不可用时 deps 会把 self.face 置 None，这里退回 P0 纯 VLM 判断。
+        家人库空：rule.face_empty_as_stranger=True（默认）时把检出人脸视为陌生人并放行，
+        关掉则退回旧的"库空跳过"保守行为。
         """
         rule = rt.rule
         if self.face is None:
@@ -583,6 +590,17 @@ class CameraWorker:
         if fa.faces == 0:
             return False, "检出 person，但未检出人脸，跳过（背对/低头时不误报）"
         if getattr(fa, "gallery_size", 1) == 0:
+            # 家人库为空：由开关决定"见到人就当陌生人"还是沿用旧的库空跳过。
+            # 默认 face_empty_as_stranger=True，库空且检出人脸即放行触发；
+            # 关掉则退回"无法确认身份，跳过"的保守行为（老版本语义）。
+            if getattr(rule, "face_empty_as_stranger", True):
+                rt.gate_notes["face"] = {
+                    **fa.as_dict(),
+                    "threshold": rule.face_threshold,
+                    "gallery_empty": True,
+                    "empty_policy": "stranger",
+                }
+                return True, ""
             return False, f"家人库为空，无法确认身份，跳过：{fa.reason}"
 
         per_face = getattr(fa, "per_face", None) or []
@@ -819,8 +837,17 @@ class CameraWorker:
             strategy = "fall_pose_best" if self.pose is not None else "fall_main_last"
             item = candidates[-1]
             if self.pose is not None:
+                wanted = set(rt.rule.trigger_classes)
                 for candidate in candidates:
-                    assessments = self._pose_assessments(candidate.frame, candidate.detections)
+                    # 只把本规则关联物的检测框（摔倒=person）作为姿态 ROI；
+                    # 倒地人通用 YOLO 常只检出 bed/bottle 等非 person 框，
+                    # 若整包传进去会被裁成床框 ROI，姿态必然判不出倒地。
+                    hits = [
+                        d for d in candidate.detections
+                        if getattr(d, "class_name", "") in wanted
+                        and getattr(d, "confidence", 0.0) >= rt.rule.object_min_confidence
+                    ]
+                    assessments = self._pose_assessments(candidate.frame, hits)
                     if not assessments:
                         continue
                     assess = max(

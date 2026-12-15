@@ -52,7 +52,7 @@ class FaceAssessment:
     bbox: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
     roi: dict[str, Any] | None = None
     per_face: list[dict[str, Any]] = field(default_factory=list)
-    gallery_size: int = 0              # 家人库人数；0 表示库空，门控应跳过而非判陌生人
+    gallery_size: int = 0              # 家人库人数；0 表示库空，门控按 face_empty_as_stranger 开关决定跳过/判陌生人
 
     def as_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {

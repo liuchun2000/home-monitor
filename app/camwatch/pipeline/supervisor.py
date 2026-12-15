@@ -33,7 +33,7 @@ OVERRIDE_FIELDS: frozenset[str] = frozenset({
     "vlm_prompt", "vlm_schema", "confidence_threshold",
     "cooldown_s", "severity", "save_evidence",
     "use_pose", "pose_fall_threshold", "pose_confirm_s",
-    "use_face", "face_threshold",
+    "use_face", "face_threshold", "face_empty_as_stranger",
 })
 
 

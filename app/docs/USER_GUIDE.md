@@ -181,7 +181,7 @@ CAMWATCH_YOLO_DEVICE=cpu
 
 CAMWATCH_POSE_ENABLED=1
 CAMWATCH_POSE_MODEL=yolov8n-pose.pt
-CAMWATCH_POSE_CONF=0.5
+CAMWATCH_POSE_CONF=0.35
 CAMWATCH_POSE_FALL_THRESHOLD=0.6
 
 CAMWATCH_FACE_ENABLED=1
@@ -524,7 +524,7 @@ curl -s localhost:8080/api/faces | python3 -m json.tool
 | `CAMWATCH_YOLO_DEVICE` | `cpu` | `cpu` / `cuda` |
 | `CAMWATCH_POSE_ENABLED` | `1` | 姿态初筛总开关 |
 | `CAMWATCH_POSE_MODEL` | `yolov8n-pose.pt` | 姿态权重 |
-| `CAMWATCH_POSE_CONF` | `0.5` | 姿态检测置信度 |
+| `CAMWATCH_POSE_CONF` | `0.35` | 姿态检测置信度（倒地框置信度低，别高于 0.4） |
 | `CAMWATCH_POSE_DEVICE` | 空（跟随 YOLO device） | 姿态推理设备 |
 | `CAMWATCH_POSE_FALL_THRESHOLD` | `0.6` | 姿态倒地分阈值（全局默认，规则级优先） |
 | `CAMWATCH_FACE_ENABLED` | `1` | 人脸比对总开关 |
@@ -544,6 +544,7 @@ curl -s localhost:8080/api/faces | python3 -m json.tool
 | `CAMWATCH_FRAME_WIDTH` | `640` | 送 YOLO 的帧缩放宽度 |
 | `CAMWATCH_JPEG_QUALITY` | `80` | 证据图 JPEG 质量 |
 | `CAMWATCH_RING_MAX_FRAMES` | `300` | 帧缓冲上限 |
+| `CAMWATCH_STREAM_BUFFER_S` | `0`（.env 建议 2.0） | 流缓冲延迟秒数：先缓冲几秒再识别，事件晚几秒可接受 |
 | `CAMWATCH_PREFETCH_ENABLED` | `1` | 预触发小图缓存开关 |
 | `CAMWATCH_PREFETCH_FPS` | `4.0` | 后台预取帧率 |
 | `CAMWATCH_PREFETCH_WIDTH` | `320` | 预取小图宽度 |
