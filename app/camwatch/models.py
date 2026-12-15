@@ -12,7 +12,7 @@ import uuid
 from enum import Enum
 from typing import Any
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from .timeutil import now_iso, to_local_iso  # noqa: F401  now_iso 重新导出，兼容旧 import
 
@@ -53,6 +53,19 @@ DEFAULT_PROMPT = (
     "严格按指定 JSON schema 输出，不要输出多余文字。"
 )
 
+# --------------------------------------------------------------------------- 采样参数边界
+# 硬边界只拦"必然出错"的值，业务建议区间另见 docs/USER_GUIDE.md §6.2 与管理页提示。
+# 下限刻意很小（0.01）而非业务建议值：测试与压测会用极小周期加速；真正的忙等根源是 <=0
+# （主循环 wait=max(due-now,0)，周期为 0 时 wait 恒 0 → CPU 空转），这里硬性拦掉。
+IDLE_INTERVAL_MIN_S, IDLE_INTERVAL_MAX_S = 0.01, 3600.0
+ACTIVE_INTERVAL_MIN_S, ACTIVE_INTERVAL_MAX_S = 0.01, 60.0
+PRE_BUFFER_MIN_S, PRE_BUFFER_MAX_S = 0.0, 300.0
+WINDOW_MIN_S, WINDOW_MAX_S = 0.0, 3600.0
+VLM_MAX_FRAMES_MIN, VLM_MAX_FRAMES_MAX = 1, 32
+COOLDOWN_MIN_S, COOLDOWN_MAX_S = 0.0, 86400.0
+POSE_CONFIRM_MIN_S, POSE_CONFIRM_MAX_S = 0.0, 60.0
+CONFIDENCE_MIN, CONFIDENCE_MAX = 0.0, 1.0
+
 
 # --------------------------------------------------------------------------- enums
 class TriggerMode(str, Enum):
@@ -91,14 +104,26 @@ class EventRuleBase(_TimeLocalized):
     # 触发方式
     trigger_mode: TriggerMode = TriggerMode.OBJECT
     trigger_classes: list[str] = Field(default_factory=list)   # YOLO 关联物, e.g. ["person"]
-    object_min_confidence: float = 0.35                        # YOLO 关联物最低置信度
+    object_min_confidence: float = Field(
+        default=0.35, ge=CONFIDENCE_MIN, le=CONFIDENCE_MAX
+    )  # YOLO 关联物最低置信度
 
     # 两阶段采样（核心）
-    idle_interval_s: float = 5.0        # 巡检期：未命中关联物时，每 N 秒取一帧
-    active_interval_s: float = 0.3      # 触发期：命中后，每 N 秒取一帧（加密）
-    pre_buffer_s: float = 1.0           # 取数窗口包含触发前 N 秒的帧
-    window_s: float = 3.0               # 触发后继续采样 N 秒，构成送 VLM 的时序窗口
-    vlm_max_frames: int = 6             # 窗口里最多取 N 帧送 VLM（均匀抽样）
+    idle_interval_s: float = Field(
+        default=5.0, ge=IDLE_INTERVAL_MIN_S, le=IDLE_INTERVAL_MAX_S
+    )  # 巡检期：未命中关联物时，每 N 秒取一帧
+    active_interval_s: float = Field(
+        default=0.3, ge=ACTIVE_INTERVAL_MIN_S, le=ACTIVE_INTERVAL_MAX_S
+    )  # 触发期：命中后，每 N 秒取一帧（加密）
+    pre_buffer_s: float = Field(
+        default=1.0, ge=PRE_BUFFER_MIN_S, le=PRE_BUFFER_MAX_S
+    )  # 取数窗口包含触发前 N 秒的帧
+    window_s: float = Field(
+        default=3.0, ge=WINDOW_MIN_S, le=WINDOW_MAX_S
+    )  # 触发后继续采样 N 秒，构成送 VLM 的时序窗口
+    vlm_max_frames: int = Field(
+        default=6, ge=VLM_MAX_FRAMES_MIN, le=VLM_MAX_FRAMES_MAX
+    )  # 窗口里最多取 N 帧送 VLM（均匀抽样）
 
     # VLM 判定
     vlm_prompt: str = DEFAULT_PROMPT
@@ -106,9 +131,13 @@ class EventRuleBase(_TimeLocalized):
     verdict_key: str = "is_event"       # VLM JSON 中判定事件的字段
     verdict_value: Any = True           # 该字段等于此值视为事件命中
     confidence_key: str = "confidence"
-    confidence_threshold: float = 0.6   # VLM 置信度阈值
+    confidence_threshold: float = Field(
+        default=0.6, ge=CONFIDENCE_MIN, le=CONFIDENCE_MAX
+    )  # VLM 置信度阈值
 
-    cooldown_s: float = 10.0            # 一次判定后的冷却，防重复
+    cooldown_s: float = Field(
+        default=10.0, ge=COOLDOWN_MIN_S, le=COOLDOWN_MAX_S
+    )  # 一次判定后的冷却，防重复
     severity: str = "high"              # info/low/medium/high/critical
     save_evidence: bool = True          # 是否把窗口关键帧存为证据图
 
@@ -116,16 +145,44 @@ class EventRuleBase(_TimeLocalized):
     # 摔倒：用姿态几何判断"有没有倒地"，确认后才加密采样送 VLM，
     #       避免"看到人就把 VLM 叫起来"导致的延迟与误报。
     use_pose: bool = False
-    pose_fall_threshold: float = 0.6    # 单帧倒地分阈值（0~1）
-    pose_confirm_s: float = 1.5         # 连续倒地多少秒才算确认，过滤走过/坐下的一两帧
+    pose_fall_threshold: float = Field(
+        default=0.6, ge=CONFIDENCE_MIN, le=CONFIDENCE_MAX
+    )  # 单帧倒地分阈值（0~1）
+    pose_confirm_s: float = Field(
+        default=1.5, ge=POSE_CONFIRM_MIN_S, le=POSE_CONFIRM_MAX_S
+    )  # 连续倒地多少秒才算确认，过滤走过/坐下的一两帧
 
     # 陌生人：用人脸库比对把"家人"先排除掉，只把确认非家人的画面送 VLM。
     use_face: bool = False
-    face_threshold: float = 0.45        # 余弦相似度阈值，低于此值视为陌生人
+    face_threshold: float = Field(
+        default=0.45, ge=CONFIDENCE_MIN, le=CONFIDENCE_MAX
+    )  # 余弦相似度阈值，低于此值视为陌生人
     # 家人库为空时：是否把检出的人脸直接视为陌生人并放行告警。
     # 默认 True——没有家人库就等于没有已知家人，出现人即陌生人；
     # 关掉后沿用旧的"库空跳过"保守行为（宁可放过，不误报）。仅 use_face=True 时有意义。
     face_empty_as_stranger: bool = True
+
+    @model_validator(mode="after")
+    def _check_sampling_relations(self) -> "EventRuleBase":
+        """跨字段硬约束：只拦必然导致窗口失效的组合。
+
+        - OBJECT 模式靠时序窗口判定，window_s 必须 > 0（SCHEDULE 单帧快照例外）。
+        - 加密采样要能攒出多帧，active_interval_s 必须 < window_s。
+          否则窗口只有 1~2 帧，VLM 看不到"从直立到倒地"的过程（见 ASSESSMENT §6）。
+        pose_confirm_s 与 idle 节拍的耦合属于性能/延迟问题，不做硬约束（见 C1），
+        仅在文档与管理页提示。
+        """
+        if self.trigger_mode == TriggerMode.OBJECT and self.window_s <= 0:
+            raise ValueError(
+                "object 模式要求 window_s > 0（否则窗口退化为单帧）："
+                "单帧快照类事件请改用 trigger_mode=schedule"
+            )
+        if self.window_s > 0 and self.active_interval_s >= self.window_s:
+            raise ValueError(
+                f"active_interval_s({self.active_interval_s}) 必须小于 "
+                f"window_s({self.window_s})，否则窗口只有 1 帧、VLM 无时序可判"
+            )
+        return self
 
 
 class EventRule(EventRuleBase):

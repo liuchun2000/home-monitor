@@ -19,6 +19,7 @@
   D15 VLM 上下文预算裁帧、错误正文可观测（本地 Ollama 8 帧 400 的回归）
   D16 通用 YOLO 漏检 person 时，摔倒规则仍由姿态模型独立触发
   D17 CAMWATCH_VLM_ENABLED 默认开启；关闭时保留采样与门控，仅跳过 VLM
+  D18 采样周期数值边界与跨字段关联校验（USER_GUIDE §6.2.1/6.2.2）
 """
 
 from __future__ import annotations
@@ -38,8 +39,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from camwatch.config import Settings                        # noqa: E402
 from camwatch.db import Database                            # noqa: E402
 from camwatch.models import (                               # noqa: E402
-    Camera, CameraRule, EventRule, PipelineState, Space,
+    Camera, CameraRule, EventRule, PipelineState, Space, TriggerMode,
 )
+from camwatch.db import _default_rules                        # noqa: E402
 from camwatch.pipeline.sampler import CameraWorker           # noqa: E402
 from camwatch.pipeline.supervisor import validate_overrides   # noqa: E402
 from camwatch.streaming.source import VideoStream             # noqa: E402
@@ -463,6 +465,43 @@ def test_d17_skip_vlm_debug_switch():
     passed.append("D17 默认调用 VLM，关闭后仅跳过 VLM 并保留采样")
 
 
+def test_d18_rule_param_bounds_and_relations():
+    """D18 采样周期边界与跨字段关联校验（USER_GUIDE §6.2.1/6.2.2）。"""
+    from pydantic import ValidationError
+
+    # 5 个预设规则 + 测试常用极小值都应能构造（下限刻意很小，不拦加速值）
+    for r in _default_rules():
+        assert r.id  # 构造即触发校验，能到这里说明通过
+    EventRule(name="tiny", idle_interval_s=0.02, active_interval_s=0.01, window_s=0.05)
+    EventRule(name="sched", trigger_mode=TriggerMode.SCHEDULE, window_s=0.0, idle_interval_s=180)
+
+    def rejects(**kw) -> bool:
+        try:
+            EventRule(name="x", **kw)
+        except ValidationError:
+            return True
+        return False
+
+    # 字段级边界：忙等根源、越界阈值/帧数
+    assert rejects(idle_interval_s=0)
+    assert rejects(active_interval_s=-1)
+    assert rejects(confidence_threshold=1.5)
+    assert rejects(vlm_max_frames=0)
+    assert rejects(idle_interval_s=99999)
+    # 跨字段关联
+    assert rejects(active_interval_s=5, window_s=3)      # active >= window
+    assert rejects(window_s=0)                            # object 模式窗口为 0
+    # overrides 也走同一层校验
+    assert validate_overrides({"idle_interval_s": 0.5}) == {"idle_interval_s": 0.5}
+    try:
+        validate_overrides({"active_interval_s": 100})
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("overrides 越界应被拒绝")
+    passed.append("D18 参数边界 + 跨字段关联 + overrides 校验")
+
+
 if __name__ == "__main__":
     test_d1_no_busy_yolo_during_vlm()
     test_d2_pose_since_reset()
@@ -478,4 +517,5 @@ if __name__ == "__main__":
     test_d15_context_budget_and_error_body()
     test_d16_pose_independent_of_detector_person()
     test_d17_skip_vlm_debug_switch()
+    test_d18_rule_param_bounds_and_relations()
     print("PASS:", " / ".join(passed))

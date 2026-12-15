@@ -575,6 +575,49 @@ const RULE_FIELDS = [
   ['vlm_prompt', 'VLM 提示词', 'textarea'],
 ];
 
+/* 数值字段的合法边界，与后端 models.py 的 Field(ge/le) 严格一致。
+   min/max 只拦"必然出错"的值；括号里的建议区间见 USER_GUIDE §6.2。 */
+const RULE_FIELD_LIMITS = {
+  idle_interval_s:      { min: 0.01, max: 3600, step: 0.01, unit: 's', tip: '合法 0.01~3600s，必须>0（为0会让取帧循环空转）。建议：实时事件 3~5s，状态类 120~180s。' },
+  active_interval_s:    { min: 0.01, max: 60,   step: 0.01, unit: 's', tip: '合法 0.01~60s，必须>0 且小于窗口时长。建议 0.2~1s。' },
+  pre_buffer_s:         { min: 0,    max: 300,  step: 0.01, unit: 's', tip: '合法 0~300s。超过预取缓冲能力（ring_max_frames/prefetch_fps）会被截断。' },
+  window_s:             { min: 0,    max: 3600, step: 0.01, unit: 's', tip: '合法 0~3600s。object 模式必须>0；schedule 模式为 0（单帧快照）。' },
+  vlm_max_frames:       { min: 1,    max: 32,   step: 1,    unit: '帧', tip: '合法 1~32 帧。实际送 VLM 还会按 token 预算再裁减。' },
+  confidence_threshold: { min: 0,    max: 1,    step: 0.01, unit: '', tip: '合法 0~1，建议 0.6。' },
+  cooldown_s:           { min: 0,    max: 86400,step: 0.01, unit: 's', tip: '合法 0~86400s（1天）。防重复告警的静默期，过长会漏报。' },
+  pose_fall_threshold:  { min: 0,    max: 1,    step: 0.01, unit: '', tip: '合法 0~1，建议 0.6。' },
+  pose_confirm_s:       { min: 0,    max: 60,   step: 0.01, unit: 's', tip: '合法 0~60s。在巡检节拍上累计，太小无意义（详见下方关联说明）。' },
+  face_threshold:       { min: 0,    max: 1,    step: 0.01, unit: '', tip: '合法 0~1，建议 0.45。' },
+  object_min_confidence:{ min: 0,    max: 1,    step: 0.01, unit: '', tip: '合法 0~1，建议 0.35。' },
+};
+
+/* 表单顶部的关联说明：把后端模型 validator 与文档里的约束前置到用户眼前。 */
+function ruleHintsHtml() {
+  return `<div class="field full"><label>参数关联（保存前请确认）</label>
+    <div style="font-size:11px;line-height:1.7;color:var(--muted);padding:8px 10px;border:1px solid var(--line);border-radius:8px">
+      · <b>触发方式与窗口</b>：<code>object</code> 才有"加密采样 + 时序窗口"，要求「窗口时长」&gt;0；<code>schedule</code> 是单帧快照，会忽略窗口时长/加密周期/前置缓冲，窗口时长保持 0 即可。<br>
+      · <b>加密周期 &lt; 窗口时长</b>：否则窗口只剩 1 帧，VLM 看不到"从直立到倒地"的过程。建议加密周期 ≤ 窗口的 1/3。<br>
+      · <b>持续确认 与 巡检周期</b>：pose_confirm_s 是在每个巡检评估点上累计的，不是连续采样。确认时长小于巡检周期时，实际至少两个评估点才放行，延迟≈2×巡检周期；想更快发现需靠运动触发（C1），而不是把确认时长调到极小。<br>
+      · <b>前置缓冲 与 容量</b>：pre_buffer_s 超过预取环形缓冲能力（ring_max_frames ÷ prefetch_fps 秒）后会被截断，多余部分不生效。<br>
+      · 数值超界会被拒绝；鼠标悬停任一输入框可看单项合法范围与建议值。
+    </div></div>`;
+}
+
+function validateRulePayload(p) {
+  const errs = [];
+  for (const [key, lim] of Object.entries(RULE_FIELD_LIMITS)) {
+    if (!(key in p)) continue;
+    const v = Number(p[key]);
+    if (!Number.isFinite(v)) { errs.push(`${key} 不是有效数字`); continue; }
+    if (v < lim.min || v > lim.max) errs.push(`${key} 应在 ${lim.min}~${lim.max}${lim.unit || ''}`);
+  }
+  if (p.trigger_mode === 'object' && Number(p.window_s) <= 0)
+    errs.push('object 模式要求「窗口时长」>0；单帧快照请改用 schedule 模式');
+  if (Number(p.window_s) > 0 && Number(p.active_interval_s) >= Number(p.window_s))
+    errs.push('「触发后周期」必须小于「窗口时长」，否则窗口只有 1 帧');
+  return errs;
+}
+
 function fieldHtml(f, v) {
   const [key, label, kind] = f;
   const id = 'rf_' + key;
@@ -585,8 +628,14 @@ function fieldHtml(f, v) {
     return `<div class="field"><label>${label}</label><select id="${id}">${opts.map(o => `<option value="${o}" ${v === o ? 'selected' : ''}>${o}</option>`).join('')}</select></div>`;
   }
   if (kind === 'csv') return `<div class="field"><label>${label}</label><input id="${id}" value="${esc((v || []).join(','))}" /></div>`;
-  const step = kind === 'number' ? 'step="0.01"' : '';
-  return `<div class="field"><label>${label}</label><input id="${id}" type="${kind === 'number' ? 'number' : 'text'}" ${step} value="${esc(v ?? '')}" /></div>`;
+  if (kind === 'number') {
+    const lim = RULE_FIELD_LIMITS[key];
+    const attrs = lim
+      ? `min="${lim.min}" max="${lim.max}" step="${lim.step}" title="${esc(lim.tip)}"`
+      : 'step="0.01"';
+    return `<div class="field"><label>${label} <span class="muted">${lim ? `${lim.min}~${lim.max}${lim.unit || ''}` : ''}</span></label><input id="${id}" type="number" ${attrs} value="${esc(v ?? '')}" /></div>`;
+  }
+  return `<div class="field"><label>${label}</label><input id="${id}" type="text" value="${esc(v ?? '')}" /></div>`;
 }
 
 function editRule(id) {
@@ -594,7 +643,7 @@ function editRule(id) {
   if (!r) return;
   S.editing = { mode: 'edit', id };
   $('ruleModalTitle').textContent = '编辑规则 · ' + r.name;
-  $('ruleForm').innerHTML = RULE_FIELDS.map(f => fieldHtml(f, r[f[0]])).join('');
+  $('ruleForm').innerHTML = ruleHintsHtml() + RULE_FIELDS.map(f => fieldHtml(f, r[f[0]])).join('');
   $('ruleModal').classList.add('on');
 }
 
@@ -606,7 +655,7 @@ function newRule() {
     verdict_key: 'is_event', save_evidence: true, vlm_prompt: '' };
   S.editing = { mode: 'new' };
   $('ruleModalTitle').textContent = '新建规则';
-  $('ruleForm').innerHTML = RULE_FIELDS.map(f => fieldHtml(f, blank[f[0]])).join('');
+  $('ruleForm').innerHTML = ruleHintsHtml() + RULE_FIELDS.map(f => fieldHtml(f, blank[f[0]])).join('');
   $('ruleModal').classList.add('on');
 }
 
@@ -622,6 +671,8 @@ async function saveRule() {
     else if (kind === 'number') payload[key] = Number(el.value);
     else payload[key] = el.value;
   }
+  const errs = validateRulePayload(payload);
+  if (errs.length) { toast('参数不合法：' + errs.join('；'), true); return; }
   try {
     if (S.editing.mode === 'new') await api('/api/rules', { method: 'POST', body: JSON.stringify(payload) });
     else await api(`/api/rules/${S.editing.id}`, { method: 'PUT', body: JSON.stringify(payload) });
