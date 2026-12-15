@@ -45,6 +45,42 @@ def _pick_frames(items: list[FrameItem], max_frames: int) -> list[Any]:
     return [items[i].frame for i in idxs]
 
 
+def _pick_pose_frames(
+    items: list[FrameItem], max_frames: int, *, started_ts: float, trigger_ts: float
+) -> list[Any]:
+    """摔倒窗口抽样：锁住“可用起点、首次疑似倒地、触发、持续不起尾帧”。
+
+    普通均匀抽样可能恰好漏掉姿态变化边界。这里先放四个关键锚点，再用均匀
+    抽样补足剩余名额；最终按时间顺序发送。无法恢复缓冲之前的画面时，以缓冲
+    中最早可用帧作为起点。
+    """
+    if not items:
+        return []
+    n = max(1, min(max_frames, len(items)))
+    if n >= len(items):
+        return [it.frame for it in items]
+
+    def nearest(ts: float) -> int:
+        return min(range(len(items)), key=lambda i: abs(items[i].ts - ts))
+
+    chosen: set[int] = {0, len(items) - 1}
+    for ts in (started_ts, trigger_ts):
+        if ts > 0:
+            chosen.add(nearest(ts))
+            if len(chosen) >= n:
+                break
+    # 用全窗口均匀位置补足，优先取离已选点最远的候选，避免关键阶段过度集中。
+    for i in range(n):
+        if len(chosen) >= n:
+            break
+        target = round(i * (len(items) - 1) / max(1, n - 1))
+        candidates = sorted(range(len(items)), key=lambda j: (abs(j - target), j))
+        picked = next((j for j in candidates if j not in chosen), None)
+        if picked is not None:
+            chosen.add(picked)
+    return [items[i].frame for i in sorted(chosen)]
+
+
 class RuleRuntime:
     """单个事件规则在单个摄像头上的运行时状态。"""
 
@@ -619,6 +655,7 @@ class CameraWorker:
 
         rt.gate_notes["pose"] = {
             **best.as_dict(),
+            "started_ts": rt.pose_since,
             "held_s": round(held, 2),
             "frames": rt.pose_hits,
             "persons": len(assessments),
@@ -719,7 +756,14 @@ class CameraWorker:
                 rt.vlm_skip_logged = True
             return
         rt.vlm_skip_logged = False
-        frames = _pick_frames(rt.window, rule.vlm_max_frames)
+        if rule.use_pose:
+            pose_started = float(rt.gate_notes.get("pose", {}).get("started_ts", 0.0))
+            frames = _pick_pose_frames(
+                rt.window, rule.vlm_max_frames,
+                started_ts=pose_started, trigger_ts=rt.trigger_ts,
+            )
+        else:
+            frames = _pick_frames(rt.window, rule.vlm_max_frames)
         # 块①：缓存首次帧，瞬态错误重试时复用同一帧窗口，不重走门控、不重发候选。
         rt.retry_frames = frames
         self._set_rule_state(rt, PipelineState.VLM, f"送 VLM 判定（{len(frames)} 帧）")

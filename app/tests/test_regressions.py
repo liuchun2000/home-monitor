@@ -42,14 +42,15 @@ from camwatch.models import (                               # noqa: E402
     Camera, CameraRule, EventRule, PipelineState, Space, TriggerMode,
 )
 from camwatch.db import _default_rules                        # noqa: E402
-from camwatch.pipeline.sampler import CameraWorker           # noqa: E402
+from camwatch.pipeline.sampler import CameraWorker, _pick_pose_frames  # noqa: E402
+from camwatch.pipeline.ring import FrameItem                 # noqa: E402
 from camwatch.pipeline.supervisor import validate_overrides   # noqa: E402
 from camwatch.streaming.source import VideoStream             # noqa: E402
 from camwatch.streaming.synthetic import SyntheticStream      # noqa: E402
 from camwatch.vision.detector import StubDetector             # noqa: E402
 from camwatch.vision.face import StubFaceRecognizer           # noqa: E402
 from camwatch.vision.pose import StubPoseEstimator            # noqa: E402
-from camwatch.vision.vlm import StubVlm, VlmClient, VlmVerdict  # noqa: E402
+from camwatch.vision.vlm import StubVlm, VlmClient, VlmVerdict, _trim_frames  # noqa: E402
 
 passed: list[str] = []
 
@@ -502,6 +503,49 @@ def test_d18_rule_param_bounds_and_relations():
     passed.append("D18 参数边界 + 跨字段关联 + overrides 校验")
 
 
+# --------------------------------------------------------------------------- D19
+def test_d19_nested_schema_verdict_payload():
+    """兼容服务把判定值填进 Schema properties 后返回的嵌套 JSON。"""
+    schema = {
+        "type": "object",
+        "properties": {
+            "is_event": {"type": "boolean"},
+            "confidence": {"type": "number"},
+            "reason": {"type": "string"},
+        },
+        "required": ["is_event", "confidence", "reason"],
+    }
+    nested = {
+        "type": "object",
+        "properties": {
+            "is_event": True,
+            "confidence": 0.9,
+            "reason": "连续多帧显示人员平躺于地面且持续不起",
+        },
+    }
+    frames = [np.zeros((16, 16, 3), dtype="uint8")]
+    client = VlmClient("http://x/v1", "k", "m")
+    client._client = _FakeHttp(_FakeResp(200, "", {
+        "choices": [{"message": {"content": json.dumps(nested, ensure_ascii=False)}}]
+    }))
+    verdict = client.analyze(frames, "判断是否摔倒", schema, confidence_threshold=0.6)
+    assert verdict.error == "" and verdict.is_event is True, verdict
+    assert verdict.confidence == 0.9 and "平躺" in verdict.reason, verdict
+    assert verdict.raw == nested, "证据中应保留模型原始返回，便于审计"
+    passed.append("D19 嵌套 Schema 判定解析（true 不再被误读为 false）")
+
+
+# --------------------------------------------------------------------------- D20
+def test_d20_pose_window_anchors_and_context_trim():
+    """摔倒抽样锁住起点/首次倒地/触发/尾帧，上下文裁剪也不能丢尾帧。"""
+    items = [FrameItem(float(i), object()) for i in range(10)]
+    picked = _pick_pose_frames(items, 4, started_ts=2.1, trigger_ts=5.0)
+    assert picked == [items[i].frame for i in (0, 2, 5, 9)], picked
+    assert _trim_frames(list(range(10)), 4) == [0, 3, 6, 9]
+    assert _trim_frames(list(range(10)), 1) == [5]
+    passed.append("D20 摔倒关键帧锚点 + 上下文裁剪保留首尾")
+
+
 if __name__ == "__main__":
     test_d1_no_busy_yolo_during_vlm()
     test_d2_pose_since_reset()
@@ -518,4 +562,6 @@ if __name__ == "__main__":
     test_d16_pose_independent_of_detector_person()
     test_d17_skip_vlm_debug_switch()
     test_d18_rule_param_bounds_and_relations()
+    test_d19_nested_schema_verdict_payload()
+    test_d20_pose_window_anchors_and_context_trim()
     print("PASS:", " / ".join(passed))

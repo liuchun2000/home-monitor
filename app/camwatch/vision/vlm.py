@@ -67,6 +67,45 @@ def _extract_json(text: str) -> dict[str, Any]:
     return json.loads(text[start : end + 1])
 
 
+def _trim_frames(frames: list[Any], limit: int) -> list[Any]:
+    """上下文超限时均匀抽帧，并强制保留时间窗口的首帧与尾帧。"""
+    limit = max(1, int(limit))
+    if len(frames) <= limit:
+        return list(frames)
+    if limit == 1:
+        return [frames[len(frames) // 2]]
+    idxs = sorted({round(i * (len(frames) - 1) / (limit - 1)) for i in range(limit)})
+    return [frames[i] for i in idxs]
+
+
+def _find_verdict_object(raw: dict[str, Any], verdict_key: str) -> dict[str, Any]:
+    """兼容模型把判定值填回 Schema 后返回的嵌套结构。
+
+    某些 OpenAI 兼容服务在 response_format=json_object + prompt 内嵌 Schema 的约束下，
+    会返回 ``{"type": "object", "properties": {"is_event": true, ...}}``，
+    而不是 Schema 的实例 ``{"is_event": true, ...}``。只读最外层会把 true 误判为
+    false。这里按常见包装层逐级查找实际判定对象，同时保留原始 raw 供证据审计。
+    """
+    pending: list[dict[str, Any]] = [raw]
+    seen: set[int] = set()
+    while pending:
+        item = pending.pop(0)
+        if id(item) in seen:
+            continue
+        seen.add(id(item))
+        if verdict_key in item:
+            return item
+        # 优先检查已知包装层，避免先碰到无关描述字段。
+        wrapper_keys = ("properties", "json", "data", "output", "result")
+        wrappers = [item.get(key) for key in wrapper_keys]
+        pending.extend(child for child in wrappers if isinstance(child, dict))
+        pending.extend(
+            child for child in item.values()
+            if isinstance(child, dict) and all(child is not wrapper for wrapper in wrappers)
+        )
+    return raw
+
+
 # 确定性错误：重试多少次都一样，直接判失败，不再触发新一轮门控/候选。
 # 4xx 里 429(限流) 是唯一值得退避重试的例外，归入瞬态。
 _RETRYABLE_STATUS = {408, 429, 500, 502, 503, 504}
@@ -174,8 +213,9 @@ class VlmClient:
         if not frames:
             return VlmVerdict(False, 0.0, "无帧可分析", {}, error="空帧列表")
         # 上下文预算裁剪：宁可少送几帧，也不要让整次请求被 400 拒掉（D15）。
+        # 必须保留首尾：摔倒判定依赖“变化前”和“持续不起”的两端证据，不能简单截掉尾部。
         limit = self.max_frames
-        used = list(frames[:limit])
+        used = _trim_frames(frames, limit)
         dropped = max(0, len(frames) - len(used))
         if dropped:
             logger.warning(
@@ -219,13 +259,14 @@ class VlmClient:
             data = resp.json()
             text = data["choices"][0]["message"]["content"]
             raw = _extract_json(text)
+            verdict_obj = _find_verdict_object(raw, verdict_key)
 
-            hit = raw.get(verdict_key) == verdict_value
+            hit = verdict_obj.get(verdict_key) == verdict_value
             try:
-                conf = float(raw.get(confidence_key, 0.0))
+                conf = float(verdict_obj.get(confidence_key, 0.0))
             except (TypeError, ValueError):
                 conf = 0.0
-            reason = str(raw.get("reason", ""))
+            reason = str(verdict_obj.get("reason", ""))
             return VlmVerdict(
                 is_event=bool(hit and conf >= confidence_threshold),
                 confidence=conf,
