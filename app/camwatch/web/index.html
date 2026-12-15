@@ -68,6 +68,14 @@
   .stat{display:flex;gap:18px;flex-wrap:wrap;font-size:12px;color:var(--muted)}
   .stat b{color:var(--ink);font-size:13px}
   code{background:#f3f4f6;padding:1px 5px;border-radius:4px;font-size:12px}
+  .section-title{font-size:12px;font-weight:600;color:var(--accent);margin:2px 0 8px;padding-left:8px;border-left:3px solid var(--accent)}
+  .adv-group{border-top:1px dashed var(--line);margin:16px 0 4px;padding-top:10px}
+  .adv-group>summary{cursor:pointer;font-size:13px;font-weight:600;color:var(--ink);list-style:none;display:flex;align-items:center;gap:6px;user-select:none;padding:2px 0}
+  .adv-group>summary::-webkit-details-marker{display:none}
+  .adv-group>summary::before{content:'▸';display:inline-block;transition:transform .15s;color:var(--accent)}
+  .adv-group[open]>summary::before{transform:rotate(90deg)}
+  .adv-group>summary .muted{font-weight:400;font-size:11px}
+  .adv-group>.formgrid{margin-top:10px}
 </style>
 </head>
 <body>
@@ -160,8 +168,13 @@
     <section id="view-incidents" hidden>
       <div class="card">
         <h3>事件记录 <span class="muted" style="font-weight:400">（最近 200 条）</span></h3>
-        <div class="row" style="margin-bottom:10px">
+        <div class="row" style="margin-bottom:10px;justify-content:space-between">
           <div class="field"><label>筛选摄像头</label><select id="incCam" onchange="loadIncidents()"><option value="">全部</option></select></div>
+          <div class="row" style="gap:8px;align-items:center">
+            <span id="incSelInfo" class="muted" style="font-size:12px"></span>
+            <button class="btn sm danger" onclick="batchDeleteIncidents()">删除选中</button>
+            <button class="btn sm danger" onclick="clearAllIncidents()">清空全部</button>
+          </div>
         </div>
         <div id="incBody" class="empty">加载中…</div>
       </div>
@@ -211,7 +224,7 @@
 <div class="modal" id="ruleModal">
   <div class="box">
     <h3 id="ruleModalTitle">编辑规则</h3>
-    <div class="formgrid" id="ruleForm"></div>
+    <div id="ruleForm"></div>
     <div class="row" style="margin-top:16px;justify-content:flex-end">
       <button class="btn" onclick="closeRuleModal()">取消</button>
       <button class="btn primary" onclick="saveRule()">保存</button>
@@ -234,7 +247,7 @@
 <div class="toast" id="toast"></div>
 
 <script>
-const S = { spaces: [], cameras: [], rules: [], status: [], incidents: [], faces: null, view: 'status', editing: null, editingCamera: null, editingNoteId: null, timer: null, stub: false };
+const S = { spaces: [], cameras: [], rules: [], status: [], incidents: [], selectedIds: new Set(), faces: null, view: 'status', editing: null, editingCamera: null, editingNoteId: null, timer: null, stub: false };
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -319,7 +332,7 @@ const TITLES = {
   spaces: ['空间管理', '按家里的物理区域划分，摄像头绑定到空间'],
   cameras: ['摄像头', '拉流地址 + 启用哪些事件规则；保存后管道自动热更新'],
   rules: ['事件规则', '两阶段采样周期、关联物、P1 姿态/人脸初筛都在这里调'],
-  incidents: ['事件记录', 'VLM 判定命中后落库；摔倒证据优先选取最清晰稳定的倒地帧，可添加备注或删除'],
+  incidents: ['事件记录', 'VLM 判定命中后落库；可勾选后批量删除、一键清空全部，或单条添加备注/删除'],
   faces: ['家人库', '人脸比对是陌生人判定的确定性依据，VLM 只做辅助描述']
 };
 
@@ -559,24 +572,30 @@ async function loadRules() {
     <div class="row" style="margin-top:14px"><button class="btn" onclick="newRule()">+ 新建规则</button></div>`;
 }
 
+/* 第 4 项为分组：'common'=通用配置（不需要 IT 知识），'advanced'=高级配置（需 IT / 大模型知识，默认收起）。
+   保存逻辑仍遍历整个数组，因此字段无论在哪一组都会被正确读写。 */
 const RULE_FIELDS = [
-  ['name', '名称', 'text'], ['description', '说明', 'text'],
-  ['trigger_mode', '触发方式', 'select:object,schedule,motion'],
-  ['trigger_classes', '关联物(逗号分隔)', 'csv'],
-  ['object_min_confidence', '关联物最低置信度', 'number'],
-  ['idle_interval_s', '巡检周期(s)', 'number'], ['active_interval_s', '触发后周期(s)', 'number'],
-  ['pre_buffer_s', '触发前缓冲(s)', 'number'], ['window_s', '窗口时长(s)', 'number'],
-  ['vlm_max_frames', '送 VLM 帧数', 'number'],
-  ['confidence_threshold', 'VLM 置信阈值', 'number'], ['cooldown_s', '冷却(s)', 'number'],
-  ['severity', '级别', 'select:info,low,medium,high,critical'],
-  ['use_pose', '启用姿态初筛', 'bool'], ['pose_fall_threshold', '倒地分阈值', 'number'], ['pose_confirm_s', '持续确认(s)', 'number'],
-  ['use_face', '启用人脸初筛', 'bool'], ['face_threshold', '人脸相似度阈值', 'number'],
-  ['face_empty_as_stranger', '家人库空时见到人即陌生人', 'bool'],
-  ['motion_hold_s', '运动保持(s)·C1', 'number'], ['motion_threshold', '运动帧差阈值·C1', 'number'],
-  ['candidate_first', '候选先行告警·C2', 'bool'],
-  ['candidate_notify', '粗判立即发告警·C2增强', 'bool'],
-  ['verdict_key', '判定字段', 'text'], ['save_evidence', '保存证据图', 'bool'],
-  ['vlm_prompt', 'VLM 提示词', 'textarea'],
+  /* 通用配置 */
+  ['name', '名称', 'text', 'common'], ['description', '说明', 'text', 'common'],
+  ['trigger_mode', '触发方式', 'select:object,schedule,motion', 'common'],
+  ['trigger_classes', '关联物(逗号分隔)', 'csv', 'common'],
+  ['severity', '级别', 'select:info,low,medium,high,critical', 'common'],
+  ['cooldown_s', '冷却(s)', 'number', 'common'],
+  ['face_empty_as_stranger', '家人库空时见到人即陌生人', 'bool', 'common'],
+  ['save_evidence', '保存证据图', 'bool', 'common'],
+  /* 高级配置 */
+  ['idle_interval_s', '巡检周期(s)', 'number', 'advanced'], ['active_interval_s', '触发后周期(s)', 'number', 'advanced'],
+  ['pre_buffer_s', '触发前缓冲(s)', 'number', 'advanced'], ['window_s', '窗口时长(s)', 'number', 'advanced'],
+  ['vlm_max_frames', '送 VLM 帧数', 'number', 'advanced'],
+  ['confidence_threshold', 'VLM 置信阈值', 'number', 'advanced'],
+  ['object_min_confidence', '关联物最低置信度', 'number', 'advanced'],
+  ['use_pose', '启用姿态初筛', 'bool', 'advanced'], ['pose_fall_threshold', '倒地分阈值', 'number', 'advanced'], ['pose_confirm_s', '持续确认(s)', 'number', 'advanced'],
+  ['use_face', '启用人脸初筛', 'bool', 'advanced'], ['face_threshold', '人脸相似度阈值', 'number', 'advanced'],
+  ['motion_hold_s', '运动保持(s)·C1', 'number', 'advanced'], ['motion_threshold', '运动帧差阈值·C1', 'number', 'advanced'],
+  ['candidate_first', '候选先行告警·C2', 'bool', 'advanced'],
+  ['candidate_notify', '粗判立即发告警·C2增强', 'bool', 'advanced'],
+  ['verdict_key', '判定字段', 'text', 'advanced'],
+  ['vlm_prompt', 'VLM 提示词', 'textarea', 'advanced'],
 ];
 
 /* 数值字段的合法边界，与后端 models.py 的 Field(ge/le) 严格一致。
@@ -646,12 +665,29 @@ function fieldHtml(f, v) {
   return `<div class="field"><label>${label}</label><input id="${id}" type="text" value="${esc(v ?? '')}" /></div>`;
 }
 
+/* 渲染规则表单：通用配置直接展开，高级配置放在默认收起的 <details> 里。
+   <details> 收起时输入框仍在 DOM 中，saveRule() 可照常读写。 */
+function renderRuleForm(v) {
+  const common = RULE_FIELDS.filter(f => f[3] !== 'advanced');
+  const advanced = RULE_FIELDS.filter(f => f[3] === 'advanced');
+  return `
+    <div class="section-title">通用配置</div>
+    <div class="formgrid">${common.map(f => fieldHtml(f, v[f[0]])).join('')}</div>
+    <details class="adv-group">
+      <summary>高级配置 <span class="muted">采样周期、VLM 与各类阈值等（需 IT / 大模型知识，点击展开）</span></summary>
+      <div class="formgrid">
+        ${advanced.map(f => fieldHtml(f, v[f[0]])).join('')}
+        ${ruleHintsHtml()}
+      </div>
+    </details>`;
+}
+
 function editRule(id) {
   const r = S.rules.find(x => x.id === id);
   if (!r) return;
   S.editing = { mode: 'edit', id };
   $('ruleModalTitle').textContent = '编辑规则 · ' + r.name;
-  $('ruleForm').innerHTML = ruleHintsHtml() + RULE_FIELDS.map(f => fieldHtml(f, r[f[0]])).join('');
+  $('ruleForm').innerHTML = renderRuleForm(r);
   $('ruleModal').classList.add('on');
 }
 
@@ -664,7 +700,7 @@ function newRule() {
     verdict_key: 'is_event', save_evidence: true, vlm_prompt: '' };
   S.editing = { mode: 'new' };
   $('ruleModalTitle').textContent = '新建规则';
-  $('ruleForm').innerHTML = ruleHintsHtml() + RULE_FIELDS.map(f => fieldHtml(f, blank[f[0]])).join('');
+  $('ruleForm').innerHTML = renderRuleForm(blank);
   $('ruleModal').classList.add('on');
 }
 
@@ -703,15 +739,20 @@ async function loadIncidents() {
   const q = camId ? `?camera_id=${camId}&limit=200` : '?limit=200';
   const [items, cams] = await Promise.all([api('/api/incidents' + q), api('/api/cameras')]);
   S.incidents = items;
+  // 自动刷新后剔除已不在列表中的选中项（被删除或翻出筛选范围），避免误删。
+  const visible = new Set(items.map(i => i.id));
+  [...S.selectedIds].forEach(id => { if (!visible.has(id)) S.selectedIds.delete(id); });
   const camName = Object.fromEntries(cams.map(c => [c.id, c.name]));
   $('incBody').className = items.length ? '' : 'empty';
-  if (!items.length) { $('incBody').textContent = '暂无事件。演示模式下等十几秒就会出现。'; return; }
-  $('incBody').innerHTML = `<table><thead><tr><th>时间</th><th>摄像头</th><th>类型</th><th>标题 / 依据</th><th>置信度</th><th>证据</th><th>备注</th><th>操作</th></tr></thead><tbody>
+  if (!items.length) { $('incBody').textContent = '暂无事件。演示模式下等十几秒就会出现。'; updateIncSelInfo(); return; }
+  const allChecked = items.every(i => S.selectedIds.has(i.id)) ? 'checked' : '';
+  $('incBody').innerHTML = `<table><thead><tr><th style="width:30px"><input type="checkbox" id="incSelAll" title="选中/取消本页全部" ${allChecked} onchange="toggleIncSelAll(this.checked)"/></th><th>时间</th><th>摄像头</th><th>类型</th><th>标题 / 依据</th><th>置信度</th><th>证据</th><th>备注</th><th>操作</th></tr></thead><tbody>
     ${items.map(i => {
       const gates = i.evidence && i.evidence.gates ? Object.keys(i.evidence.gates).join('+') : '';
       const frameInfo = i.evidence && i.evidence.evidence_frame;
       const frameTip = frameInfo ? `选帧: ${frameInfo.strategy}，触发后 ${frameInfo.after_trigger_s ?? 0}s，姿态分 ${frameInfo.pose_score ?? '—'}` : '';
       return `<tr>
+        <td><input type="checkbox" class="inc-sel" value="${i.id}" ${S.selectedIds.has(i.id) ? 'checked' : ''} onchange="toggleIncSel('${i.id}', this.checked)"/></td>
         <td class="mono">${esc((i.ts || '').slice(0, 19).replace('T', ' '))}</td>
         <td>${esc(camName[i.camera_id] || i.camera_id)}</td>
         <td><span class="tag ${i.severity === 'critical' ? 'bad' : i.severity === 'high' ? 'warn' : ''}">${esc(i.incident_type)}</span>${i.is_candidate ? `<div style="margin-top:4px"><span class="tag ${i.review_status === 'false_positive' ? 'bad' : i.review_status === 'confirmed' ? '' : 'warn'}" title="候选粗判复核状态">${i.review_status === 'confirmed' ? '已确认' : i.review_status === 'false_positive' ? '误报' : i.review_status === 'coarse_only' ? '粗判·本地' : i.review_status === 'failed' ? '复核失败' : i.review_status === 'superseded' ? '已被取代' : '复核中'}</span></div>` : ''}${gates ? `<div class="muted" style="font-size:11px">初筛: ${esc(gates)}</div>` : ''}</td>
@@ -724,6 +765,53 @@ async function loadIncidents() {
       </tr>`;
     }).join('')}</tbody></table>`;
   fillEvidenceImages();
+  updateIncSelInfo();
+}
+
+/* 事件勾选：选中集合在自动刷新时保留，列索引因新增勾选列整体 +1 */
+function toggleIncSel(id, checked) {
+  if (checked) S.selectedIds.add(id); else S.selectedIds.delete(id);
+  const boxes = [...document.querySelectorAll('.inc-sel')];
+  const selAll = $('incSelAll');
+  if (selAll) selAll.checked = boxes.length > 0 && boxes.every(b => b.checked);
+  updateIncSelInfo();
+}
+
+function toggleIncSelAll(checked) {
+  document.querySelectorAll('.inc-sel').forEach(b => {
+    b.checked = checked;
+    if (checked) S.selectedIds.add(b.value); else S.selectedIds.delete(b.value);
+  });
+  updateIncSelInfo();
+}
+
+function updateIncSelInfo() {
+  const el = $('incSelInfo');
+  if (!el) return;
+  const n = S.selectedIds.size;
+  el.textContent = n ? `已选中 ${n} 条` : '';
+}
+
+async function batchDeleteIncidents() {
+  const ids = [...S.selectedIds];
+  if (!ids.length) { toast('请先勾选要删除的事件'); return; }
+  if (!confirm(`确定删除选中的 ${ids.length} 条事件及其证据图？此操作不可恢复。`)) return;
+  try {
+    const r = await api('/api/incidents/batch-delete', { method: 'POST', body: JSON.stringify({ ids }) });
+    S.selectedIds.clear();
+    toast(`已删除 ${r.deleted} 条事件`);
+    loadIncidents();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function clearAllIncidents() {
+  if (!confirm('确定清空全部事件记录及其证据图？此操作不可恢复。')) return;
+  try {
+    const r = await api('/api/incidents', { method: 'DELETE' });
+    S.selectedIds.clear();
+    toast(`已清空 ${r.deleted} 条事件`);
+    loadIncidents();
+  } catch (e) { toast(e.message, true); }
 }
 
 function editIncidentNote(id) {
@@ -732,7 +820,7 @@ function editIncidentNote(id) {
   S.editingNoteId = id;
   const cell = [...document.querySelectorAll('#incBody tr')].find(row =>
     row.querySelector('button[onclick^="editIncidentNote"]')?.getAttribute('onclick') === `editIncidentNote('${id}')`
-  )?.cells[6];
+  )?.cells[7];
   if (!cell) { S.editingNoteId = null; return; }
   cell.innerHTML = `<textarea id="note_${id}" rows="3" maxlength="2000" placeholder="记录处置情况、误报原因等">${esc(item.note || '')}</textarea>
     <div class="row" style="margin-top:6px"><button class="btn sm primary" onclick="saveIncidentNote('${id}')">保存</button>
@@ -756,6 +844,7 @@ async function delIncident(id) {
   try {
     await api(`/api/incidents/${id}`, { method: 'DELETE' });
     if (S.editingNoteId === id) S.editingNoteId = null;
+    S.selectedIds.delete(id);
     toast('事件已删除'); loadIncidents();
   } catch (e) { toast(e.message, true); }
 }

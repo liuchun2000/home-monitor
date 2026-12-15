@@ -262,6 +262,34 @@ class Database:
             self._conn.execute("DELETE FROM incidents WHERE id=?", (incident_id,))
             return Incident(**_load(row["data"], {}))
 
+    def delete_incidents(self, ids: list[str]) -> list[Incident]:
+        """批量删除事件并返回被删记录，供调用方据此清理证据图。
+
+        只删除确实存在的 id；不存在的直接忽略。用 SQL IN + 去重后的参数列表，
+        在一次事务里完成，避免逐条删除的多次往返。
+        """
+        unique_ids = list(dict.fromkeys(ids))  # 去重且保序
+        if not unique_ids:
+            return []
+        placeholders = ",".join("?" for _ in unique_ids)
+        with self._lock, self._conn:
+            rows = self._conn.execute(
+                f"SELECT data FROM incidents WHERE id IN ({placeholders})", unique_ids
+            ).fetchall()
+            if not rows:
+                return []
+            self._conn.execute(
+                f"DELETE FROM incidents WHERE id IN ({placeholders})", unique_ids
+            )
+            return [Incident(**_load(r["data"], {})) for r in rows]
+
+    def clear_incidents(self) -> list[Incident]:
+        """清空全部事件并返回被删记录，供调用方据此清理证据图。"""
+        with self._lock, self._conn:
+            rows = self._conn.execute("SELECT data FROM incidents").fetchall()
+            self._conn.execute("DELETE FROM incidents")
+            return [Incident(**_load(r["data"], {})) for r in rows]
+
     def list_incidents(self, camera_id: str | None = None, limit: int = 200) -> list[Incident]:
         sql = "SELECT data FROM incidents"
         args: list[Any] = []

@@ -281,6 +281,17 @@ def delete_rule(rule_id: str) -> dict[str, bool]:
 
 
 # --------------------------------------------------------------------------- incidents
+def _cleanup_evidence_files(items: list[Incident]) -> None:
+    """删除已删事件对应的证据图；文件缺失不应影响事件删除本身。"""
+    for item in items:
+        if not item.frame_path:
+            continue
+        try:
+            Path(item.frame_path).unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("事件已删除，但证据图清理失败 %s: %s", item.frame_path, exc)
+
+
 @router.get("/incidents", response_model=list[Incident])
 def list_incidents(
     camera_id: str | None = None,
@@ -293,6 +304,11 @@ class IncidentNoteIn(BaseModel):
     note: str = Field(default="", max_length=2000)
 
 
+class IncidentIdsIn(BaseModel):
+    """批量删除：客户端勾选的事件 id 列表（不存在的 id 会被忽略）。"""
+    ids: list[str] = Field(default_factory=list)
+
+
 @router.patch("/incidents/{incident_id}/note", response_model=Incident)
 def update_incident_note(incident_id: str, payload: IncidentNoteIn) -> Incident:
     item = get_state().db.update_incident_note(incident_id, payload.note.strip())
@@ -301,17 +317,31 @@ def update_incident_note(incident_id: str, payload: IncidentNoteIn) -> Incident:
     return item
 
 
+# 集合级端点（批量删除 / 清空）注册在 /incidents/{incident_id} 之前：
+# 顺序无关紧要（方法/路径段数不同不会真正冲突），但集中放在一起更清晰。
+@router.post("/incidents/batch-delete")
+def batch_delete_incidents(payload: IncidentIdsIn) -> dict[str, Any]:
+    """按 id 批量删除事件并清理各自证据图，返回实际删除条数。"""
+    removed = get_state().db.delete_incidents(payload.ids)
+    _cleanup_evidence_files(removed)
+    return {"ok": True, "deleted": len(removed)}
+
+
+@router.delete("/incidents")
+def clear_incidents() -> dict[str, Any]:
+    """清空全部事件并清理证据图，返回实际删除条数。"""
+    removed = get_state().db.clear_incidents()
+    _cleanup_evidence_files(removed)
+    return {"ok": True, "deleted": len(removed)}
+
+
 @router.delete("/incidents/{incident_id}")
 def delete_incident(incident_id: str) -> dict[str, bool]:
     item = get_state().db.delete_incident(incident_id)
     if item is None:
         raise HTTPException(404, "事件不存在")
     # 证据图与事件一并清理；文件缺失不影响删除事件本身。
-    if item.frame_path:
-        try:
-            Path(item.frame_path).unlink(missing_ok=True)
-        except OSError as exc:
-            logger.warning("事件已删除，但证据图清理失败 %s: %s", item.frame_path, exc)
+    _cleanup_evidence_files([item])
     return {"ok": True}
 
 

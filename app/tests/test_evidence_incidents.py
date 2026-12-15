@@ -118,9 +118,67 @@ def test_incident_note_and_delete_api():
     passed.append("事件备注 PATCH、删除事件与证据图、404 回归")
 
 
+def test_incident_batch_delete_and_clear_api():
+    with tempfile.TemporaryDirectory(prefix="camwatch-batch-") as raw:
+        tmp = Path(raw)
+        settings = Settings(db_path=str(tmp / "api.db"), evidence_dir=str(tmp / "ev"), auto_start=False)
+        state = build_state(settings)
+        set_state(state)
+        app = create_app(settings)
+        client = TestClient(app)
+        try:
+            img_dir = tmp / "ev"
+            img_dir.mkdir(parents=True, exist_ok=True)
+            imgs = []
+            incidents = []
+            for n in range(4):
+                p = img_dir / f"e{n}.jpg"
+                assert cv2.imwrite(str(p), np.full((8, 8, 3), n * 40, np.uint8))
+                imgs.append(p)
+                inc = Incident(
+                    camera_id="cam", space_id="space", rule_id="fall", incident_type="fall",
+                    severity="high", title=f"摔倒{n}", frame_path=str(p),
+                )
+                state.db.add_incident(inc)
+                incidents.append(inc)
+
+            assert len(client.get("/api/incidents").json()) == 4
+
+            # 批量删除：混合存在的 id 与不存在的 id，不存在的应被忽略。
+            r = client.post(
+                "/api/incidents/batch-delete",
+                json={"ids": [incidents[0].id, "missing-id", incidents[2].id, incidents[0].id]},
+            )
+            assert r.status_code == 200, r.text
+            assert r.json()["deleted"] == 2, "去重+忽略不存在后应删除 2 条"
+            remaining = {x["id"] for x in client.get("/api/incidents").json()}
+            assert remaining == {incidents[1].id, incidents[3].id}
+            assert not imgs[0].exists() and not imgs[2].exists(), "批量删除应清理对应证据图"
+            assert imgs[1].exists() and imgs[3].exists(), "未删除事件的证据图应保留"
+
+            # 空列表：不报错、不误删。
+            r = client.post("/api/incidents/batch-delete", json={"ids": []})
+            assert r.status_code == 200 and r.json()["deleted"] == 0
+            assert len(client.get("/api/incidents").json()) == 2
+
+            # 清空：删除全部剩余事件并清理证据图。
+            r = client.delete("/api/incidents")
+            assert r.status_code == 200, r.text
+            assert r.json()["deleted"] == 2
+            assert client.get("/api/incidents").json() == []
+            assert all(not p.exists() for p in imgs), "清空应清理所有证据图"
+
+            # 清空后再清空：幂等，返回 0。
+            assert client.delete("/api/incidents").json()["deleted"] == 0
+        finally:
+            state.shutdown()
+    passed.append("事件批量删除（去重/忽略无效 id/证据图清理）与清空（含幂等）")
+
+
 def main():
     test_evidence_selection()
     test_incident_note_and_delete_api()
+    test_incident_batch_delete_and_clear_api()
     print("PASS:", " / ".join(passed))
 
 
