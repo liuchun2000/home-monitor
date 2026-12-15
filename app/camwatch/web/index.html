@@ -357,7 +357,7 @@ async function loadStatus() {
   if (!S.status.length) { $('statusBody').className = 'empty'; $('statusBody').textContent = '还没有摄像头。先到「摄像头」页新增一个。'; return; }
   $('statusBody').className = '';
   $('statusBody').innerHTML = `<table><thead><tr>
-      <th>摄像头</th><th>状态</th><th>当前规则 / 消息</th><th>采样</th><th>预取</th><th>连接</th><th>YOLO 命中</th><th>VLM</th><th>事件</th><th title="C2：先行候选 / 复核完成 / 复核误报">候选/复核</th><th></th>
+      <th>摄像头</th><th>状态</th><th>当前规则 / 消息</th><th>采样</th><th>预取</th><th>连接</th><th>YOLO 命中</th><th>VLM</th><th>事件</th><th title="C2：候选数 / 复核完成数 / 复核误报数">候选数 / 复核完成数 / 复核误报数</th><th></th>
     </tr></thead><tbody>${S.status.map(s => {
       const [cls, label] = STATE_TAG[s.state] || ['', s.state];
       return `<tr>

@@ -333,7 +333,7 @@ python -m camwatch.cli --port 8080                    # 正式启动（默认只
 | YOLO 命中 | `yolo_hits` |
 | VLM | `vlm_calls` |
 | 事件 | `incidents` |
-| 候选/复核 | C2：`candidates_sent`（先行候选）/ `reviews_done`（复核完成）/ `false_positives`（复核误报），未启用 C2 时恒为 0 |
+| 候选数 / 复核完成数 / 复核误报数 | C2：`candidates_sent`（候选数）/ `reviews_done`（复核完成数）/ `false_positives`（复核误报数），未启用 C2 时恒为 0 |
 | VLM 重试 | 块①：`vlm_retries`（瞬态重试次数）/ `vlm_hard_failures`（确定性失败或重试耗尽） |
 | VLM 队列 | 块② C3：`/api/health` 的 `vlm_queue`（`queued/inflight/max_inflight/submitted/dropped/displaced/completed`） |
 
