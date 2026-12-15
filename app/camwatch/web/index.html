@@ -91,6 +91,7 @@
         <div class="hint" id="viewHint"></div>
       </div>
       <div class="row">
+        <span class="tag muted" id="tzTag" title="界面时间显示时区（可在 .env 用 CAMWATCH_TIMEZONE 配置）">…</span>
         <span class="tag" id="modeTag">…</span>
         <button class="btn sm" onclick="reloadAll()">刷新</button>
       </div>
@@ -669,6 +670,8 @@ async function reloadAll() {
   try {
     const h = await api('/api/health');
     S.stub = h.stub;
+    S.timezone = h.timezone || '';
+    $('tzTag').textContent = '时区 ' + (h.timezone || '未知');
     $('modeTag').className = 'tag ' + (h.stub ? 'warn' : 'ok');
     $('modeTag').textContent = h.stub ? '演示模式 (stub)' : '真实模式';
   } catch (e) { $('modeTag').textContent = '后端未就绪'; }

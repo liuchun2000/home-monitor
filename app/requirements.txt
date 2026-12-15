@@ -5,6 +5,7 @@
 fastapi==0.115.6             # 管理 REST API 与静态页面托管
 uvicorn[standard]==0.34.0    # ASGI 服务器（[standard] 含 httptools/uvloop 等加速与热重载依赖）
 pydantic==2.10.4             # 配置与领域模型校验（模型内禁止以下划线开头声明业务字段）
+tzdata==2024.2               # zoneinfo 时区数据兜底（精简 Linux 镜像无系统 tzdata 时用）
 
 # --- 视频与视觉 ---
 opencv-python-headless==4.10.0.84  # 拉流/取帧/JPEG 编码，headless 版无 GUI 依赖，适合服务器

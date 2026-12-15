@@ -1,0 +1,107 @@
+"""统一时区工具：全局可配置时区，默认 Asia/Shanghai。
+
+设计要点：
+- 项目所有"墙上时间"（事件发生时间、created_at/updated_at 等）统一经此生成/
+  转换，存储为带时区偏移的 ISO 8601 字符串（如 ``2026-12-15T10:04:03+08:00``），
+  前端直接截取前 19 位即可按配置时区显示。
+- ``time.monotonic()`` / ``time.time()`` 属于耗时计量与 epoch，与时区无关，不走这里。
+- 全局默认时区取 ``CAMWATCH_TIMEZONE``（未设置即 Asia/Shanghai）；应用启动时由
+  Settings.model_post_init 调用 configure_timezone 固化。无效时区名回退到默认值，
+  不让一条错误配置拖垮启动。
+- 历史数据兼容：旧记录存的是 UTC（``+00:00``），读取时经 to_local_iso 转成当前
+  配置时区再展示，无需数据迁移。
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+from datetime import datetime, timezone as _dt_timezone
+from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_TIMEZONE = "Asia/Shanghai"
+
+# 模块级全局时区：默认是 Asia/Shanghai，configure_timezone 在启动时覆盖。
+# 用 module global 而非 Settings 实例，是因为 models 的 default_factory（now_iso）
+# 无法访问运行时 Settings；与 logging 配置同属进程级全局设定。
+_tz: ZoneInfo = ZoneInfo(DEFAULT_TIMEZONE)
+_tz_name: str = DEFAULT_TIMEZONE
+
+
+def configure_timezone(name: str | None) -> str:
+    """设置全局时区（IANA 名称，如 Asia/Shanghai、UTC、America/New_York）。
+
+    返回实际生效的时区名。空值取 CAMWATCH_TIMEZONE 环境变量，仍为空则用默认；
+    非法名称记录告警并回退默认，保证应用永远有一个可用时区。
+    """
+    global _tz, _tz_name
+    candidate = (name or "").strip() or os.getenv("CAMWATCH_TIMEZONE", "").strip() or DEFAULT_TIMEZONE
+    try:
+        resolved = ZoneInfo(candidate)
+    except (ZoneInfoNotFoundError, ValueError, KeyError):
+        logger.warning("时区 %r 无效，回退到默认时区 %s", candidate, DEFAULT_TIMEZONE)
+        candidate = DEFAULT_TIMEZONE
+        resolved = ZoneInfo(DEFAULT_TIMEZONE)
+    _tz, _tz_name = resolved, candidate
+    return _tz_name
+
+
+def get_timezone() -> ZoneInfo:
+    """返回当前全局时区对象。"""
+    return _tz
+
+
+def get_timezone_name() -> str:
+    """返回当前全局时区名（供 API/自检展示）。"""
+    return _tz_name
+
+
+def now_local() -> datetime:
+    """当前时刻的 aware datetime（配置时区）。"""
+    return datetime.now(_tz)
+
+
+def now_iso() -> str:
+    """当前时刻的 ISO 8601 字符串，带配置时区偏移。
+
+    例：Asia/Shanghai → ``2026-12-15T10:04:03.123456+08:00``。
+    """
+    return now_local().isoformat()
+
+
+def to_local_iso(value: Any) -> Any:
+    """把一个 ISO 8601 字符串转成配置时区的 ISO 字符串；非字符串原样返回。
+
+    - 带偏移的历史 UTC 串（``...+00:00`` / ``...Z``）→ 转成配置时区，时刻不变；
+    - 无时区的朴素串 → 按 UTC 解释后再转换（与旧存储语义一致）；
+    - 解析失败（脏数据）→ 原样返回，不抛异常，避免一条坏数据影响整页展示。
+    对已是配置时区的串是幂等的。
+    """
+    if not isinstance(value, str) or not value:
+        return value
+    text = value.strip()
+    if not text:
+        return value
+    # Python 3.11+ 的 fromisoformat 支持尾随 Z
+    candidate = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+    try:
+        dt = datetime.fromisoformat(candidate)
+    except ValueError:
+        return value
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=_dt_timezone.utc)
+    return dt.astimezone(_tz).isoformat()
+
+
+__all__ = [
+    "DEFAULT_TIMEZONE",
+    "configure_timezone",
+    "get_timezone",
+    "get_timezone_name",
+    "now_local",
+    "now_iso",
+    "to_local_iso",
+]

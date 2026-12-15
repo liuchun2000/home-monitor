@@ -9,11 +9,12 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+from .timeutil import now_iso, to_local_iso  # noqa: F401  now_iso 重新导出，兼容旧 import
 
 
 # --------------------------------------------------------------------------- helpers
@@ -21,8 +22,18 @@ def new_id() -> str:
     return uuid.uuid4().hex[:12]
 
 
-def now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+class _TimeLocalized(BaseModel):
+    """读入模型时把存储的时间字段统一转成配置时区。
+
+    - 新对象由 ``default_factory=now_iso`` 生成，本就是配置时区，validator 幂等；
+    - 从库里读到的历史 UTC 串（``+00:00``）在此转成配置时区后再展示；
+    - ``check_fields=False``：基类字段集合不同，缺失字段由 pydantic 跳过。
+    """
+
+    @field_validator("created_at", "updated_at", "ts", mode="before", check_fields=False)
+    @classmethod
+    def _localize_time_fields(cls, value: Any) -> Any:
+        return to_local_iso(value)
 
 
 DEFAULT_VLM_SCHEMA: dict[str, Any] = {
@@ -60,7 +71,7 @@ class PipelineState(str, Enum):
 
 
 # --------------------------------------------------------------------------- space
-class SpaceBase(BaseModel):
+class SpaceBase(_TimeLocalized):
     name: str
     description: str = ""
 
@@ -72,7 +83,7 @@ class Space(SpaceBase):
 
 
 # --------------------------------------------------------------------------- event rule
-class EventRuleBase(BaseModel):
+class EventRuleBase(_TimeLocalized):
     name: str
     description: str = ""
     enabled: bool = True
@@ -131,7 +142,7 @@ class CameraRule(BaseModel):
     overrides: dict[str, Any] = Field(default_factory=dict)
 
 
-class CameraBase(BaseModel):
+class CameraBase(_TimeLocalized):
     space_id: str
     name: str
     pull_url: str = ""          # 应用拉流地址：mediamtx 的 rtsp://... 或外部流/文件/设备
@@ -149,7 +160,7 @@ class Camera(CameraBase):
 
 
 # --------------------------------------------------------------------------- incident
-class IncidentBase(BaseModel):
+class IncidentBase(_TimeLocalized):
     camera_id: str
     space_id: str = ""
     rule_id: str

@@ -27,6 +27,7 @@ from ..models import (
     SpaceBase,
 )
 from ..streaming.source import VideoStream, resolve_url
+from ..timeutil import get_timezone_name
 from .deps import AppState, get_state
 
 router = APIRouter(prefix="/api")
@@ -93,6 +94,7 @@ def health() -> dict[str, Any]:
         "ok": True,
         "stub": st.stub,
         "version": "0.2.0",
+        "timezone": get_timezone_name(),
         "pose": type(st.pose).__name__ if st.pose else None,
         "face": type(st.face).__name__ if st.face else None,
         # D3/D14：把"声明启用"与"真正可用"分开暴露

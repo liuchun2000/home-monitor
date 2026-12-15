@@ -9,11 +9,10 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .models import Camera, EventRule, Incident, Space, TriggerMode
+from .models import Camera, EventRule, Incident, Space, TriggerMode, now_iso
 
 
 def _dump(obj: Any) -> str:
@@ -153,7 +152,7 @@ class Database:
         with self._lock, self._conn:
             self._conn.execute(
                 "UPDATE cameras SET status=?, updated_at=? WHERE id=?",
-                (status, datetime.now(timezone.utc).isoformat(), camera_id),
+                (status, now_iso(), camera_id),
             )
 
     # ---------------------------------------------------------------- rules

@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import Any
 
 from pydantic import BaseModel, Field
+
+from .timeutil import configure_timezone
 
 
 def _load_dotenv(path: str | os.PathLike[str]) -> None:
@@ -25,6 +28,10 @@ def _load_dotenv(path: str | os.PathLike[str]) -> None:
 
 
 class Settings(BaseModel):
+    # 时区：所有墙上时间（事件发生时间、created_at/updated_at 等）按此时区显示，
+    # 存储为带偏移的 ISO 8601。默认 Asia/Shanghai，可用 CAMWATCH_TIMEZONE 覆盖。
+    timezone: str = Field(default_factory=lambda: os.getenv("CAMWATCH_TIMEZONE", "Asia/Shanghai"))
+
     # 存储
     db_path: str = Field(default_factory=lambda: os.getenv("CAMWATCH_DB", "data/camwatch.db"))
     evidence_dir: str = Field(default_factory=lambda: os.getenv("CAMWATCH_EVIDENCE_DIR", "data/evidence"))
@@ -162,6 +169,10 @@ class Settings(BaseModel):
     port: int = Field(default_factory=lambda: int(os.getenv("CAMWATCH_PORT", "8080")))
     auto_start: bool = Field(default_factory=lambda: os.getenv("CAMWATCH_AUTO_START", "1") == "1")
     log_level: str = Field(default_factory=lambda: os.getenv("CAMWATCH_LOG_LEVEL", "INFO"))
+
+    def model_post_init(self, __context: Any) -> None:
+        """Settings 一构造就固化全局时区，避免 only-load 路径遗漏（测试直接实例化也要生效）。"""
+        configure_timezone(self.timezone)
 
     @classmethod
     def load(cls, env_file: str | os.PathLike[str] | None = None) -> "Settings":

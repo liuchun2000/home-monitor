@@ -17,6 +17,7 @@ import threading
 from typing import Any, Protocol, runtime_checkable
 
 from .models import Incident
+from .timeutil import get_timezone_name
 
 logger = logging.getLogger(__name__)
 
@@ -119,7 +120,10 @@ class MqttNotifier:
     @staticmethod
     def payload(incident: Incident) -> str:
         data = incident.model_dump()
+        # ts 在 Incident 生成/读入时已按配置时区规范化（带 +08:00 等偏移），
+        # 同时把时区名一并推送，消费方无需猜测偏移含义。
         data["ts"] = incident.ts
+        data["timezone"] = get_timezone_name()
         return json.dumps(data, ensure_ascii=False)
 
     def topic(self, incident: Incident) -> str:
