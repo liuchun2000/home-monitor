@@ -75,6 +75,32 @@ def _touch(model: Any) -> Any:
     return model
 
 
+def _decode_upload_image(buf: bytes) -> Any:
+    """把上传图片字节解成 OpenCV BGR ndarray（insightface/整条管道都用 BGR）。
+
+    OpenCV 官方 wheel 不含 libheif，iPhone 拍的 HEIC/HEIF 会解成 None；
+    这里用 Pillow + pillow-heif 兜底，再转成 BGR。两者都失败才返回 None。
+    """
+    import cv2
+    import numpy as np
+
+    img = cv2.imdecode(np.frombuffer(buf, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if img is not None:
+        return img
+    try:
+        import io
+
+        import pillow_heif
+        from PIL import Image
+
+        pillow_heif.register_heif_opener()
+        with Image.open(io.BytesIO(buf)) as im:
+            rgb = im.convert("RGB")
+        return cv2.cvtColor(np.asarray(rgb), cv2.COLOR_RGB2BGR)
+    except Exception:  # noqa: BLE001 - 依赖缺失或格式不支持都按解码失败处理
+        return None
+
+
 def _merge(base: BaseModel, patch: dict[str, Any]) -> dict[str, Any]:
     """PUT 语义：只覆盖请求里出现的字段，其余保持原值。"""
     data = base.model_dump()
@@ -403,21 +429,26 @@ def list_faces() -> dict[str, Any]:
 @router.post("/faces")
 def add_face(payload: FaceAddIn) -> dict[str, Any]:
     st = get_state()
-    if st.stub or st.face is None:
-        raise HTTPException(400, "演示模式或未启用人脸比对，无法录入家人")
+    if st.stub:
+        raise HTTPException(400, "演示模式不支持录入家人，请切换到真实模式后重试")
+    if st.face is None:
+        err = st.component_errors.get("face", "")
+        if err:
+            raise HTTPException(
+                400,
+                f"人脸比对组件不可用（{err}），请安装 insightface/onnxruntime 后重启应用",
+            )
+        raise HTTPException(400, "未启用人脸比对（CAMWATCH_FACE_ENABLED=0），无法录入家人")
     try:
         import base64
         import binascii
-
-        import cv2
-        import numpy as np
 
         raw = payload.image_b64.split(",", 1)[-1]   # 兼容 data:image/jpeg;base64, 前缀
         try:
             buf = base64.b64decode(raw, validate=False)
         except (binascii.Error, ValueError) as exc:
             raise HTTPException(400, f"图片 base64 解析失败: {exc}") from exc
-        img = cv2.imdecode(np.frombuffer(buf, dtype=np.uint8), cv2.IMREAD_COLOR)
+        img = _decode_upload_image(buf)
     except HTTPException:
         raise
     except Exception as exc:  # noqa: BLE001

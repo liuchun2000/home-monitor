@@ -25,6 +25,13 @@ paho-mqtt==2.1.0             # MQTT 客户端，on_incident 回调把事件发�
 # insightface==0.7.3
 # onnxruntime==1.20.1
 
+# --- 可选：iPhone HEIC/HEIF 家人照片上传 ---
+# OpenCV 官方 wheel 不含 libheif，HEIC 会解成 None（报"不是有效图片"）。
+# 装了 pillow-heif 后后端用 Pillow 兜底解码 HEIC，再转 BGR 交给 insightface。
+# 不装则 JPEG/PNG 上传不受影响，仅 HEIC 无法录入。
+# pillow-heif==1.9.0
+pillow-heif==1.9.0
+
 # 说明：
 #  - 不需要 MQTT broker；本应用通过 HTTP API + SQLite 自洽运行，事件落库后可在界面查看。
 #  - 若要接 Home Assistant / MQTT，可在 on_incident 回调里扩展（api/deps.py 的 Supervisor 注入点）。
