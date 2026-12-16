@@ -61,6 +61,16 @@ class Settings(BaseModel):
     pose_fall_threshold: float = Field(
         default_factory=lambda: float(os.getenv("CAMWATCH_POSE_FALL_THRESHOLD", "0.6"))
     )
+    # 姿态误报防护：assess_pose 在肩/髋关键点不可见时会丢掉 0.50 的躯干夹角权重，
+    # 分数退化成"只看 person 框"，站得靠下 + 框偏宽就可能 >= 阈值而白调一次 VLM。
+    # 要求躯干角度可算 + 至少 N 个有效关键点，才把该帧计入"疑似倒地"候选。
+    # 0/关闭可退回旧行为（用 CAMWATCH_POSE_REQUIRE_ANGLE=0 + CAMWATCH_POSE_MIN_KEYPOINTS=0）。
+    pose_require_angle: bool = Field(
+        default_factory=lambda: os.getenv("CAMWATCH_POSE_REQUIRE_ANGLE", "1") == "1"
+    )
+    pose_min_keypoints: int = Field(
+        default_factory=lambda: int(os.getenv("CAMWATCH_POSE_MIN_KEYPOINTS", "4"))
+    )
 
     # 人脸比对（陌生人初筛）：家人照片放目录，按姓名分子目录
     face_enabled: bool = Field(default_factory=lambda: os.getenv("CAMWATCH_FACE_ENABLED", "1") == "1")
@@ -89,6 +99,19 @@ class Settings(BaseModel):
     )  # 1=关闭投票（旧行为）
     face_vote_window_s: float = Field(
         default_factory=lambda: float(os.getenv("CAMWATCH_FACE_VOTE_WINDOW_S", "8.0"))
+    )
+    # 是否允许人脸门控脱离通用 YOLO person 框独立运行（P3）：人远/背对/倒地导致
+    # YOLO 漏检 person 时，仍可在全图直接检出人脸。代价是画面无人时也会每
+    # idle_interval_s 跑一次全图 insightface 检测。设 0 可省掉这部分 CPU，
+    # 但会恢复"YOLO 漏检 person → 陌生人规则完全失效"的旧风险。
+    face_independent: bool = Field(
+        default_factory=lambda: os.getenv("CAMWATCH_FACE_INDEPENDENT", "1") == "1"
+    )
+    # 画面无人（YOLO 未检出 person 且人脸检测 0 张脸）时是否打印提示日志。
+    # 默认 0=静默：这类日志每巡检点一条，会把 camwatch.log 刷满且与事实不符
+    # （旧文案还写成"识别到人"）。设 1 可临时打开用于排查人脸检测为何不出脸。
+    face_no_face_log: bool = Field(
+        default_factory=lambda: os.getenv("CAMWATCH_FACE_NO_FACE_LOG", "0") == "1"
     )
 
     # VLM (OpenAI 兼容)

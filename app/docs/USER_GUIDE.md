@@ -449,6 +449,8 @@ python -m camwatch.cli --port 8080                    # 正式启动（默认只
 
 - `assess_pose()` 用 COCO-17 关键点算 0～1 的 `score`：躯干角(0.50) + 框宽高比(0.30) + 髋部高度(0.20)；缺关键点时按剩余项归一，区分"看不清"与"没倒地"。
 - `score ≥ pose_fall_threshold` **且**连续 `pose_confirm_s` 秒都判倒地才放行。
+- **误报防护**：肩/髋关键点不足时夹角项会被丢掉，分数退化成"只看 person 框"，站得靠下 + 框偏宽也可能凑够阈值。默认要求`躯干角度可算`且`有效关键点 ≥ 4`（`CAMWATCH_POSE_REQUIRE_ANGLE` / `CAMWATCH_POSE_MIN_KEYPOINTS`）才把该帧计入候选；两项关闭可退回旧行为。
+- **可追溯**：门控放行会打印`姿态门控放行`（含 score/躯干角/宽高比/髋高/关键点/持续时长），`VLM 最终判定`末尾附`姿态门控依据=…`，事后可从日志回答"为什么这轮调了 VLM"。
 
 | 参数 | 规则默认值 | 说明 |
 |---|---:|---|
@@ -611,6 +613,8 @@ curl -s localhost:8080/api/faces | python3 -m json.tool
 | `CAMWATCH_POSE_CONF` | `0.35` | 姿态检测置信度（倒地框置信度低，别高于 0.4） |
 | `CAMWATCH_POSE_DEVICE` | 空（跟随 YOLO device） | 姿态推理设备 |
 | `CAMWATCH_POSE_FALL_THRESHOLD` | `0.6` | 姿态倒地分阈值（全局默认，规则级优先） |
+| `CAMWATCH_POSE_REQUIRE_ANGLE` | `1` | 姿态误报防护：躯干角度算不出时不采信该帧；=0 关闭 |
+| `CAMWATCH_POSE_MIN_KEYPOINTS` | `4` | 姿态误报防护：有效关键点下限；=0 关闭 |
 | `CAMWATCH_FACE_ENABLED` | `1` | 人脸比对总开关 |
 | `CAMWATCH_FACE_DIR` | `data/known_faces` | 家人库根目录 |
 | `CAMWATCH_FACE_THRESHOLD` | `0.45` | 人脸相似度阈值（规则级优先） |
@@ -618,6 +622,8 @@ curl -s localhost:8080/api/faces | python3 -m json.tool
 | `CAMWATCH_FACE_DET_SIZE` | `640` | 人脸检测尺寸 |
 | `CAMWATCH_FACE_MIN_PX` | `48` | 小于该像素边长的人脸不参与比对（可调低） |
 | `CAMWATCH_FACE_DET_THRESHOLD` | `0.5` | 检测置信度下限 |
+| `CAMWATCH_FACE_INDEPENDENT` | `1` | 人脸初筛脱离 YOLO person 框独立跑（P3 兜底）；=0 省 CPU 但恢复漏检风险 |
+| `CAMWATCH_FACE_NO_FACE_LOG` | `0` | 画面无人时是否打印无人脸提示（DEBUG 级）；默认静默 |
 | `CAMWATCH_ROI_MIN_SIDE` | `256` | 人框 ROI 放大目标边长 |
 | `CAMWATCH_ROI_MAX_SCALE` | `4.0` | 人框 ROI 最大放大倍数 |
 | `CAMWATCH_ROI_FACE_BOOST` | `1` | 远景小脸二次放大开关，默认开；=0 回退旧行为 |

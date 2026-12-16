@@ -37,17 +37,18 @@ from camwatch.vision.vlm import StubVlm                    # noqa: E402
 passed: list[str] = []
 
 
-def make_env():
+def make_env(**settings_kw):
     tmp = Path(tempfile.mkdtemp(prefix="camwatch-p1-"))
-    settings = Settings(db_path=str(tmp / "t.db"), evidence_dir=str(tmp / "ev"))
+    settings = Settings(db_path=str(tmp / "t.db"), evidence_dir=str(tmp / "ev"), **settings_kw)
     db = Database(settings.db_path)
     space = Space(name="客厅")
     db.save_space(space)
     return settings, db, space
 
 
-def run_worker(rule: EventRule, *, pose=None, face=None, seconds: float = 2.0, detector=None):
-    settings, db, space = make_env()
+def run_worker(rule: EventRule, *, pose=None, face=None, seconds: float = 2.0,
+               detector=None, settings_kw=None):
+    settings, db, space = make_env(**(settings_kw or {}))
     cam = Camera(name="cam", space_id=space.id, rules=[CameraRule(rule_id=rule.id)])
     detector = detector or StubDetector([["person"]])
     vlm = StubVlm([{"is_event": True, "confidence": 0.9, "reason": "P1 自测命中"}])
@@ -207,6 +208,42 @@ def test_face_empty_gallery_stranger_off():
     passed.append("家人库空 + 开关关闭 → 跳过不告警（保留旧保守行为）")
 
 
+# --------------------------------------------------------------------------- 10. 姿态误报防护
+def test_pose_rejects_unreliable_keypoints():
+    """高分但"躯干角度不可用 / 关键点不足"的帧不能放行到 VLM。
+
+    现场复现：肩髋关键点不可见时 assess_pose 丢掉 0.50 夹角权重后归一化，
+    分数退化成只看 person 框；站立且框偏宽的人也能凑到 0.6 以上白调一次 VLM。
+    """
+    rule = fast_rule("fall", use_pose=True, pose_confirm_s=0.05)
+    pose = StubPoseEstimator([{
+        "is_fall": True, "score": 0.95, "angle_deg": None, "keypoints_ok": 2,
+    }])
+    st, db, vlm, detector = run_worker(rule, pose=pose, seconds=1.2)
+
+    assert st.incidents == 0, "证据不足的疑似倒地帧不该产生事件"
+    assert vlm.calls == 0, f"证据不足时不该调用 VLM，实际 {vlm.calls} 次"
+    assert pose.calls >= 3, "应继续用姿态观察，而不是直接放行"
+    db.close()
+    passed.append("姿态误报防护（角度不可用/关键点不足的高分帧被剔除，VLM 0 次）")
+
+
+def test_pose_guard_can_be_disabled():
+    """两个开关都关掉时退回旧行为，保证防护可回滚。"""
+    rule = fast_rule("fall", use_pose=True, pose_confirm_s=0.05)
+    pose = StubPoseEstimator([{
+        "is_fall": True, "score": 0.95, "angle_deg": None, "keypoints_ok": 2,
+    }])
+    st, db, vlm, detector = run_worker(
+        rule, pose=pose, seconds=2.5,
+        settings_kw={"pose_require_angle": False, "pose_min_keypoints": 0},
+    )
+
+    assert st.incidents >= 1, "关闭防护后旧行为应能放行并产生事件"
+    db.close()
+    passed.append("姿态防护可回滚（两项关闭后恢复旧行为）")
+
+
 if __name__ == "__main__":
     test_assess_pose_geometry()
     test_pose_requires_sustained()
@@ -217,4 +254,6 @@ if __name__ == "__main__":
     test_gate_missing_falls_back()
     test_face_empty_gallery_stranger_on()
     test_face_empty_gallery_stranger_off()
+    test_pose_rejects_unreliable_keypoints()
+    test_pose_guard_can_be_disabled()
     print("PASS:", " / ".join(passed))

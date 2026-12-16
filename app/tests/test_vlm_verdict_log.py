@@ -9,6 +9,8 @@
   2. VLM 客户端 analyze：命中与未命中都打印“VLM 判定结果”日志，含 reason/description/raw
   3. sampler _finish_vlm：通过门控后的 VLM 未命中也打印“VLM 最终判定”日志，
      且带人脸初筛匹配到的家人姓名
+  4. 姿态门控放行时打印“姿态门控放行”，最终判定日志附姿态门控依据（可追溯为何调 VLM）
+  5. 画面无人时人脸门控静默；face_independent 关闭后不跑全图人脸检测
 """
 
 from __future__ import annotations
@@ -29,6 +31,7 @@ from camwatch.pipeline.sampler import CameraWorker  # noqa: E402
 from camwatch.streaming.synthetic import SyntheticStream  # noqa: E402
 from camwatch.vision.detector import StubDetector  # noqa: E402
 from camwatch.vision.face import FaceAssessment, StubFaceRecognizer  # noqa: E402
+from camwatch.vision.pose import StubPoseEstimator  # noqa: E402
 from camwatch.vision.vlm import (  # noqa: E402
     StubVlm, VlmClient, VlmVerdict, _extract_json, _find_verdict_object,
 )
@@ -163,8 +166,121 @@ def test_sampler_logs_missed_with_face_match():
     passed.append("sampler：人脸放行 + VLM 未命中也打印最终判定日志，含匹配家人与 reason")
 
 
+def test_pose_gate_logs_and_final_verdict_carry_pose():
+    """姿态放行日志 + 最终判定日志都要能回答"为什么这轮调了 VLM"。"""
+    cap = _Capture()
+    old_level = sampler_logger.level
+    sampler_logger.setLevel(logging.INFO)
+    sampler_logger.addHandler(cap)
+    try:
+        tmp = Path(tempfile.mkdtemp(prefix="camwatch-plog-"))
+        settings = Settings(db_path=str(tmp / "t.db"), evidence_dir=str(tmp / "ev"))
+        db = Database(settings.db_path)
+        space = Space(name="客厅")
+        db.save_space(space)
+        rule = EventRule(
+            id="fall", name="摔倒", trigger_classes=["person"],
+            object_min_confidence=0.3, idle_interval_s=0.02, active_interval_s=0.01,
+            pre_buffer_s=0.0, window_s=0.05, vlm_max_frames=3, cooldown_s=0.0,
+            confidence_threshold=0.5, save_evidence=False,
+            use_pose=True, pose_confirm_s=0.05, pose_fall_threshold=0.6,
+        )
+        cam = Camera(name="cam", space_id=space.id, rules=[CameraRule(rule_id=rule.id)])
+        pose = StubPoseEstimator([{"is_fall": True, "score": 0.9}])
+        vlm = StubVlm([{"is_event": False, "confidence": 0.1, "reason": "画面中人物始终站立"}])
+        w = CameraWorker(
+            cam, [rule], settings, db, StubDetector([["person"]]), vlm,
+            stream_factory=lambda: SyntheticStream(fps=60), pose=pose,
+        )
+        w.start()
+        deadline = time.time() + 2.0
+        while time.time() < deadline and not any("VLM 最终判定" in ln for ln in cap.lines):
+            time.sleep(0.02)
+        w.stop()
+        db.close()
+        hits = [ln for ln in cap.lines if "VLM 最终判定" in ln]
+        assert hits, "门控放行后没有打印 VLM 最终判定日志"
+        assert "姿态门控依据=score=" in hits[0], hits[0]
+        assert "有效关键点=" in hits[0] and "持续=" in hits[0], hits[0]
+        assert any("姿态门控放行" in ln and "score=0.90" in ln for ln in cap.lines), cap.lines
+    finally:
+        sampler_logger.removeHandler(cap)
+        sampler_logger.setLevel(old_level)
+    passed.append("姿态门控：放行日志与最终判定日志都带姿态依据")
+
+
+def _no_face_scenario(*, detector_script, face_independent=True, no_face_log=False):
+    """跑一小段 stranger 规则，返回 (人脸检测调用数, 捕获到的日志行)。"""
+    cap = _Capture()
+    old_level = sampler_logger.level
+    sampler_logger.setLevel(logging.DEBUG)  # 连 DEBUG 也捕获，便于验证开关
+    sampler_logger.addHandler(cap)
+    try:
+        tmp = Path(tempfile.mkdtemp(prefix="camwatch-noface-"))
+        settings = Settings(
+            db_path=str(tmp / "t.db"), evidence_dir=str(tmp / "ev"),
+            face_independent=face_independent, face_no_face_log=no_face_log,
+        )
+        db = Database(settings.db_path)
+        space = Space(name="客厅")
+        db.save_space(space)
+        rule = EventRule(
+            id="stranger", name="陌生人", trigger_classes=["person"],
+            object_min_confidence=0.3, idle_interval_s=0.02, active_interval_s=0.01,
+            pre_buffer_s=0.0, window_s=0.05, vlm_max_frames=3, cooldown_s=0.0,
+            confidence_threshold=0.5, save_evidence=False,
+            use_face=True, face_threshold=0.45,
+        )
+        cam = Camera(name="cam", space_id=space.id, rules=[CameraRule(rule_id=rule.id)])
+        face = StubFaceRecognizer([{"faces": 0, "similarity": 0.0}])
+        vlm = StubVlm([{"is_event": True, "confidence": 0.9, "reason": "x"}])
+        w = CameraWorker(
+            cam, [rule], settings, db, StubDetector(detector_script), vlm,
+            stream_factory=lambda: SyntheticStream(fps=60), face=face,
+        )
+        w.start()
+        time.sleep(0.4)
+        w.stop()
+        db.close()
+        return face.calls, list(cap.lines)
+    finally:
+        sampler_logger.removeHandler(cap)
+        sampler_logger.setLevel(old_level)
+
+
+def test_no_face_quiet_when_frame_empty():
+    """画面无人（YOLO 无 person + 人脸 0 张）默认完全静默，但仍保留 P3 全图兜底。"""
+    calls, lines = _no_face_scenario(detector_script=[[]])
+    assert calls >= 2, "默认仍应每巡检点跑一次全图人脸检测（P3 兜底）"
+    assert not any("未检出人脸" in ln or "未检出可用人脸" in ln for ln in lines), lines
+    passed.append("画面无人：不打印任何无人脸日志（默认静默，兜底仍保留）")
+
+
+def test_no_face_log_switch_and_person_hint():
+    """打开开关可见 DEBUG；YOLO 真检出 person 时才是准确的诊断 INFO。"""
+    calls, lines = _no_face_scenario(detector_script=[[]], no_face_log=True)
+    assert any("未检出人脸，跳过人脸比对" in ln for ln in lines), lines
+
+    calls2, lines2 = _no_face_scenario(detector_script=[["person"]])
+    assert any("YOLO 检出 person 但未检出可用人脸" in ln for ln in lines2), lines2
+    assert not any("识别到人但未检出可用人脸" in ln for ln in lines2), "旧误导文案不应再出现"
+    passed.append("无人脸日志：开关可控，且只在 YOLO 真检出 person 时打印准确措辞")
+
+
+def test_face_independent_off_skips_detection():
+    """关闭 P3 兜底后，画面无人时整轮跳过，连全图人脸检测都不跑。"""
+    calls, lines = _no_face_scenario(detector_script=[[]], face_independent=False)
+    assert calls == 0, f"关闭兜底后不该跑人脸检测，实际 {calls} 次"
+    assert not any("未检出人脸" in ln for ln in lines), lines
+    passed.append("face_independent=0：画面无人时不跑检测、不打印")
+
+
 if __name__ == "__main__":
     test_json_parse()
     test_client_logs_both_paths()
     test_sampler_logs_missed_with_face_match()
+    test_pose_gate_logs_and_final_verdict_carry_pose()
+    test_no_face_quiet_when_frame_empty()
+    test_no_face_log_switch_and_person_hint()
+    test_face_independent_off_skips_detection()
     print("PASS:", " / ".join(passed))

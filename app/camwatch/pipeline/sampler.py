@@ -593,7 +593,11 @@ class CameraWorker:
         pose_independent = rule.use_pose and self.pose is not None
         # P3：人脸初筛同样不依赖通用 YOLO person 框。insightface 自带人脸检测，
         # 人远/背对/倒地导致 YOLO 漏检 person 时，仍可在全图直接检出人脸。
-        face_independent = rule.use_face and self.face is not None
+        # CAMWATCH_FACE_INDEPENDENT=0 可关掉这层兜底，画面无人时省掉全图检测。
+        face_independent = (
+            rule.use_face and self.face is not None
+            and bool(getattr(self.settings, "face_independent", True))
+        )
         if not hits and not pose_independent and not face_independent:
             rt.pose_since = 0.0
             rt.pose_hits = 0
@@ -720,6 +724,23 @@ class CameraWorker:
             self._update_status(error=f"姿态估计失败: {exc}")
             return None
 
+    def _pose_reliable(self, a: Any) -> tuple[bool, str]:
+        """姿态证据可靠性：挡住"关键点不足时分数退化成只看 person 框"的误报。
+
+        ``assess_pose`` 在肩/髋中点算不出躯干夹角时会丢掉 0.50 的夹角权重并
+        按剩余权重归一化，此时仅靠 aspect(0.30) + hip_rel(0.20) 也能凑到阈值
+        以上；而 hip_rel 在髋部不可见时以 person 框下缘 ``y2/height`` 兜底，
+        站得靠画面下缘 + 框偏宽的人恰好得分很高（2026-12-16 现场复现）。
+        这里要求"躯干角度可算"且"有效关键点数达标"，才允许该帧参与累计。
+        """
+        if getattr(self.settings, "pose_require_angle", True) and getattr(a, "angle_deg", None) is None:
+            return False, "躯干角度不可用（肩/髋关键点不足）"
+        need = int(getattr(self.settings, "pose_min_keypoints", 0))
+        ok = int(getattr(a, "keypoints_ok", 0) or 0)
+        if need > 0 and ok < need:
+            return False, f"有效关键点 {ok}<{need}"
+        return True, ""
+
     def _pose_gate(
         self, rt: RuleRuntime, ts: float, frame: Any, hits: list[Any]
     ) -> tuple[bool, str]:
@@ -735,7 +756,8 @@ class CameraWorker:
             return True, ""
 
         threshold = rule.pose_fall_threshold
-        candidates = [a for a in assessments if a.score >= threshold]
+        raw_candidates = [a for a in assessments if a.score >= threshold]
+        candidates = [a for a in raw_candidates if self._pose_reliable(a)[0]]
         if not assessments:
             rt.pose_since = 0.0
             rt.pose_hits = 0
@@ -743,8 +765,14 @@ class CameraWorker:
         if not candidates:
             rt.pose_since = 0.0
             rt.pose_hits = 0
-            best_reason = max(assessments, key=lambda a: a.score).reason
-            return False, f"检出 person，姿态未倒地（{best_reason}，阈值 {threshold:.2f}）"
+            best = max(assessments, key=lambda a: a.score)
+            if raw_candidates:
+                why = self._pose_reliable(max(raw_candidates, key=lambda a: a.score))[1]
+                note = f"姿态证据不足，忽略疑似倒地帧（{why}；最高分 {best.score:.2f}）"
+            else:
+                note = f"检出 person，姿态未倒地（{best.reason}，阈值 {threshold:.2f}）"
+            logger.debug("摄像头 %s 规则 %s：%s", self.camera.name, rule.name, note)
+            return False, note
 
         best = max(candidates, key=lambda a: a.score)
         if rt.pose_since == 0.0:
@@ -754,9 +782,9 @@ class CameraWorker:
             rt.pose_hits += 1
         held = ts - rt.pose_since
         if held + 1e-9 < rule.pose_confirm_s:
-            return False, (
-                f"姿态疑似倒地，持续确认 {held:.1f}/{rule.pose_confirm_s:.1f}s（{best.reason}）"
-            )
+            note = f"姿态疑似倒地，持续确认 {held:.1f}/{rule.pose_confirm_s:.1f}s（{best.reason}）"
+            logger.debug("摄像头 %s 规则 %s：%s", self.camera.name, rule.name, note)
+            return False, note
 
         rt.gate_notes["pose"] = {
             **best.as_dict(),
@@ -765,7 +793,19 @@ class CameraWorker:
             "frames": rt.pose_hits,
             "persons": len(assessments),
             "fall_candidates": len(candidates),
+            "rejected_unreliable": len(raw_candidates) - len(candidates),
+            "pose_require_angle": bool(getattr(self.settings, "pose_require_angle", True)),
+            "pose_min_keypoints": int(getattr(self.settings, "pose_min_keypoints", 0)),
         }
+        # 门控放行是"为什么会调 VLM"的唯一线索，必须落日志文件（此前只在 /api/status 内存里）
+        logger.info(
+            "姿态门控放行 camera=%s rule=%s: score=%.2f，躯干=%s°，宽高比=%.2f，髋高=%.2f，"
+            "有效关键点=%d，持续=%.1fs/%d帧（%d人/%d疑似，剔除证据不足%d）→ 加密采样并送 VLM 复核",
+            self.camera.name, rule.name, best.score,
+            "N/A" if best.angle_deg is None else f"{best.angle_deg:.0f}",
+            best.aspect, best.hip_rel, best.keypoints_ok, held, rt.pose_hits,
+            len(assessments), len(candidates), len(raw_candidates) - len(candidates),
+        )
         # D2：放行后清零，下一次巡检必须重新累计"持续倒地"，不能一劳永逸
         rt.pose_since = 0.0
         rt.pose_hits = 0
@@ -809,9 +849,20 @@ class CameraWorker:
             return True, ""
 
         if fa.faces == 0:
-            logger.info("摄像头 %s 规则 %s：识别到人但未检出可用人脸，跳过人脸比对（背对/低头/过远）",
-                        self.camera.name, rule.name)
-            return False, "检出 person，但未检出人脸，跳过（背对/低头时不误报）"
+            # fa.faces=0 表示 insightface 全图一张脸都没检出，不等于"YOLO 识别到人"。
+            # YOLO 未检出 person + 人脸 0 张 = 画面无人：默认完全静默，别把日志刷满；
+            # YOLO 检出 person 却没有可用脸 = 背对/低头/过远：保留一条诊断 INFO。
+            if hits:
+                logger.info(
+                    "摄像头 %s 规则 %s：YOLO 检出 person 但未检出可用人脸，"
+                    "跳过人脸比对（背对/低头/过远）：%s",
+                    self.camera.name, rule.name, fa.reason,
+                )
+                return False, "检出 person，但未检出人脸，跳过（背对/低头时不误报）"
+            note = f"未检出人脸，跳过人脸比对：{fa.reason}"
+            if getattr(self.settings, "face_no_face_log", False):
+                logger.debug("摄像头 %s 规则 %s：%s", self.camera.name, rule.name, note)
+            return False, note
         if getattr(fa, "gallery_size", 1) == 0:
             # 家人库为空：由开关决定"见到人就当陌生人"还是沿用旧的库空跳过。
             # 默认 face_empty_as_stranger=True，库空且检出人脸即放行触发；
@@ -1126,17 +1177,31 @@ class CameraWorker:
             "一致" if face_stranger == verdict.is_event else "不一致"
         ) if face_note else "无人脸门控"
         rt.gate_notes["_face_vlm_agreement"] = agreement
+        # 姿态门控的判定依据此前只在 /api/status 内存态里，事后无法从日志回答
+        # "为什么这轮要调 VLM"。这里把分数/角度/持续时长一并落到最终判定日志。
+        pose_note = rt.gate_notes.get("pose") or {}
+        pose_text = ""
+        if pose_note:
+            angle = pose_note.get("angle_deg")
+            angle_text = "N/A" if angle is None else f"{float(angle):.0f}"
+            pose_text = (
+                f"；姿态门控依据=score={pose_note.get('score')}，躯干={angle_text}°，"
+                f"宽高比={pose_note.get('aspect')}，髋高={pose_note.get('hip_rel')}，"
+                f"有效关键点={pose_note.get('keypoints_ok')}，"
+                f"持续={pose_note.get('held_s')}s/{pose_note.get('frames')}帧，"
+                f"剔除证据不足={pose_note.get('rejected_unreliable', 0)}"
+            )
         logger.info(
             "VLM 最终判定 camera=%s rule=%s: %s（conf=%.2f，阈值 %.2f，耗时 %.1fs"
             "[排队 %.1fs / 推理 %.1fs]，%d 帧）；"
-            "人脸初筛命中=%s%s，逐脸匹配家人=%s；人脸与VLM结论=%s；参与的门控=%s；reason=%s",
+            "人脸初筛命中=%s%s，逐脸匹配家人=%s；人脸与VLM结论=%s；参与的门控=%s；reason=%s%s",
             self.camera.name, rule.name,
             "命中→生成事件" if verdict.is_event else "未命中→不生成事件",
             verdict.confidence, rule.confidence_threshold, rt.vlm_elapsed_s,
             rt.vlm_queue_wait_s, rt.vlm_inference_s,
             verdict.frames_used or len(rt.window),
             face_note.get("known", "N/A"), sim_text, matched_names, agreement, gates,
-            verdict.reason or "(空)",
+            verdict.reason or "(空)", pose_text,
         )
         if rt.candidate_incident_id:
             # C2：先发的候选事件按 VLM 复核结果更新，不再新建事件（避免重复告警）。
