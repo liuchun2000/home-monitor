@@ -65,6 +65,11 @@ VLM_MAX_FRAMES_MIN, VLM_MAX_FRAMES_MAX = 1, 32
 COOLDOWN_MIN_S, COOLDOWN_MAX_S = 0.0, 86400.0
 POSE_CONFIRM_MIN_S, POSE_CONFIRM_MAX_S = 0.0, 60.0
 CONFIDENCE_MIN, CONFIDENCE_MAX = 0.0, 1.0
+# 每路摄像头独立的 RTSP 连接寿命：0 = 关闭周期重建（一直用同一条连接），
+# 正数 = 到期在巡检期主动重建以清除累积解码错误。默认与历史全局默认值一致（180s），
+# 这样库里没有该字段的老摄像头读出来就是 180s，行为不变。
+STREAM_MAX_AGE_MIN_S, STREAM_MAX_AGE_MAX_S = 0.0, 86400.0
+STREAM_MAX_AGE_DEFAULT_S = 180.0
 
 
 # --------------------------------------------------------------------------- enums
@@ -281,6 +286,12 @@ class CameraBase(_TimeLocalized):
     ingest_path: str = ""       # 推流路径提示，如 cam1（摄像头应推到 mediamtx/<ingest_path>）
     source_type: str = "mediamtx"  # mediamtx / direct / file / device（仅用于界面提示）
     enabled: bool = True
+    # 单路流的最大连接寿命（秒）：到期限在巡检期主动重建，清除累积解码错误。
+    # 默认 180s（与历史全局值一致，老摄像头行为不变）；0 = 关闭周期重建，一直沿用同一条连接。
+    # 每路视频质量不同，按摄像头独立配置；上限 1 天防误填。
+    stream_max_age_s: float = Field(
+        default=STREAM_MAX_AGE_DEFAULT_S, ge=STREAM_MAX_AGE_MIN_S, le=STREAM_MAX_AGE_MAX_S
+    )
     rules: list[CameraRule] = Field(default_factory=list)
 
 

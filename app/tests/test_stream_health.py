@@ -222,8 +222,8 @@ def test_s5_flush_on_first_read_after_reconnect() -> None:
 
 
 # --------------------------------------------------------------------------- worker 侧
-def test_s6_sampler_uses_settings_and_guards_trigger() -> None:
-    """worker 要把配置传给流，且触发期不许重建（否则 VLM 窗口残缺）。"""
+def test_s6_sampler_uses_camera_max_age_and_guards_trigger() -> None:
+    """连接寿命按摄像头配置优先于全局；老摄像头默认 180s；触发期不许重建。"""
     import tempfile
 
     from camwatch.db import Database
@@ -246,24 +246,43 @@ def test_s6_sampler_uses_settings_and_guards_trigger() -> None:
         id="fall", name="摔倒", trigger_classes=["person"], idle_interval_s=0.05,
         active_interval_s=0.02, window_s=0.2, pre_buffer_s=0.0, save_evidence=False,
     )
-    cam = Camera(name="cam", space_id=space.id, rules=[CameraRule(rule_id=rule.id)])
-    db.save_camera(cam)
-    worker = CameraWorker(
-        cam, [rule], settings, db, StubDetector([["person"]]),
-        StubVlm([{"is_event": False, "confidence": 0.1, "reason": "ok"}]),
-        stream_factory=lambda: SyntheticStream(fps=40),
+
+    def make_worker(cam: Camera) -> CameraWorker:
+        return CameraWorker(
+            cam, [rule], settings, db, StubDetector([["person"]]),
+            StubVlm([{"is_event": False, "confidence": 0.1, "reason": "ok"}]),
+            stream_factory=lambda: SyntheticStream(fps=40),
+        )
+
+    # 老摄像头（未设 stream_max_age_s）：模型默认 180s，行为与历史一致，不跟全局 123
+    old_cam = Camera(name="old", space_id=space.id, rules=[CameraRule(rule_id=rule.id)])
+    assert old_cam.stream_max_age_s == 180.0, old_cam.stream_max_age_s
+    old_worker = make_worker(old_cam)
+    assert old_worker._stream.max_age_s == 180.0, old_worker._stream.max_age_s
+
+    # 摄像头显式设值：优先于全局 settings（77 覆盖 123）
+    cam = Camera(
+        name="cam", space_id=space.id, stream_max_age_s=77.0,
+        rules=[CameraRule(rule_id=rule.id)],
     )
+    db.save_camera(cam)
+    worker = make_worker(cam)
     # 假流允许赋值，配置应被透传
-    assert worker._stream.max_age_s == 123.0, worker._stream.max_age_s
+    assert worker._stream.max_age_s == 77.0, worker._stream.max_age_s
     assert worker._stream.frozen_timeout_s == 45.0
     assert worker._stream.max_consecutive_failures == 4
+
+    # 摄像头设为 0：关闭周期重建，同样覆盖全局
+    off_cam = Camera(name="off", space_id=space.id, stream_max_age_s=0.0)
+    off_worker = make_worker(off_cam)
+    assert off_worker._stream.max_age_s == 0.0, off_worker._stream.max_age_s
 
     rt = worker.runtimes[rule.id]
     rt.state = PipelineState.TRIGGERED
     assert worker._stream_is_safe_to_rebuild() is False, "触发期不允许断流"
     rt.state = PipelineState.IDLE
     assert worker._stream_is_safe_to_rebuild() is True
-    passed.append("S6 配置透传到流 + 触发期禁止重建")
+    passed.append("S6 连接寿命按摄像头配置优先 + 默认180 + 0关闭 + 触发期禁止重建")
 
 
 def test_s7_single_source_latest_and_thumbnail():
@@ -354,7 +373,7 @@ if __name__ == "__main__":
     test_s4_ensure_fresh_rebuilds_after_age()
     test_s4b_max_age_zero_disables()
     test_s5_flush_on_first_read_after_reconnect()
-    test_s6_sampler_uses_settings_and_guards_trigger()
+    test_s6_sampler_uses_camera_max_age_and_guards_trigger()
     test_s7_single_source_latest_and_thumbnail()
     test_s8_stale_latest_rejected()
     test_s9_buffer_delays_publish_without_stalling()

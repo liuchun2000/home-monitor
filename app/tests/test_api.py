@@ -71,6 +71,7 @@ def main() -> None:
         },
     ).json()
     assert cam["pull_url"].endswith("cam_front_door"), "mediamtx 应自动拼出拉流地址"
+    assert cam["stream_max_age_s"] == 180, "新建摄像头连接寿命应默认 180s（老摄像头行为不变）"
 
     # 参数覆盖生效：摄像头级把巡检周期压到 0.1s
     st = client.get("/api/status").json()
@@ -104,12 +105,14 @@ def main() -> None:
             "source_type": "mediamtx",
             "pull_url": "",
             "ingest_path": "cam_front_door_v2",
+            "stream_max_age_s": 0,   # 逐路关闭周期重建
             "enabled": False,
             "rules": [{"rule_id": "stranger", "enabled": True, "overrides": {"idle_interval_s": 0.2}}],
         },
     )
     assert r.status_code == 200, r.text
     edited = r.json()
+    assert edited["stream_max_age_s"] == 0, "连接寿命应按摄像头独立设置（0=关闭周期重建）"
     assert edited["name"] == "大门-改", "名称应可改"
     assert edited["space_id"] == space["id"], "所属空间应可改"
     assert edited["source_type"] == "mediamtx"

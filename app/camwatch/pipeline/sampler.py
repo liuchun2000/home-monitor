@@ -214,6 +214,17 @@ class CameraWorker:
         )
 
     # ---------------------------------------------------------------- setup
+    def _stream_max_age_s(self) -> float:
+        """连接寿命按摄像头独立配置。
+
+        老摄像头/假对象若没有 stream_max_age_s 字段，回退到全局 settings（兼容旧行为）；
+        真实 Camera 模型该字段默认 180s，所以库里没有此字段的摄像头读到的是 180s。
+        """
+        value = getattr(self.camera, "stream_max_age_s", None)
+        if value is None:
+            return float(self.settings.stream_max_age_s)
+        return float(value)
+
     def _default_stream(self) -> Any:
         from ..streaming.source import VideoStream, resolve_url
 
@@ -226,7 +237,7 @@ class CameraWorker:
         return VideoStream(
             url,
             target_width=self.settings.frame_width,
-            max_age_s=self.settings.stream_max_age_s,
+            max_age_s=self._stream_max_age_s(),
             max_consecutive_failures=self.settings.stream_max_consecutive_failures,
             failure_burst=self.settings.stream_failure_burst,
             failure_window_s=self.settings.stream_failure_window_s,
@@ -238,7 +249,7 @@ class CameraWorker:
         if stream is None:
             return
         for attr, value in (
-            ("max_age_s", self.settings.stream_max_age_s),
+            ("max_age_s", self._stream_max_age_s()),
             ("max_consecutive_failures", self.settings.stream_max_consecutive_failures),
             ("failure_burst", self.settings.stream_failure_burst),
             ("failure_window_s", self.settings.stream_failure_window_s),
