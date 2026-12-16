@@ -72,6 +72,20 @@ def now_iso() -> str:
     return now_local().isoformat()
 
 
+def mono_to_local_iso(mono_ts: float) -> str:
+    """把 ``time.monotonic()`` 坐标系的帧时间戳反推成墙上时间（配置时区）。
+
+    SharedFrameSource 用 arrival_ts + buffer_s 作 capture_ts，整条采样时间轴都在
+    monotonic 坐标上平移；用 "现在 - (now_monotonic - 帧时刻)" 即可还原该帧对应的
+    墙钟时刻（含 buffer_s 平移，正好等于发布时刻），用于事件事发时间 event_ts。
+    """
+    import time
+    from datetime import timedelta
+
+    delta = max(0.0, time.monotonic() - float(mono_ts))
+    return (now_local() - timedelta(seconds=delta)).isoformat()
+
+
 def to_local_iso(value: Any) -> Any:
     """把一个 ISO 8601 字符串转成配置时区的 ISO 字符串；非字符串原样返回。
 
@@ -103,5 +117,6 @@ __all__ = [
     "get_timezone_name",
     "now_local",
     "now_iso",
+    "mono_to_local_iso",
     "to_local_iso",
 ]

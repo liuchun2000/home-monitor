@@ -73,6 +73,23 @@ class Settings(BaseModel):
     face_model: str = Field(default_factory=lambda: os.getenv("CAMWATCH_FACE_MODEL", "buffalo_l"))
     face_det_size: int = Field(default_factory=lambda: int(os.getenv("CAMWATCH_FACE_DET_SIZE", "640")))
     face_min_px: int = Field(default_factory=lambda: int(os.getenv("CAMWATCH_FACE_MIN_PX", "48")))
+    # 检测置信度低于该值的人脸判为“不够清晰”，不参与比对（原来硬编码 0.5）
+    face_det_threshold: float = Field(
+        default_factory=lambda: float(os.getenv("CAMWATCH_FACE_DET_THRESHOLD", "0.5"))
+    )
+    # P3：人脸不确定带与跨帧投票。现场实测本人远景 sim=0.30、阈值 0.45，
+    # 单帧一次判定直接把本人当陌生人。低于阈值但差距在 UNKNOWN_BAND 内视为
+    # "不确定"（不放行、不计数），需要连续 VOTE_FRAMES 帧都明确低于
+    # (阈值 - 不确定带) 才确认陌生人。
+    face_unknown_band: float = Field(
+        default_factory=lambda: float(os.getenv("CAMWATCH_FACE_UNKNOWN_BAND", "0.20"))
+    )
+    face_vote_frames: int = Field(
+        default_factory=lambda: int(os.getenv("CAMWATCH_FACE_VOTE_FRAMES", "2"))
+    )  # 1=关闭投票（旧行为）
+    face_vote_window_s: float = Field(
+        default_factory=lambda: float(os.getenv("CAMWATCH_FACE_VOTE_WINDOW_S", "8.0"))
+    )
 
     # VLM (OpenAI 兼容)
     # 调试开关：默认不跳过 VLM；设为 0 时保留采样和 P1 门控，仅跳过 VLM 与事件判定。
@@ -97,11 +114,11 @@ class Settings(BaseModel):
         default_factory=lambda: int(os.getenv("CAMWATCH_VLM_MAX_RETRIES", "2"))
     )  # 瞬态错误最多重试次数（不含首次）
 
-    # C3 全局 VLM 队列（默认关闭，单路/现有部署行为不变）：
+    # C3 全局 VLM 队列（P1 起默认开启）：
     # 所有 worker 共享一个调度器，按 severity 优先级排队，并发上限对齐 Ollama。
-    # 开启多路前需配套设置 OLLAMA_NUM_PARALLEL（默认 1 串行）。
+    # 不开时并发压在 Ollama 内部排队，客户端完全不可见、无上限、无超时。
     vlm_global_queue_enabled: bool = Field(
-        default_factory=lambda: os.getenv("CAMWATCH_VLM_GLOBAL_QUEUE", "0") == "1"
+        default_factory=lambda: os.getenv("CAMWATCH_VLM_GLOBAL_QUEUE", "1") == "1"
     )
     vlm_max_concurrency: int = Field(
         default_factory=lambda: int(os.getenv("CAMWATCH_VLM_MAX_CONCURRENCY", "1"))
@@ -109,6 +126,14 @@ class Settings(BaseModel):
     vlm_queue_max: int = Field(
         default_factory=lambda: int(os.getenv("CAMWATCH_VLM_QUEUE_MAX", "8"))
     )  # 等待位容量，满时按优先级挤占/丢弃
+    # P1：排队等待超时（秒）。0=不限。避免 queue_max × 单次 VLM 耗时的不可见挂起。
+    vlm_queue_wait_timeout_s: float = Field(
+        default_factory=lambda: float(os.getenv("CAMWATCH_VLM_QUEUE_WAIT_TIMEOUT", "240"))
+    )
+    # 连续 N 次采样队列深度上升即判"积压且越来越多"，写进 stats / /api/status / 前端
+    vlm_backlog_streak: int = Field(
+        default_factory=lambda: int(os.getenv("CAMWATCH_VLM_BACKLOG_STREAK", "4"))
+    )
     # Ollama OpenAI 兼容层按每张图固定约 1050 tokens 估算（与图片分辨率无关），
     # 8 帧 ≈ 8400 tokens 超过默认 8192 上下文会直接 400。客户端据此裁帧，避免请求必失败。
     vlm_context_tokens: int = Field(
@@ -125,6 +150,11 @@ class Settings(BaseModel):
     frame_width: int = Field(default_factory=lambda: int(os.getenv("CAMWATCH_FRAME_WIDTH", "640")))
     jpeg_quality: int = Field(default_factory=lambda: int(os.getenv("CAMWATCH_JPEG_QUALITY", "80")))
     ring_max_frames: int = Field(default_factory=lambda: int(os.getenv("CAMWATCH_RING_MAX_FRAMES", "300")))
+    # P5：全部规则都在 VLM 时，主循环仍按此间隔低频把最新帧放进 ring（不跑 YOLO、
+    # 不计入 samples_total），保证 VLM 结束后时序窗口连续、不会留下时间空洞。
+    vlm_keepalive_interval_s: float = Field(
+        default_factory=lambda: float(os.getenv("CAMWATCH_VLM_KEEPALIVE_INTERVAL", "1.0"))
+    )
 
     # P1-3 预触发小图缓存：巡检期(默认 5s/帧)太稀，触发瞬间触发前缓冲往往只有一帧。
     # 后台以 prefetch_fps 持续抓小图进独立环形缓冲，触发时用它拼出"触发前"的连续画面。
@@ -179,6 +209,24 @@ class Settings(BaseModel):
     roi_min_gain_ratio: float = Field(
         default_factory=lambda: float(os.getenv("CAMWATCH_ROI_MIN_GAIN", "0.5"))
     )
+    # ROI 放大目标边长/最大倍数（原来 face 里硬编码 min_side=256、max_scale=4.0）
+    roi_min_side: int = Field(default_factory=lambda: int(os.getenv("CAMWATCH_ROI_MIN_SIDE", "256")))
+    roi_max_scale: float = Field(default_factory=lambda: float(os.getenv("CAMWATCH_ROI_MAX_SCALE", "4.0")))
+    # 增强放大：远景小脸在 ROI 内二次放大，让脸的像素更容易过 min_face_px。
+    # 默认开启；关掉即回退到原来的单次 ROI 放大行为。
+    roi_face_boost: bool = Field(
+        default_factory=lambda: os.getenv("CAMWATCH_ROI_FACE_BOOST", "1") == "1"
+    )
+    roi_face_boost_min_side: int = Field(
+        default_factory=lambda: int(os.getenv("CAMWATCH_ROI_FACE_BOOST_MIN_SIDE", "192"))
+    )
+    roi_face_boost_max_scale: float = Field(
+        default_factory=lambda: float(os.getenv("CAMWATCH_ROI_FACE_BOOST_MAX_SCALE", "6.0"))
+    )
+    # 二次放大前，脸框短边小于该像素才值得再放大（避免对清晰大脸做无意义重采样）
+    roi_face_boost_trigger_px: int = Field(
+        default_factory=lambda: int(os.getenv("CAMWATCH_ROI_FACE_BOOST_TRIGGER_PX", "96"))
+    )
 
     # MQTT 通知（P2：把落库事件发布到 emqx 等 broker，可选）
     mqtt_enabled: bool = Field(
@@ -202,6 +250,9 @@ class Settings(BaseModel):
     port: int = Field(default_factory=lambda: int(os.getenv("CAMWATCH_PORT", "8080")))
     auto_start: bool = Field(default_factory=lambda: os.getenv("CAMWATCH_AUTO_START", "1") == "1")
     log_level: str = Field(default_factory=lambda: os.getenv("CAMWATCH_LOG_LEVEL", "INFO"))
+    # 日志文件：非空时除终端外也写入该文件；留空则只打印到终端。
+    # 默认 data/camwatch.log，可用 CAMWATCH_LOG_FILE 覆盖（相对路径基于工作目录）。
+    log_file: str = Field(default_factory=lambda: os.getenv("CAMWATCH_LOG_FILE", "data/camwatch.log"))
 
     def model_post_init(self, __context: Any) -> None:
         """Settings 一构造就固化全局时区，避免 only-load 路径遗漏（测试直接实例化也要生效）。"""
@@ -213,7 +264,10 @@ class Settings(BaseModel):
         _load_dotenv(env_path)
         s = cls()
         # 确保数据目录存在
-        for d in (os.path.dirname(s.db_path), s.evidence_dir, s.face_dir):
+        dirs = [os.path.dirname(s.db_path), s.evidence_dir, s.face_dir]
+        if s.log_file:
+            dirs.append(os.path.dirname(s.log_file))
+        for d in dirs:
             if d:
                 Path(d).mkdir(parents=True, exist_ok=True)
         return s

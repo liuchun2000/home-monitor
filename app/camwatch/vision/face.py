@@ -20,6 +20,17 @@
   buffalo_l 的 cosine 相似度经验值——同人同场景 0.6~0.9，同人不同角度 0.4~0.7，
   不同人通常 <0.3。0.45 是"宁可放过也不误报"的保守取法，
   如果家人经常被认成陌生人，调低；如果陌生人被认成家人，调高。
+
+可比对门槛（原来硬编码，现均可配）：
+  CAMWATCH_FACE_MIN_PX（48）        脸短边下限；监控远景脸常达不到，是被跳过的主因
+  CAMWATCH_FACE_DET_THRESHOLD（0.5） 检测置信度下限
+  CAMWATCH_ROI_MIN_SIDE（256）/ MAX_SCALE（4.0）  第一层人框 ROI 的放大目标
+
+二次增强放大（CAMWATCH_ROI_FACE_BOOST，默认 1 开启）：
+  远景小脸即便做过人框 ROI 仍可能 < min_face_px。开启后对检出的小脸再紧裁、
+  放大到 BOOST_MIN_SIDE（192）后重新检测，让脸达到可比对比的像素。
+  BOOST_TRIGGER_PX（96）：短边小于此值才触发二次放大，避免对清晰大脸无意义重采样。
+  关掉开关即回退到"单次 ROI + 硬门槛过滤"的旧行为。
 """
 
 from __future__ import annotations
@@ -93,6 +104,11 @@ class InsightFaceRecognizer:
         roi_pad: float = 1.2,
         roi_min_gain_ratio: float = 0.5,
         roi_min_side: int = 256,
+        roi_max_scale: float = 4.0,
+        roi_face_boost: bool = True,
+        roi_face_boost_min_side: int = 192,
+        roi_face_boost_max_scale: float = 6.0,
+        roi_face_boost_trigger_px: int = 96,
     ) -> None:
         self.known_dir = Path(known_dir)
         self.threshold = threshold
@@ -104,6 +120,11 @@ class InsightFaceRecognizer:
         self.roi_pad = roi_pad
         self.roi_min_gain_ratio = roi_min_gain_ratio
         self.roi_min_side = roi_min_side
+        self.roi_max_scale = roi_max_scale
+        self.roi_face_boost = roi_face_boost
+        self.roi_face_boost_min_side = roi_face_boost_min_side
+        self.roi_face_boost_max_scale = roi_face_boost_max_scale
+        self.roi_face_boost_trigger_px = roi_face_boost_trigger_px
         self._app: Any = None
         self._lock = threading.Lock()
         self._gallery: dict[str, Any] = {}      # name -> 平均后的 embedding
@@ -231,6 +252,11 @@ class InsightFaceRecognizer:
     ) -> FaceAssessment:
         # D4：门控把规则级 face_threshold 传进来，识别器不再自行用全局阈值判 known。
         thr = float(self.threshold if threshold is None else threshold)
+        # 家人库人数必须在所有返回分支前就确定：早期返回（检测失败/未检出人脸/
+        # 人脸过小）过去没带 gallery_size，用了默认 0，被门控误判成"家人库为空"。
+        with self._lock:
+            gallery = dict(self._gallery)
+        gallery_size = len(gallery)
         # P1-4：人框很小时先裁 ROI 并放大再检测，让远处人脸像素变大、达到 min_face_px。
         # 放大倍数记下来，min_face_px 与最终 bbox 都按放大后的图处理，
         # bbox 再映射回原帧（仅证据展示用，比对只用 embedding）。
@@ -244,6 +270,7 @@ class InsightFaceRecognizer:
             prep = prepare_roi(
                 frame, boxes, pad=self.roi_pad,
                 min_gain_ratio=self.roi_min_gain_ratio, min_side=self.roi_min_side,
+                max_scale=self.roi_max_scale,
             )
             if prep is not None:
                 infer_frame, offset, scale, roi_info = prep
@@ -254,30 +281,97 @@ class InsightFaceRecognizer:
             app = self._ensure_app()
             faces = app.get(infer_frame)
         except Exception as exc:  # noqa: BLE001
-            return FaceAssessment(reason=f"人脸检测失败: {exc}")
+            return FaceAssessment(reason=f"人脸检测失败: {exc}", gallery_size=gallery_size)
 
         if not faces:
-            return FaceAssessment(faces=0, reason="未检出人脸")
+            return FaceAssessment(faces=0, reason="未检出人脸", gallery_size=gallery_size)
 
-        # 过滤太小/太模糊的脸，避免远处路人也参与比对
-        usable = []
+        # 每张可用脸带一条坐标映射链 [(offset, scale), ...]，按序调用 map_box_scaled
+        # 可从"检测所在图"的坐标一路映射回原帧。第一层来自人框 ROI；二次放大再追加一层。
+        base_transforms: list[tuple[tuple[int, int], float]] = []
+        if roi_info is not None:
+            base_transforms.append((offset, scale))
+
+        def _side(face: Any) -> float:
+            x1, y1, x2, y2 = (float(v) for v in face.bbox)
+            return min(x2 - x1, y2 - y1)
+
+        def _score(face: Any) -> float:
+            return float(getattr(face, "det_score", 1.0))
+
+        # 过滤太小/太模糊的脸，避免远处路人也参与比对。
+        # 开启二次增强时，偏小（< trigger_px）的脸不在这一层用，交给下面的紧裁放大重新检测。
+        usable: list[tuple[Any, tuple[float, float, float, float],
+                           list[tuple[tuple[int, int], float]]]] = []
         for f in faces:
-            x1, y1, x2, y2 = (float(v) for v in f.bbox)
-            side = min(x2 - x1, y2 - y1)
-            score = float(getattr(f, "det_score", 1.0))
-            if side >= self.min_face_px and score >= self.det_threshold:
-                usable.append((f, (x1, y1, x2, y2)))
-        if not usable:
-            return FaceAssessment(faces=len(faces), reason="人脸过小或不够清晰，跳过比对")
+            if _side(f) >= self.min_face_px and _score(f) >= self.det_threshold:
+                if self.roi_face_boost and _side(f) < self.roi_face_boost_trigger_px:
+                    continue
+                x1, y1, x2, y2 = (float(v) for v in f.bbox)
+                usable.append((f, (x1, y1, x2, y2), list(base_transforms)))
 
-        with self._lock:
-            gallery = dict(self._gallery)
+        # 二次增强：对检出的小脸（含 < min_face_px 被上层丢掉的）紧裁 ROI 再放大检测，
+        # 让远处人脸的像素达到 min_face_px。放大只发生在 ROI 内，不改送 VLM 的全幅窗口。
+        boost_attempted = 0
+        boost_after_side = 0.0
+        if self.roi_face_boost:
+            from .roi import _resize, crop, expand_box
+
+            small = sorted((f for f in faces if _side(f) < self.roi_face_boost_trigger_px),
+                           key=_side, reverse=True)[:6]
+            boost_attempted = len(small)
+            for f in small:
+                x1, y1, x2, y2 = (float(v) for v in f.bbox)
+                face_side = max(1.0, _side(f))
+                tight = expand_box((x1, y1, x2, y2), infer_frame.shape, pad=1.8)
+                sub, off2 = crop(infer_frame, tight)
+                sc2 = max(1.0, min(self.roi_face_boost_max_scale,
+                                   float(self.roi_face_boost_min_side) / face_side))
+                sub = _resize(sub, sc2)
+                try:
+                    faces2 = app.get(sub)
+                except Exception as exc:  # noqa: BLE001 - 单张脸放大失败不影响其它脸
+                    logger.warning("二次放大后检测失败，跳过该脸: %s", exc)
+                    continue
+                for f2 in faces2:
+                    boost_after_side = max(boost_after_side, _side(f2))
+                    if _side(f2) >= self.min_face_px and _score(f2) >= self.det_threshold:
+                        a, b, c, d = (float(v) for v in f2.bbox)
+                        usable.append((f2, (a, b, c, d), [(off2, sc2)] + list(base_transforms)))
+
+        if not usable:
+            max_side = max((_side(f) for f in faces), default=0.0)
+            boost_note = (
+                f"，已二次放大 {boost_attempted} 张（放大后最大短边 {boost_after_side:.0f}px）"
+                if boost_attempted else ""
+            )
+            return FaceAssessment(
+                faces=len(faces),
+                reason=(f"人脸过小或不够清晰，跳过比对（检出 {len(faces)} 张，"
+                        f"最大短边 {max_side:.0f}px < {self.min_face_px}px "
+                        f"或检测分 < {self.det_threshold}；ROI 放大 {scale:.1f}x"
+                        f"{boost_note}）"),
+                roi=roi_info,
+                gallery_size=gallery_size,
+            )
+
+        def _map_bbox(
+            bbox: tuple[float, float, float, float],
+            transforms: list[tuple[tuple[int, int], float]],
+        ) -> tuple[float, float, float, float]:
+            from .roi import map_box_scaled
+
+            mapped = bbox
+            for off, sc in transforms:
+                mapped = map_box_scaled(mapped, off, sc)
+            return mapped
 
         # D5：逐张脸比对，per_face 保留每张脸的相似度/最相似家人/是否家人。
         # 聚合字段仍取"最像家人"的那张，保持 FaceAssessment 既有语义。
         per_face: list[dict[str, Any]] = []
-        best_name, best_sim, best_bbox = "", -1.0, usable[0][1]
-        for face, bbox in usable:
+        best_name, best_sim = "", -1.0
+        best_bbox, best_transforms = usable[0][1], usable[0][2]
+        for face, bbox, transforms in usable:
             emb = np.asarray(face.normed_embedding, dtype="float32")
             face_name, face_sim = "", -1.0
             for name, ref in gallery.items():
@@ -285,12 +379,9 @@ class InsightFaceRecognizer:
                 if sim > face_sim:
                     face_name, face_sim = name, sim
             if face_sim > best_sim:
-                best_name, best_sim, best_bbox = face_name, face_sim, bbox
-            mapped = bbox
-            if roi_info is not None:
-                from .roi import map_box_scaled
-
-                mapped = map_box_scaled(bbox, offset, scale)
+                best_name, best_sim = face_name, face_sim
+                best_bbox, best_transforms = bbox, transforms
+            mapped = _map_bbox(bbox, transforms)
             per_face.append({
                 "similarity": round(max(0.0, face_sim), 3),
                 "best_name": face_name,
@@ -298,10 +389,7 @@ class InsightFaceRecognizer:
                 "bbox": [round(float(v), 1) for v in mapped],
             })
 
-        if roi_info is not None:
-            from .roi import map_box_scaled
-
-            best_bbox = map_box_scaled(best_bbox, offset, scale)
+        best_bbox = _map_bbox(best_bbox, best_transforms)
 
         if not gallery:
             return FaceAssessment(

@@ -461,6 +461,7 @@ python -m camwatch.cli --port 8080                    # 正式启动（默认只
 
 - 现场人脸向量与家人库逐个算余弦相似度，最大值 `< face_threshold` 视为陌生人。
 - 刻意跳过三种"没结论"的情况：没检出人脸、人脸太小/太糊（`< CAMWATCH_FACE_MIN_PX`）、家人库为空——宁可漏报也不刷屏。
+- 人脸太小时默认会先做**二次增强放大**（`CAMWATCH_ROI_FACE_BOOST=1`）：对远景小脸再紧裁放大到约 192px 后重检，达到 `min_face_px` 才比对；仍不达标才跳过。关掉该开关即回到旧的直接跳过行为。
 
 | 参数 | 规则默认值 | 说明 |
 |---|---:|---|
@@ -510,10 +511,18 @@ python -m camwatch.cli --port 8080                    # 正式启动（默认只
 **块② C3 全局 VLM 队列 + 并发上限** — 把多路并发在客户端收敛，从根上消除"并发过载→超时→重试"雪崩：
 
 - 所有 worker 共享一个全局调度器（`vision/vlm_executor.py:GlobalVlmExecutor`），按规则 `severity` 定优先级（`critical/high > medium > low`，摔倒/漏水优先），有界队列满时高优先级可挤占低优先级、否则返回可重试的 `queue_full`；并发上限 `CAMWATCH_VLM_MAX_CONCURRENCY`（默认 **1**，对齐 Ollama 默认 `OLLAMA_NUM_PARALLEL=1` 串行；设 2 需配套 `OLLAMA_NUM_PARALLEL=2` 且显存足够）。
-- 默认 `CAMWATCH_VLM_GLOBAL_QUEUE=0`（透传，行为与 C3 前完全一致，兼容单路部署/测试）；开启后所有 VLM 请求经全局队列，队列状态见 `/api/health` 的 `vlm_queue`（`queued/inflight/max_inflight/submitted/dropped/displaced/completed`）。
+- **现默认 `CAMWATCH_VLM_GLOBAL_QUEUE=1`**（此前默认 0）。关闭时并发会压到 Ollama 内部排队，客户端完全不可见、无上限、无等待超时，正是"VLM 慢阻塞整体分析"的隐性来源。设 0 才回到旧的每 worker 各自并发。
+- 队列观测同时出现在 `/api/health` 与 `/api/status`（每条摄像头状态都带 `vlm_queue`、`queue_alert`、`delay_queue`）：除 `queued/inflight/max_inflight/submitted/dropped/displaced/completed` 外，还有 `depth_history`（深度时序）、`depth_trend`（rising/falling/flat）、`rising_streak`（连续上升次数）、`growth_per_s`、`backlog_alert`（连续 N 次上升且深度过半即告警）、`oldest_wait_s`、`wait_timeouts`。流延迟队列另有 `delay_queue_len/cap/high_water/fill_pct/dropped`。运行状态页顶部标签与 VLM 列会直接显示积压告警。
+- `CAMWATCH_VLM_QUEUE_WAIT_TIMEOUT`（默认 240s）给 `fut.result()` 加排队等待上限，超时返回可重试的 `queue_timeout` 并取消该次提交，避免"8 个等待位 × 100s"的不可见长挂起。`CAMWATCH_VLM_BACKLOG_STREAK`（默认 4）控制连续上升告警阈值。
 - 关于"批量"：Ollama 的 batch 是 token 级内部概念，应用层没有跨请求 batch；应用层能控的是"每请求帧数"（`vlm_max_frames` + `max_frames` 上下文预算裁剪，已在 `VlmClient` 做）。C3 的收益是**并发恒定**而非批量合并。
 
-> C1/C2/C3 源于 `ASSESSMENT_2026-12-13.md` 的延迟改造路线（C1→C2→C3 顺序评估）。三块改动均默认关闭/兼容，可按需开启。
+> C1/C2/C3 源于 `ASSESSMENT_2026-12-13.md` 的延迟改造路线（C1→C2→C3 顺序评估）。C1/C2 仍是规则/全局可选开关；C3 现默认开启，可按部署规模关闭。
+
+**本轮 1–5 项增强（可观测性 / 契约 / 人脸 / 时间 / 并发）**：
+- **VLM JSON 契约**：`vision/vlm.py` 对字符串布尔、数字/百分号置信度、中文/别名字段、数组包裹、markdown 与并列多 JSON 对象统一归一化；按 `vlm_schema` 校验；"契约不匹配"独立为 `contract_mismatch`（确定性、不重试、显性日志 + 降级态），不再与"模型判未命中"混在一起。管理页高级配置新增「判定命中值」「置信字段」「VLM 输出 Schema」，保存时做联动校验；后端 `EventRule` 同样校验字段必须在 `properties` 中。
+- **人脸链路**：陌生人规则不再依赖 YOLO person 框（insightface 自带人脸检测）；`CAMWATCH_FACE_UNKNOWN_BAND`（默认 0.20）把 `[阈值-带宽, 阈值)` 判为"不确定"、`CAMWATCH_FACE_VOTE_FRAMES`（默认 2）+ `CAMWATCH_FACE_VOTE_WINDOW_S`（默认 8s）做跨帧投票；ROI 多人时取所有框并集；证据里写 `face_vlm_agreement` 记录人脸门控与 VLM 结论是否一致。现场标定用 `scripts/calibrate_face_threshold.py`；**同一人的多角度照片必须放在同一个姓名目录下**（每人建议 3～5 张）。
+- **时间语义**：`Incident.ts`/`event_ts` 改由窗口首帧墙钟推算，`created_ts` 单独记落库时刻；证据新增 `analysis_delay_s`、`vlm_queue_wait_s`、`vlm_inference_s`、`evidence_frame.frame_wall_ts`。`vlm_inflight` 让在途请求可见（`vlm_calls` 仍只在完成后 +1）。
+- **并发结构**：`CameraStatus.rules` 是 per-rule 状态数组；全部规则在 VLM 时仍按 `CAMWATCH_VLM_KEEPALIVE_INTERVAL`（默认 1.0s）低频入环（不跑 YOLO/不计采样数）；VLM 期不再阻止流重建；证据选帧/存图移到单线程后台，完成后回填 `frame_path`。
 
 ### 6.5 预触发小图缓存与 ROI 裁剪
 
@@ -607,7 +616,14 @@ curl -s localhost:8080/api/faces | python3 -m json.tool
 | `CAMWATCH_FACE_THRESHOLD` | `0.45` | 人脸相似度阈值（规则级优先） |
 | `CAMWATCH_FACE_MODEL` | `buffalo_l` | insightface 模型 |
 | `CAMWATCH_FACE_DET_SIZE` | `640` | 人脸检测尺寸 |
-| `CAMWATCH_FACE_MIN_PX` | `48` | 小于该像素边长的人脸不参与比对 |
+| `CAMWATCH_FACE_MIN_PX` | `48` | 小于该像素边长的人脸不参与比对（可调低） |
+| `CAMWATCH_FACE_DET_THRESHOLD` | `0.5` | 检测置信度下限 |
+| `CAMWATCH_ROI_MIN_SIDE` | `256` | 人框 ROI 放大目标边长 |
+| `CAMWATCH_ROI_MAX_SCALE` | `4.0` | 人框 ROI 最大放大倍数 |
+| `CAMWATCH_ROI_FACE_BOOST` | `1` | 远景小脸二次放大开关，默认开；=0 回退旧行为 |
+| `CAMWATCH_ROI_FACE_BOOST_MIN_SIDE` | `192` | 二次放大把小脸短边放大到此像素 |
+| `CAMWATCH_ROI_FACE_BOOST_MAX_SCALE` | `6.0` | 二次放大最大倍数 |
+| `CAMWATCH_ROI_FACE_BOOST_TRIGGER_PX` | `96` | 短边小于此值才触发二次放大 |
 | `CAMWATCH_VLM_BASE_URL` | `http://127.0.0.1:11434/v1` | OpenAI 兼容端点（含 `/v1`） |
 | `CAMWATCH_VLM_API_KEY` | `ollama` | VLM API Key |
 | `CAMWATCH_VLM_MODEL` | `qwen2.5vl:7b` | VLM 模型名 |
@@ -618,9 +634,15 @@ curl -s localhost:8080/api/faces | python3 -m json.tool
 | `CAMWATCH_VLM_ERROR_RETRY_S` | `2.0` | VLM 请求失败后的短重试间隔（秒），不进入规则长冷却 |
 | `CAMWATCH_VLM_ERROR_CLASSIFY` | `1` | 块①：按错误类型分类重试（瞬态重试、确定性不重试） |
 | `CAMWATCH_VLM_MAX_RETRIES` | `2` | 块①：瞬态错误最多重试次数（不含首次） |
-| `CAMWATCH_VLM_GLOBAL_QUEUE` | `0` | 块② C3：全局 VLM 队列开关（默认关闭=透传） |
+| `CAMWATCH_VLM_GLOBAL_QUEUE` | `1` | 块② C3：全局 VLM 队列开关（默认开启；0=透传旧行为） |
 | `CAMWATCH_VLM_MAX_CONCURRENCY` | `1` | 块② C3：全局在途 VLM 并发上限（对齐 Ollama `OLLAMA_NUM_PARALLEL`） |
 | `CAMWATCH_VLM_QUEUE_MAX` | `8` | 块② C3：全局队列等待位容量，满时按优先级挤占/丢弃 |
+| `CAMWATCH_VLM_QUEUE_WAIT_TIMEOUT` | `240` | 排队等待超时秒数（0=不限）；超时返回 `queue_timeout` |
+| `CAMWATCH_VLM_BACKLOG_STREAK` | `4` | 连续 N 次队列深度上升判积压告警 |
+| `CAMWATCH_VLM_KEEPALIVE_INTERVAL` | `1.0` | 全部规则在 VLM 时的低频续帧间隔（0=关闭） |
+| `CAMWATCH_FACE_UNKNOWN_BAND` | `0.20` | 人脸不确定带宽度（相似度落在 `[阈值-带宽, 阈值)` 不放行） |
+| `CAMWATCH_FACE_VOTE_FRAMES` | `2` | 连续 N 帧明确陌生人票才放行（1=关闭） |
+| `CAMWATCH_FACE_VOTE_WINDOW_S` | `8.0` | 陌生人票有效窗口（秒） |
 | `CAMWATCH_FRAME_WIDTH` | `640` | 送 YOLO 的帧缩放宽度 |
 | `CAMWATCH_JPEG_QUALITY` | `80` | 证据图 JPEG 质量 |
 | `CAMWATCH_RING_MAX_FRAMES` | `300` | 帧缓冲上限 |
@@ -650,7 +672,9 @@ CAMWATCH_PREFETCH_ENABLED=0  # 关闭预触发小图
 CAMWATCH_ROI_ENABLED=0       # 关闭 ROI 裁剪
 CAMWATCH_MOTION_ENABLED=0    # C1：关闭运动信号（motion 规则退回兜底巡检）
 CAMWATCH_VLM_ERROR_CLASSIFY=0  # 块①：关闭错误分类（回到"任何错误一律短重试"）
-CAMWATCH_VLM_GLOBAL_QUEUE=0    # 块② C3：关闭全局队列（退回每 worker 各自并发）
+CAMWATCH_VLM_GLOBAL_QUEUE=0    # 块② C3：关闭全局队列（退回每 worker 各自并发，排队重新变不可见）
+CAMWATCH_FACE_VOTE_FRAMES=1   # P3：关闭人脸跨帧投票（回到单帧判定）
+CAMWATCH_VLM_KEEPALIVE_INTERVAL=0  # P5：VLM 期间不再续帧
 # C2 是规则级开关：把规则的 candidate_first 设回 false 即关闭候选先行；
 # candidate_notify=false 则粗判只落本地记录、不告警，VLM 命中后才补发正式告警
 ```

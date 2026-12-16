@@ -105,7 +105,7 @@ data/known_faces/
 | 情况 | 处理 | 理由 |
 |---|---|---|
 | 画面里没检出人脸 | 跳过 | 家人也会背对镜头拖地、低头看手机；放行会天天误报 |
-| 人脸太小（< `CAMWATCH_FACE_MIN_PX`）或检测分低 | 跳过 | 远处路人、糊脸比对比的是噪声 |
+| 人脸太小（< `CAMWATCH_FACE_MIN_PX`）或检测分低 | 先尝试二次放大（默认开），仍不达标才跳过 | 远处路人、糊脸比对比的是噪声；但家人远景脸值得放大后再判 |
 | 家人库为空 | 跳过 | 没有参照就没有"陌生人"概念 |
 
 **这是一个刻意的取舍：宁可漏报，不要刷屏。** 如果你更看重不漏人，可以改成"没脸也放行"，
@@ -119,10 +119,23 @@ data/known_faces/
 | `face_threshold` | 0.45 | 余弦相似度阈值。家人被认成陌生人→调低；反之调高 |
 | `CAMWATCH_FACE_THRESHOLD` | 0.45 | 全局默认值；规则级参数优先 |
 | `CAMWATCH_FACE_DIR` | `data/known_faces` | 家人库根目录 |
-| `CAMWATCH_FACE_MIN_PX` | 48 | 小于这个像素边长的人脸不参与比对 |
+| `CAMWATCH_FACE_MIN_PX` | 48 | 小于这个像素边长的人脸不参与比对（可调低） |
+| `CAMWATCH_FACE_DET_THRESHOLD` | 0.5 | 检测置信度下限，低于此值判为"不够清晰" |
+| `CAMWATCH_ROI_MIN_SIDE` | 256 | 第一层人框 ROI 的放大目标边长 |
+| `CAMWATCH_ROI_MAX_SCALE` | 4.0 | 第一层 ROI 的最大放大倍数 |
+| `CAMWATCH_ROI_FACE_BOOST` | 1 | **二次增强放大开关**：远景小脸再紧裁放大后重检，默认开；=0 回退旧行为 |
+| `CAMWATCH_ROI_FACE_BOOST_MIN_SIDE` | 192 | 二次放大目标：把小脸短边放大到此像素 |
+| `CAMWATCH_ROI_FACE_BOOST_MAX_SCALE` | 6.0 | 二次放大的最大倍数 |
+| `CAMWATCH_ROI_FACE_BOOST_TRIGGER_PX` | 96 | 短边小于此值才触发二次放大 |
 
 buffalo_l 的经验分布：同人同场景 0.6～0.9，同人不同角度 0.4～0.7，不同人通常 <0.3。
 0.45 落在"同人下限之上、不同人上限之上"的保守区间。
+
+**监控远景脸被"人脸过小"跳过怎么办**：优先保持 `CAMWATCH_ROI_FACE_BOOST=1`（默认），
+它对检出的小脸再做一次紧裁放大，让脸达到 `min_face_px` 后才比对；
+日志里"跳过比对"的括号会写明检出张数、最大短边、放大倍数和二次放大后的短边，便于定位。
+若仍不达标，再按需调低 `CAMWATCH_FACE_MIN_PX`（如 32）或 `CAMWATCH_FACE_DET_THRESHOLD`。
+二次放大只作用于人脸 ROI，送 VLM 的仍是全幅窗口，不影响画面上下文。
 
 ---
 

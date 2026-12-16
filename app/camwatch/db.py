@@ -222,6 +222,32 @@ class Database:
             )
             return item
 
+    def update_incident_evidence(
+        self, incident_id: str, frame_path: str, evidence_frame: dict[str, Any]
+    ) -> Incident | None:
+        """P5：后台证据保存完成后回填证据图路径与选帧依据。
+
+        证据帧选帧（摔倒会逐帧重跑姿态）已移出主循环，落库时 frame_path 为空，
+        由后台任务完成后补写。事件若已被用户删除，返回 None 让调用方清理孤儿图。
+        """
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT data FROM incidents WHERE id=?", (incident_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            item = Incident(**_load(row["data"], {}))
+            item.frame_path = frame_path
+            evidence = dict(item.evidence or {})
+            if evidence_frame:
+                evidence["evidence_frame"] = evidence_frame
+            item.evidence = evidence
+            self._conn.execute(
+                "UPDATE incidents SET data=? WHERE id=?",
+                (item.model_dump_json(), incident_id),
+            )
+            return item
+
     def update_incident_review(
         self, incident_id: str, review_status: str, *, verdict: dict[str, Any] | None = None
     ) -> Incident | None:

@@ -30,7 +30,7 @@ class _TimeLocalized(BaseModel):
     - ``check_fields=False``：基类字段集合不同，缺失字段由 pydantic 跳过。
     """
 
-    @field_validator("created_at", "updated_at", "ts", mode="before", check_fields=False)
+    @field_validator("created_at", "updated_at", "ts", "event_ts", "created_ts", mode="before", check_fields=False)
     @classmethod
     def _localize_time_fields(cls, value: Any) -> Any:
         return to_local_iso(value)
@@ -199,6 +199,44 @@ class EventRuleBase(_TimeLocalized):
     # 仅 candidate_first=True 时有意义。
     candidate_notify: bool = True
 
+    @field_validator("verdict_value", mode="before")
+    @classmethod
+    def _coerce_verdict_value(cls, value: Any) -> Any:
+        """前端用文本框传 true/false/1/0，统一归一成布尔，避免字符串永远不命中。"""
+        if isinstance(value, str):
+            low = value.strip().lower()
+            if low in ("true", "1", "yes", "是", "命中"):
+                return True
+            if low in ("false", "0", "no", "否", "未命中"):
+                return False
+        return value
+
+    @model_validator(mode="after")
+    def _check_vlm_contract(self) -> "EventRuleBase":
+        """P2：判定字段 / 置信字段必须与 vlm_schema 声明一致。
+
+        之前前端能改 verdict_key，但 VLM 仍被要求输出 is_event/confidence，
+        改完就永远不命中且无任何提示。这里在保存时拦住明显错配的配置。
+        """
+        props = self.vlm_schema.get("properties") if isinstance(self.vlm_schema, dict) else None
+        if isinstance(props, dict) and props:
+            if self.verdict_key not in props:
+                raise ValueError(
+                    f"判定字段 {self.verdict_key} 不在 vlm_schema.properties 中"
+                    f"（可用: {', '.join(props)}）"
+                )
+            if self.confidence_key not in props:
+                raise ValueError(
+                    f"置信字段 {self.confidence_key} 不在 vlm_schema.properties 中"
+                    f"（可用: {', '.join(props)}）"
+                )
+            typ = (props.get(self.verdict_key) or {}).get("type")
+            if typ == "boolean" and not isinstance(self.verdict_value, bool):
+                raise ValueError(
+                    f"判定字段 {self.verdict_key} 是 boolean，verdict_value 应为 true/false"
+                )
+        return self
+
     @model_validator(mode="after")
     def _check_sampling_relations(self) -> "EventRuleBase":
         """跨字段硬约束：只拦必然导致窗口失效的组合。
@@ -265,7 +303,11 @@ class IncidentBase(_TimeLocalized):
     note: str = ""  # 用户事后添加的事件备注，与 VLM 原始判定依据分开保存
     evidence: dict[str, Any] = Field(default_factory=dict)
     frame_path: str = ""
+    # P4：ts 保留作"事发时刻"（由窗口首帧墙钟推算），created_ts 是结论落库时刻。
+    # 排队延迟下两者可差 15~120s，过去只有一个 ts 且取 now_iso()，无法区分。
     ts: str = Field(default_factory=now_iso)
+    event_ts: str = ""
+    created_ts: str = ""
     # C2 增强：候选粗判一等字段（旧实现只在 evidence 里放 review_status）。
     # 默认 False/空，保证旧数据和普通事件读到的是一致视图。
     is_candidate: bool = False
@@ -288,6 +330,7 @@ class CameraStatus(BaseModel):
     yolo_hits: int = 0
     prefetch_frames: int = 0     # P1-3：后台预取的小图帧数（不含 YOLO 采样帧）
     vlm_calls: int = 0
+    vlm_inflight: int = 0    # P1：当前在途 VLM 请求数（vlm_calls 只在完成后 +1）
     vlm_errors: int = 0      # VLM 请求失败累计次数（含超时、连接失败、JSON 解析失败）
     degraded: bool = False   # 最近一次 VLM 请求是否失败：供 /api/status 显示明确降级态
     incidents: int = 0
@@ -309,3 +352,8 @@ class CameraStatus(BaseModel):
     decoded_fps: float = 0.0
     last_frame_age_s: float = 0.0
     updated_at: float = 0.0
+    # P5：per-rule 状态数组。原来 state/active_rule/message 是全局单值，
+    # 两个规则同时跑 VLM 时 UI 只显示最后写入的那条、状态来回跳。
+    rules: list[dict[str, Any]] = Field(default_factory=list)
+    # P1：流延迟队列的瞬时/高水位观测（由 health 同步到状态接口）
+    delay_queue: dict[str, Any] = Field(default_factory=dict)

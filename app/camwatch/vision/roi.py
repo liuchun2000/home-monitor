@@ -194,17 +194,32 @@ def select_roi(
     """决定是否裁剪，返回 (裁剪框 or None, roi 说明)。
 
     框太小才裁（area_ratio < min_gain_ratio 才有收益）；人已经占满画面就跳过。
+
+    P3：多人同框时取所有框的并集，而不是只挑面积最大的那个——原来只放大
+    最大人框会把其他人的脸/人体裁掉（家人 + 陌生人同框时漏检陌生人）。
+    并集已占画面较大比例时干脆不裁，直接用全图检测，同样不会丢人。
     """
-    box = largest_box(boxes)
+    valid: list[tuple[float, float, float, float]] = []
+    for b in boxes or []:
+        try:
+            valid.append(to_xyxy(b))
+        except (TypeError, ValueError):
+            continue
     info: dict[str, Any] = {"applied": False, "pad": pad}
-    if box is None or area_ratio(box, frame_shape) >= min_gain_ratio:
-        if box is not None:
-            info["reason"] = "人框已占画面较大比例，跳过裁剪"
+    if not valid:
         return None, info
-    expanded = expand_box(box, frame_shape, pad)
+    union = (
+        min(b[0] for b in valid), min(b[1] for b in valid),
+        max(b[2] for b in valid), max(b[3] for b in valid),
+    )
+    if area_ratio(union, frame_shape) >= min_gain_ratio:
+        info["reason"] = "人框已占画面较大比例（含多人并集），跳过裁剪"
+        return None, info
+    expanded = expand_box(union, frame_shape, pad)
     info.update(
         applied=True,
-        source=[round(v, 1) for v in box],
+        source=[round(v, 1) for v in union],
         roi=[round(v, 1) for v in expanded],
+        boxes_merged=len(valid),
     )
     return expanded, info

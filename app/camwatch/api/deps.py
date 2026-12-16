@@ -131,9 +131,16 @@ def build_state(settings: Settings | None = None) -> AppState:
                     model_name=s.face_model,
                     det_size=s.face_det_size,
                     min_face_px=s.face_min_px,
+                    det_threshold=s.face_det_threshold,
                     use_roi=s.roi_enabled,
                     roi_pad=s.roi_pad,
                     roi_min_gain_ratio=s.roi_min_gain_ratio,
+                    roi_min_side=s.roi_min_side,
+                    roi_max_scale=s.roi_max_scale,
+                    roi_face_boost=s.roi_face_boost,
+                    roi_face_boost_min_side=s.roi_face_boost_min_side,
+                    roi_face_boost_max_scale=s.roi_face_boost_max_scale,
+                    roi_face_boost_trigger_px=s.roi_face_boost_trigger_px,
                 )
             except Exception as exc:  # noqa: BLE001
                 component_errors["face"] = str(exc)
@@ -146,6 +153,8 @@ def build_state(settings: Settings | None = None) -> AppState:
         enabled=s.vlm_global_queue_enabled,
         max_concurrency=s.vlm_max_concurrency,
         queue_max=s.vlm_queue_max,
+        wait_timeout_s=s.vlm_queue_wait_timeout_s,
+        backlog_streak=s.vlm_backlog_streak,
     )
     vlm_for_workers: VlmAnalyzer = vlm_executor
 

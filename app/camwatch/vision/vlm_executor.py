@@ -15,7 +15,14 @@
     提交到固定大小线程池。默认 1，对齐 Ollama 默认；设 2 需配套
     OLLAMA_NUM_PARALLEL=2 且显存足够。
 
-默认 enabled=False，此时 analyze 直接透传 inner，行为与 C3 之前完全一致（兼容
+P1 增强（本次）：
+  - ``wait_timeout_s``：fut.result() 加排队等待上限，避免"8 个等待位 × 100s = 800s"
+    的不可见长时间挂起；超时返回 retryable 的 queue_timeout，交给上层有限重试；
+  - 队列深度时序：每次队列变化都记 ``(时刻, 深度)``，stats() 计算增长率、
+    连续上升次数与积压告警，解决"只有瞬时数、看不出越来越多"；
+  - 拆分排队等待 / 推理耗时：VlmVerdict.queue_wait_s / inference_s / elapsed_s。
+
+enabled=False 时 analyze 直接透传 inner，行为与 C3 之前完全一致（兼容
 现有测试与单路部署）。
 """
 
@@ -23,7 +30,9 @@ from __future__ import annotations
 
 import logging
 import threading
-from concurrent.futures import Future, ThreadPoolExecutor
+import time
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeout
 from typing import Any
 
 from .vlm import VlmAnalyzer, VlmVerdict
@@ -54,18 +63,26 @@ class GlobalVlmExecutor:
         enabled: bool = False,
         max_concurrency: int = 1,
         queue_max: int = 8,
+        wait_timeout_s: float = 0.0,
+        backlog_streak: int = 4,
     ) -> None:
         self.inner = inner
         self.enabled = bool(enabled)
         self.max_concurrency = max(1, int(max_concurrency))
         self.queue_max = max(0, int(queue_max))
+        # 0 = 不限制（旧行为）；>0 时 fut.result 的排队等待上限（秒）
+        self.wait_timeout_s = max(0.0, float(wait_timeout_s))
+        # 连续 N 次队列深度上升即判"积压且越来越多"
+        self.backlog_streak = max(2, int(backlog_streak))
+        # 积压告警的深度门槛：默认达到等待位的一半
+        self.backlog_threshold = max(1, self.queue_max // 2)
         self._pool: ThreadPoolExecutor | None = (
             ThreadPoolExecutor(max_workers=self.max_concurrency, thread_name_prefix="vlm-global")
             if self.enabled else None
         )
         self._cv = threading.Condition()
-        # 元素：(priority, seq, frames, prompt, schema, kwargs, future)
-        self._queue: list[tuple[int, int, list[Any], str, dict[str, Any], dict[str, Any], Future]] = []
+        # 元素：(priority, seq, enqueued_ts, frames, prompt, schema, kwargs, future)
+        self._queue: list[tuple[int, int, float, list[Any], str, dict[str, Any], dict[str, Any], Future]] = []
         self._seq = 0
         self._inflight = 0
         # 观测计数
@@ -74,6 +91,10 @@ class GlobalVlmExecutor:
         self._displaced = 0
         self._completed = 0
         self._max_inflight = 0
+        self._wait_timeouts = 0
+        self._max_queue_depth = 0
+        # 队列深度时序（monotonic 时刻, 深度），用于趋势/增长率判断
+        self._depth_history: deque[tuple[float, int]] = deque(maxlen=96)
         self._stop = threading.Event()
         self._dispatcher: threading.Thread | None = None
         if self.enabled:
@@ -117,29 +138,89 @@ class GlobalVlmExecutor:
                     victim = self._queue.pop(victim_i)
                     self._displaced += 1
                     victim[-1].set_result(_queue_full_verdict("被高优先级任务挤占"))
+                    self._record_depth_locked()
                 else:
                     self._dropped += 1
                     fut.set_result(_queue_full_verdict("VLM 全局队列已满"))
                     return fut.result()
             self._seq += 1
-            self._queue.append((priority, self._seq, frames, prompt, schema, kwargs, fut))
+            enqueued = time.monotonic()
+            self._queue.append((priority, self._seq, enqueued, frames, prompt, schema, kwargs, fut))
             self._submitted += 1
             self._cv.notify()
-        return fut.result()
+            self._record_depth_locked()
+        # P1：排队等待必须有上限。否则 queue_max 个等待位 × 单次 VLM 100s
+        # 可能让 worker 在 fut.result() 上挂 800s，且不产生任何可观测信号。
+        try:
+            return fut.result(timeout=self.wait_timeout_s or None)
+        except FutureTimeout:
+            fut.cancel()
+            with self._cv:
+                self._wait_timeouts += 1
+                # 该任务可能仍在队列里，取消后由 dispatcher 丢弃，深度随之下降
+                self._record_depth_locked()
+            logger.warning(
+                "VLM 排队等待超时（%.1fs），取消本次提交；当前 queued=%d inflight=%d",
+                self.wait_timeout_s, len(self._queue), self._inflight,
+            )
+            return VlmVerdict(
+                False, 0.0, "", {},
+                error=f"VLM 排队等待超时（{self.wait_timeout_s:.0f}s）",
+                retryable=True, error_class="queue_timeout",
+                queue_wait_s=self.wait_timeout_s,
+            )
 
     def stats(self) -> dict[str, Any]:
         with self._cv:
+            now = time.monotonic()
+            self._record_depth_locked(now=now)
+            history = list(self._depth_history)
+            depth = len(self._queue)
+            oldest_wait_s = round(now - self._queue[0][2], 2) if self._queue else 0.0
+            # 连续上升次数：从最后一个采样点往前，深度严格递增的段长
+            rising = 0
+            for i in range(len(history) - 1, 0, -1):
+                if history[i][1] > history[i - 1][1]:
+                    rising += 1
+                else:
+                    break
+            # 近 10s 的增长率（点/秒），正值表示队列在膨胀
+            recent = [(t, d) for t, d in history if now - t <= 10.0]
+            growth = 0.0
+            if len(recent) >= 2 and recent[-1][0] > recent[0][0]:
+                growth = (recent[-1][1] - recent[0][1]) / (recent[-1][0] - recent[0][0])
+            trend = "rising" if rising > 0 else ("falling" if len(history) >= 2 and history[-1][1] < history[-2][1] else "flat")
+            alert = bool(depth >= self.backlog_threshold and rising >= self.backlog_streak)
             return {
                 "enabled": self.enabled,
                 "max_concurrency": self.max_concurrency,
                 "queue_max": self.queue_max,
-                "queued": len(self._queue),
+                "queued": depth,
                 "inflight": self._inflight,
                 "max_inflight": self._max_inflight,
+                "max_queued": self._max_queue_depth,
+                "queue_fill_pct": round(100.0 * depth / self.queue_max, 1) if self.queue_max else 0.0,
+                "oldest_wait_s": oldest_wait_s,
+                "wait_timeout_s": self.wait_timeout_s,
+                "wait_timeouts": self._wait_timeouts,
                 "submitted": self._submitted,
                 "dropped": self._dropped,
                 "displaced": self._displaced,
                 "completed": self._completed,
+                # 趋势与告警：解决"只有瞬时数、没有越来越多判断"
+                "depth_trend": trend,
+                "rising_streak": rising,
+                "growth_per_s": round(growth, 3),
+                "backlog_threshold": self.backlog_threshold,
+                "backlog_streak_needed": self.backlog_streak,
+                "backlog_alert": alert,
+                "backlog_reason": (
+                    f"队列深度 {depth} 连续 {rising} 次上升（阈值 {self.backlog_threshold}/"
+                    f"{self.backlog_streak} 次），疑似积压"
+                    if alert else ""
+                ),
+                # 最近队列深度时序，供前端画微型趋势/审计
+                "depth_history": [[round(t - now, 2), d] for t, d in history[-24:]],
             }
 
     def close(self) -> None:
@@ -150,6 +231,17 @@ class GlobalVlmExecutor:
             self._pool.shutdown(wait=False, cancel_futures=True)
 
     # ---------------------------------------------------------------- internal
+    def _record_depth_locked(self, *, now: float | None = None) -> None:
+        """在 cv 锁内记录一次队列深度采样（入队/出队/超时/stats 调用）。"""
+        now = time.monotonic() if now is None else now
+        depth = len(self._queue)
+        self._max_queue_depth = max(self._max_queue_depth, depth)
+        last = self._depth_history[-1] if self._depth_history else None
+        # 同一时刻/同一深度不重复记点，避免刷屏但保留"静止"证据
+        if last is not None and depth == last[1] and now - last[0] < 0.2:
+            return
+        self._depth_history.append((now, depth))
+
     def _lowest_priority_index(self) -> int | None:
         if not self._queue:
             return None
@@ -163,16 +255,23 @@ class GlobalVlmExecutor:
                 if self._stop.is_set():
                     break
                 best = max(range(len(self._queue)), key=lambda i: (self._queue[i][0], -self._queue[i][1]))
-                priority, seq, frames, prompt, schema, kwargs, fut = self._queue.pop(best)
+                priority, seq, enqueued, frames, prompt, schema, kwargs, fut = self._queue.pop(best)
+                self._record_depth_locked()
                 while self._inflight >= self.max_concurrency and not self._stop.is_set():
                     self._cv.wait(0.2)
                 if self._stop.is_set():
-                    fut.set_result(_queue_full_verdict("调度器关闭"))
+                    # 排队超时的调用方已 cancel 这个 future，set_result 会抛
+                    # InvalidStateError 并打死 dispatcher 线程，必须先判状态。
+                    if not fut.done():
+                        fut.set_result(_queue_full_verdict("调度器关闭"))
                     break
+                if fut.cancelled():
+                    # 排队超时已被调用方取消，不再占用在途名额
+                    continue
                 self._inflight += 1
                 self._max_inflight = max(self._max_inflight, self._inflight)
             assert self._pool is not None
-            self._pool.submit(self._run, frames, prompt, schema, kwargs, fut)
+            self._pool.submit(self._run, frames, prompt, schema, kwargs, fut, enqueued)
 
     def _run(
         self,
@@ -181,7 +280,9 @@ class GlobalVlmExecutor:
         schema: dict[str, Any],
         kwargs: dict[str, Any],
         fut: Future[VlmVerdict],
+        enqueued: float,
     ) -> None:
+        started = time.monotonic()
         try:
             result = self.inner.analyze(frames, prompt, schema, **kwargs)
         except Exception as exc:  # noqa: BLE001
@@ -196,6 +297,11 @@ class GlobalVlmExecutor:
                 self._cv.notify()
         if not fut.set_running_or_notify_cancel() or fut.cancelled():
             return
+        # P4：把端到端耗时拆成"排队等待"与"模型推理"，两者都写进结果与证据，
+        # 避免过去 vlm_elapsed_s 把服务端排队误记成推理耗时。
+        result.queue_wait_s = round(max(0.0, started - enqueued), 3)
+        result.inference_s = round(max(0.0, result.elapsed_s), 3)
+        result.elapsed_s = round(max(0.0, time.monotonic() - enqueued), 3)
         fut.set_result(result)
 
 

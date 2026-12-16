@@ -2,6 +2,11 @@
 
 事件判定由 VLM 完成，但调用方用 EventRule 的 verdict_key / confidence_key 解释结果，
 因此这套客户端不绑定任何具体事件语义。StubVlm 用于无模型自测。
+
+P2 契约增强：模型返回经常偏离 Schema（字符串布尔、中文/别名字段、数组包裹、
+前后解释文字、并列多个 JSON 对象）。这里统一做「宽松解析 + 类型归一化 + Schema 校验」，
+并把「契约不匹配」单独归类为 contract_mismatch（确定性错误），与「模型判未命中」区分开：
+前者是配置/提示词问题，会打日志、置降级态；后者是正常业务结论。
 """
 
 from __future__ import annotations
@@ -34,7 +39,12 @@ class VlmVerdict:
     frames_dropped: int = 0       # 因上下文预算被丢弃的帧数
     # 错误分类：只有瞬态错误值得有限重试；确定性错误重试只会拖延迟、刷屏。
     retryable: bool = False       # 该错误是否为瞬态、值得重试
-    error_class: str = ""         # 错误类别（http_transient/http_permanent/network/parse/config）
+    error_class: str = ""         # 错误类别（http_transient/http_permanent/network/parse/config/contract_mismatch/queue_*）
+    # P4：把端到端耗时拆成排队等待与模型推理，便于定位"慢的是排队还是推理"
+    queue_wait_s: float = 0.0
+    inference_s: float = 0.0
+    # P2：返回体是否满足规则声明的 Schema（False 时 error_class=contract_mismatch）
+    contract_ok: bool = True
 
     @property
     def ok(self) -> bool:
@@ -57,14 +67,87 @@ class VlmAnalyzer(Protocol):
         ...
 
 
-def _extract_json(text: str) -> dict[str, Any]:
-    """从模型回复里抠出 JSON 对象，容忍 ```json 包裹与前后文字。"""
+# 常见字段名别名：模型把 Schema 字段名翻译/改写时仍可读出结论。
+_KEY_ALIASES: dict[str, tuple[str, ...]] = {
+    "is_event": (
+        "is_event", "isevent", "isEvent", "event", "hit", "is_hit", "occurred",
+        "是否发生", "是否摔倒", "是否命中", "是否异常", "发生", "命中", "有事件", "是否",
+    ),
+    "confidence": ("confidence", "conf", "score", "置信度", "置信度分数", "置信分", "把握"),
+    "reason": ("reason", "原因", "判断依据", "依据", "理由", "判定依据"),
+    "description": ("description", "desc", "画面描述", "描述", "内容描述"),
+}
+
+
+def _alias_keys(key: str) -> set[str]:
+    """为一个规范字段名生成可接受的别名集合（含自定义 verdict_key 的宽松形式）。"""
+    low = (key or "").strip().lower()
+    aliases = set(_KEY_ALIASES.get(low, ()))
+    aliases.update({key, low, low.replace("_", ""), low.replace("-", "")})
+    return aliases
+
+
+def _normalize_keys(obj: dict[str, Any], keys: tuple[str, ...]) -> dict[str, Any]:
+    """把别名字段复制到规范字段名，返回浅拷贝（不改原始 raw，保留审计原貌）。"""
+    out = dict(obj)
+    lookup = {str(k).strip().lower(): k for k in obj}
+    for key in keys:
+        if key in out:
+            continue
+        for alias in _alias_keys(key):
+            hit = lookup.get(alias.strip().lower())
+            if hit is not None:
+                out[key] = obj[hit]
+                break
+    return out
+
+
+def _extract_json(text: str, verdict_key: str = "is_event") -> dict[str, Any]:
+    """从模型回复里抠出 JSON 对象。
+
+    比"首个 { 到末个 }"更稳：用 JSONDecoder 逐位置扫描所有可解析对象，
+    容忍 ```json 包裹、前后解释文字、以及「说明对象 + 结论对象」并列返回。
+    优先选含 verdict_key（或其别名）的对象；都没有时返回信息量最大的那个。
+    """
     if not text:
         raise ValueError("VLM 返回空内容")
-    start, end = text.find("{"), text.rfind("}")
-    if start < 0 or end <= start:
+    decoder = json.JSONDecoder()
+    spans: list[tuple[int, int, dict[str, Any]]] = []
+    for i, ch in enumerate(text):
+        if ch != "{":
+            continue
+        try:
+            obj, end = decoder.raw_decode(text, i)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            spans.append((i, end, obj))
+    if not spans:
         raise ValueError(f"VLM 未返回 JSON: {text[:200]!r}")
-    return json.loads(text[start : end + 1])
+    # 只保留"顶层"对象：从嵌套 { 解析出的子对象不应覆盖原始返回，
+    # 否则证据里 raw 会丢掉外层包装（D19 要求保留模型原始返回供审计）。
+    tops = [
+        s for s in spans
+        if not any(o[0] < s[0] and s[1] <= o[1] for o in spans)
+    ]
+    candidates = [s[2] for s in (tops or spans)]
+    aliases = _alias_keys(verdict_key)
+    for obj in candidates:
+        if any(str(k).strip().lower() in aliases for k in obj):
+            return obj
+
+    def has_nested_verdict(obj: dict[str, Any]) -> bool:
+        for value in obj.values():
+            children = value if isinstance(value, (list, tuple)) else [value]
+            for child in children:
+                if isinstance(child, dict) and any(
+                    str(k).strip().lower() in aliases for k in child
+                ):
+                    return True
+        return False
+
+    # 嵌套结构里含判定字段的优先，其次取字段最多的（说明性对象通常字段很少）
+    return max(candidates, key=lambda o: (has_nested_verdict(o), len(o)))
 
 
 def _trim_frames(frames: list[Any], limit: int) -> list[Any]:
@@ -79,31 +162,163 @@ def _trim_frames(frames: list[Any], limit: int) -> list[Any]:
 
 
 def _find_verdict_object(raw: dict[str, Any], verdict_key: str) -> dict[str, Any]:
-    """兼容模型把判定值填回 Schema 后返回的嵌套结构。
+    """兼容模型把判定值填回 Schema 后返回的嵌套/数组结构，并归一字段名。
 
     某些 OpenAI 兼容服务在 response_format=json_object + prompt 内嵌 Schema 的约束下，
     会返回 ``{"type": "object", "properties": {"is_event": true, ...}}``，
     而不是 Schema 的实例 ``{"is_event": true, ...}``。只读最外层会把 true 误判为
-    false。这里按常见包装层逐级查找实际判定对象，同时保留原始 raw 供证据审计。
+    false。这里 BFS 逐级查找实际判定对象（含 list 包裹），保留原始 raw 供证据审计。
     """
-    pending: list[dict[str, Any]] = [raw]
+    pending: list[Any] = [raw]
     seen: set[int] = set()
+    aliases = _alias_keys(verdict_key)
+    norm_keys: tuple[str, ...] = (verdict_key, "confidence", "reason", "description")
+    pool: list[dict[str, Any]] = []
+
+    def collect(value: Any) -> None:
+        """递归收集所有层级的 dict，供判定对象跨层补齐 confidence/reason。"""
+        if isinstance(value, dict):
+            if all(id(value) != id(x) for x in pool):
+                pool.append(value)
+            for child in value.values():
+                collect(child)
+        elif isinstance(value, (list, tuple)):
+            for child in value:
+                collect(child)
+
+    collect(raw)
+
+    def backfill(obj: dict[str, Any]) -> dict[str, Any]:
+        """判定字段在 A 层、置信/reason 在 B 层时，从遍历过的层里补齐。"""
+        out = dict(obj)
+        for key in norm_keys:
+            if key in out:
+                continue
+            for src in pool:
+                cand = _normalize_keys(src, (key,))
+                if key in cand:
+                    out[key] = cand[key]
+                    break
+        return out
+
     while pending:
         item = pending.pop(0)
-        if id(item) in seen:
+        if isinstance(item, (list, tuple)):
+            pending.extend(item)
+            continue
+        if not isinstance(item, dict) or id(item) in seen:
             continue
         seen.add(id(item))
-        if verdict_key in item:
-            return item
+        pool.append(item)
+        normalized = _normalize_keys(item, norm_keys)
+        if any(str(k).strip().lower() in aliases for k in normalized):
+            return backfill(normalized)
         # 优先检查已知包装层，避免先碰到无关描述字段。
-        wrapper_keys = ("properties", "json", "data", "output", "result")
+        wrapper_keys = ("properties", "json", "data", "output", "result", "results", "items")
         wrappers = [item.get(key) for key in wrapper_keys]
-        pending.extend(child for child in wrappers if isinstance(child, dict))
+        pending.extend(child for child in wrappers if isinstance(child, (dict, list, tuple)))
         pending.extend(
             child for child in item.values()
-            if isinstance(child, dict) and all(child is not wrapper for wrapper in wrappers)
+            if isinstance(child, (dict, list, tuple)) and all(child is not wrapper for wrapper in wrappers)
         )
-    return raw
+    return backfill(_normalize_keys(raw, norm_keys))
+
+
+def _coerce_bool(value: Any) -> Any:
+    """把字符串/数值布尔归一成 bool，其余原样返回（便于与 verdict_value 比较）。"""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in {"true", "1", "yes", "y", "是", "命中", "发生", "有", "hit", "on"}:
+            return True
+        if low in {"false", "0", "no", "n", "否", "未命中", "未发生", "无", "off"}:
+            return False
+    return value
+
+
+def _coerce_float(value: Any) -> float:
+    """置信度归一：数值、数值字符串、百分号字符串都可读。"""
+    if isinstance(value, bool):
+        return 1.0 if value else 0.0
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        raw = value.strip()
+        try:
+            num = float(raw.rstrip("%").strip())
+        except ValueError:
+            return 0.0
+        return num / 100.0 if raw.endswith("%") and num > 1 else num
+    return 0.0
+
+
+def validate_response_contract(
+    obj: dict[str, Any],
+    schema: dict[str, Any],
+    *,
+    verdict_key: str,
+    confidence_key: str,
+) -> list[str]:
+    """按规则声明的 Schema 校验判定对象，返回问题描述（空列表=契约满足）。
+
+    只做"必然导致判定失效"的校验：判定/置信字段是否存在、required 是否齐全、
+    boolean/number/string 类型是否可归一。额外字段一律容忍（模型爱加解释）。
+    schema={} 或没有 properties 时跳过结构校验，但判定字段仍必须存在。
+    """
+    problems: list[str] = []
+    # 只有判定/置信字段是"硬必填"；reason/description 等解释性字段经常省略，
+    # 不该把一次有效判定打成契约失败（只记 warning）。
+    hard_keys = {verdict_key, confidence_key}
+    if verdict_key not in obj:
+        problems.append(f"缺少判定字段 {verdict_key}（含别名也未找到）")
+    props = schema.get("properties") if isinstance(schema, dict) else None
+    required = (schema.get("required") or []) if isinstance(schema, dict) else []
+    for key in required:
+        if key not in obj:
+            if key in hard_keys:
+                problems.append(f"缺少必填字段 {key}")
+            else:
+                logger.info("VLM 返回缺少解释性字段 %s（不影响判定，已容忍）", key)
+    if isinstance(props, dict) and props:
+        for key, spec in props.items():
+            if not isinstance(spec, dict):
+                continue
+            typ = spec.get("type")
+            if key in ("type", "required"):
+                continue
+            if key not in obj or typ not in ("boolean", "number", "integer", "string"):
+                continue
+            value = obj[key]
+            if typ == "boolean" and not isinstance(_coerce_bool(value), bool):
+                problems.append(f"{key} 应为 boolean，实际 {value!r}")
+            elif typ in ("number", "integer") and not isinstance(value, (int, float, str)):
+                problems.append(f"{key} 应为 number，实际 {value!r}")
+            elif typ == "string" and not isinstance(value, (str, int, float)):
+                problems.append(f"{key} 应为 string，实际 {value!r}")
+        if verdict_key not in props:
+            problems.append(f"判定字段 {verdict_key} 不在 vlm_schema.properties 中")
+        # confidence_key 允许不在 properties 里（Schema 常只声明最小字段集），
+        # 缺字段时 conf=0 被阈值挡掉并在日志里可见，不按契约失败处理。
+    return problems
+
+
+def interpret_verdict(
+    obj: dict[str, Any],
+    *,
+    verdict_key: str,
+    verdict_value: Any,
+    confidence_key: str,
+    confidence_threshold: float,
+) -> tuple[bool, float, str, str]:
+    """从归一后的判定对象读出 (命中, 置信度, reason, description)。"""
+    hit = _coerce_bool(obj.get(verdict_key)) == _coerce_bool(verdict_value)
+    conf = _coerce_float(obj.get(confidence_key, 0.0))
+    reason = str(obj.get("reason", "") or "")
+    description = str(obj.get("description", "") or "")
+    return bool(hit and conf >= confidence_threshold), conf, reason, description
 
 
 # 确定性错误：重试多少次都一样，直接判失败，不再触发新一轮门控/候选。
@@ -139,6 +354,8 @@ def classify_vlm_error(error: str, status_code: int | None = None) -> tuple[bool
             return False, "http_permanent"
         if status_code >= 500:
             return True, "http_transient"
+    if "契约不匹配" in error or "contract" in low:
+        return False, "contract_mismatch"
     if any(k in low for k in _CONFIG_KEYWORDS) and "json" not in low:
         return False, "config"
     if any(k in low for k in _NETWORK_KEYWORDS):
@@ -213,7 +430,7 @@ class VlmClient:
         if not frames:
             return VlmVerdict(False, 0.0, "无帧可分析", {}, error="空帧列表")
         # 上下文预算裁剪：宁可少送几帧，也不要让整次请求被 400 拒掉（D15）。
-        # 必须保留首尾：摔倒判定依赖“变化前”和“持续不起”的两端证据，不能简单截掉尾部。
+        # 必须保留首尾：摔倒判定依赖"变化前"和"持续不起"的两端证据，不能简单截掉尾部。
         limit = self.max_frames
         used = _trim_frames(frames, limit)
         dropped = max(0, len(frames) - len(used))
@@ -258,23 +475,56 @@ class VlmClient:
                 raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:300]}")
             data = resp.json()
             text = data["choices"][0]["message"]["content"]
-            raw = _extract_json(text)
+            raw = _extract_json(text, verdict_key)
             verdict_obj = _find_verdict_object(raw, verdict_key)
 
-            hit = verdict_obj.get(verdict_key) == verdict_value
             try:
-                conf = float(verdict_obj.get(confidence_key, 0.0))
-            except (TypeError, ValueError):
-                conf = 0.0
-            reason = str(verdict_obj.get("reason", ""))
+                raw_json = json.dumps(raw, ensure_ascii=False)
+            except (TypeError, ValueError):  # pragma: no cover - raw 已是 dict
+                raw_json = repr(raw)
+
+            # P2：契约不匹配 ≠ 模型判未命中。前者是 Schema/提示词配置问题，
+            # 必须显性报错而不是静默走"未命中"，否则永远查不出为什么不告警。
+            problems = validate_response_contract(
+                verdict_obj, schema, verdict_key=verdict_key, confidence_key=confidence_key
+            )
+            if problems:
+                detail = "；".join(problems)
+                logger.warning("VLM 返回契约不匹配: %s；raw=%s", detail, raw_json)
+                return VlmVerdict(
+                    False, 0.0, "", raw, elapsed_s=time.monotonic() - started,
+                    error=f"VLM 返回契约不匹配: {detail}",
+                    retryable=False, error_class="contract_mismatch", contract_ok=False,
+                    frames_used=len(used), frames_dropped=dropped,
+                    inference_s=time.monotonic() - started,
+                )
+
+            is_event, conf, reason, description = interpret_verdict(
+                verdict_obj,
+                verdict_key=verdict_key, verdict_value=verdict_value,
+                confidence_key=confidence_key, confidence_threshold=confidence_threshold,
+            )
+            # 无论命中与否都打印模型原始判定：之前只有 HTTP 200 OK 没有结果正文，
+            # 排查"放行 VLM 后为什么没告警"时看不到模型到底判了什么。这里把完整 JSON
+            # （含 description / reason）打出来，便于审计多帧综合结论与身份线索。
+            elapsed = time.monotonic() - started
+            logger.info(
+                "VLM 判定结果: %s=%s（期望 %s），%s=%.2f（阈值 %.2f）→ %s；"
+                "reason=%s；description=%s；raw=%s",
+                verdict_key, verdict_obj.get(verdict_key), verdict_value,
+                confidence_key, conf, confidence_threshold,
+                "命中" if is_event else "未命中",
+                reason or "(空)", description or "(空)", raw_json,
+            )
             return VlmVerdict(
-                is_event=bool(hit and conf >= confidence_threshold),
+                is_event=is_event,
                 confidence=conf,
                 reason=reason,
                 raw=raw,
-                elapsed_s=time.monotonic() - started,
+                elapsed_s=elapsed,
                 frames_used=len(used),
                 frames_dropped=dropped,
+                inference_s=elapsed,
             )
         except Exception as exc:  # noqa: BLE001
             retryable, error_class = classify_vlm_error(str(exc), status_code)
@@ -282,6 +532,7 @@ class VlmClient:
                 False, 0.0, "", {}, elapsed_s=time.monotonic() - started, error=str(exc),
                 frames_used=len(used), frames_dropped=dropped,
                 retryable=retryable, error_class=error_class,
+                inference_s=time.monotonic() - started,
             )
 
 
@@ -313,14 +564,14 @@ class StubVlm:
         if isinstance(item, VlmVerdict):
             return item
         raw = dict(item)
-        hit = raw.get(verdict_key) == verdict_value
-        try:
-            conf = float(raw.get(confidence_key, 0.0))
-        except (TypeError, ValueError):
-            conf = 0.0
+        obj = _normalize_keys(raw, (verdict_key, confidence_key, "reason", "description"))
+        is_event, conf, reason, _ = interpret_verdict(
+            obj, verdict_key=verdict_key, verdict_value=verdict_value,
+            confidence_key=confidence_key, confidence_threshold=confidence_threshold,
+        )
         return VlmVerdict(
-            is_event=bool(hit and conf >= confidence_threshold),
+            is_event=is_event,
             confidence=conf,
-            reason=str(raw.get("reason", "")),
+            reason=reason,
             raw=raw,
         )

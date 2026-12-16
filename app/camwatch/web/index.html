@@ -61,6 +61,12 @@
   .chk{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--muted)}
   .adv{border-top:1px dashed var(--line);margin:14px 0 10px;padding-top:10px;font-size:12px;color:var(--muted)}
   .thumb{width:88px;height:52px;object-fit:cover;border-radius:6px;border:1px solid var(--line);background:#f3f4f6;cursor:zoom-in}
+  .face-thumbs{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+  .face-thumb{position:relative;width:64px}
+  .face-thumb img{width:64px;height:64px;object-fit:cover;border-radius:8px;border:1px solid var(--line);background:#f3f4f6;cursor:zoom-in;display:block}
+  .face-thumb .del{position:absolute;top:-6px;right:-6px;width:20px;height:20px;line-height:18px;text-align:center;border-radius:50%;background:var(--err,#dc2626);color:#fff;font-size:13px;cursor:pointer;border:2px solid #fff;padding:0}
+  .face-thumb .ts{display:block;font-size:10px;color:var(--muted);text-align:center;margin-top:3px;white-space:nowrap}
+  .face-item-time{font-size:11px;color:var(--muted);margin-top:2px}
   #evidenceModal .box{width:min(1200px,100%)}
   #evidencePreview{display:block;max-width:100%;max-height:78vh;margin:0 auto;object-fit:contain;border-radius:8px;background:#f3f4f6}
   .toast{position:fixed;right:18px;bottom:18px;background:#111827;color:#fff;padding:9px 14px;border-radius:8px;font-size:13px;opacity:0;transform:translateY(8px);transition:.2s;z-index:80}
@@ -101,6 +107,7 @@
       <div class="row">
         <span class="tag muted" id="tzTag" title="界面时间显示时区（可在 .env 用 CAMWATCH_TIMEZONE 配置）">…</span>
         <span class="tag" id="modeTag">…</span>
+        <span class="tag muted" id="queueTag" title="全局 VLM 队列：等待数 / 容量 · 在途数 / 并发上限；连续上升会告警">队列 …</span>
         <button class="btn sm" onclick="reloadAll()">刷新</button>
       </div>
     </header>
@@ -186,7 +193,10 @@
         <h3>家人库（陌生人判定依据）</h3>
         <div class="hint muted" style="margin-bottom:10px">
           每张照片只用人脸向量，不保存原始画面用于比对；照片按姓名存到
-          <code id="faceDir">data/known_faces</code>。
+          <code id="faceDir">data/known_faces</code>。<br>
+          <b>同一人的多角度照片要放在同一个姓名目录下</b>（每个目录 = 一个人），
+          拆成多个"姓名"会让家人库把同一个人当成多个不同人、阈值标定失真。
+          现场标定：<code>.venv/bin/python scripts/calibrate_face_threshold.py</code>。
         </div>
         <div class="grid2" id="faceBody"></div>
       </div>
@@ -361,10 +371,31 @@ function loadView() {
 /* ---------------- status ---------------- */
 const STATE_TAG = { idle: ['ok', '巡检中'], triggered: ['warn', '加密采样'], vlm: ['info', 'VLM 判定'], cooldown: ['', '冷却'], connecting: ['info', '连接中'], stopped: ['', '已停止'], error: ['bad', '错误'] };
 
+/* P1：把全局 VLM 队列（含积压趋势告警）与流缓冲队列画进运行状态页。 */
+function queueTagHtml(q) {
+  if (!q || !q.enabled) return '<span class="tag muted" id="queueTag">队列 未启用</span>';
+  const cls = q.backlog_alert ? 'tag bad' : (q.queued > 0 ? 'tag warn' : 'tag');
+  const trend = q.depth_trend === 'rising' ? '↑' : q.depth_trend === 'falling' ? '↓' : '→';
+  const tip = `等待 ${q.queued}/${q.queue_max} · 在途 ${q.inflight}/${q.max_concurrency} · 最老等待 ${q.oldest_wait_s}s · 连续上升 ${q.rising_streak} 次 · 排队超时 ${q.wait_timeouts} 次`;
+  return `<span class="${cls}" id="queueTag" title="${esc(tip)}">队列 ${q.queued}/${q.queue_max} ${trend}${q.backlog_alert ? ' ⚠积压' : ''}</span>`;
+}
+function queueCellHtml(s) {
+  const q = s.vlm_queue, d = s.delay_queue || {};
+  if (!q || !q.enabled) return '';
+  const trend = q.depth_trend === 'rising' ? '↑' : q.depth_trend === 'falling' ? '↓' : '→';
+  const detail = `等待 ${q.queued}/${q.queue_max} ${trend} · 在途 ${q.inflight}/${q.max_concurrency}`
+    + ` · 最老 ${q.oldest_wait_s}s · 超时 ${q.wait_timeouts}`
+    + (d.delay_queue_len ? ` · 缓冲 ${d.delay_queue_len}/${d.delay_queue_cap}` : '');
+  return `<div class="muted" style="font-size:11px;white-space:nowrap" title="${esc(detail)}">${esc(detail)}</div>`
+    + (q.backlog_alert ? `<div style="color:var(--bad);font-size:11px">⚠ ${esc(q.backlog_reason)}</div>` : '');
+}
+
 async function loadStatus() {
   try {
     S.status = await api('/api/status');
     S.cameras = await api('/api/cameras');
+    // 每 2 秒随状态刷新队列趋势告警（reloadAll 的 health 只在页面加载时取一次）
+    if (S.status.length && $('queueTag')) $('queueTag').outerHTML = queueTagHtml(S.status[0].vlm_queue);
   } catch (e) { $('statusBody').textContent = '读取失败: ' + e.message; return; }
   const camName = Object.fromEntries(S.cameras.map(c => [c.id, c.name]));
   if (!S.status.length) { $('statusBody').className = 'empty'; $('statusBody').textContent = '还没有摄像头。先到「摄像头」页新增一个。'; return; }
@@ -377,10 +408,11 @@ async function loadStatus() {
         <td><b>${esc(camName[s.camera_id] || s.camera_name || s.camera_id)}</b></td>
         <td><span class="tag ${cls}">${label}</span></td>
         <td><div class="mono">${esc(s.active_rule || '—')}</div><div class="muted" style="font-size:12px">${esc(s.message || '')}</div>
+            ${(s.rules || []).length ? `<div style="margin-top:4px">${s.rules.map(r => `<div class="muted" style="font-size:11px">· ${esc(r.rule_name || r.rule_id)}: ${esc(r.state)} ${esc((r.message || '').slice(0, 46))}</div>`).join('')}</div>` : ''}
             ${s.last_error ? `<div style="color:var(--bad);font-size:12px">${esc(s.last_error)}</div>` : ''}</td>
         <td class="mono">${s.samples_total}</td><td class="mono" title="P1-3 后台预取小图帧数">${s.prefetch_frames ?? 0}</td>
         <td class="mono" title="单 RTSP 连接；解码 ${s.decoded_fps ?? 0}fps；最新帧 ${s.last_frame_age_s ?? 0}s。累计重建次数 / 当前连接寿命：${esc(s.stream_reconnect_reason || '尚未重建')}">${s.rtsp_connections ?? 1}<span class="muted"> / ${Math.round(s.stream_opened_age_s ?? 0)}s</span><div class="muted" style="font-size:11px">${s.decoded_fps ?? 0}fps · ${s.last_frame_age_s ?? 0}s</div></td><td class="mono">${s.yolo_hits}</td>
-        <td class="mono">${s.vlm_calls}</td><td class="mono">${s.incidents}</td>
+        <td class="mono">${s.vlm_calls}${s.vlm_inflight ? `<span class="muted"> +${s.vlm_inflight} 在途</span>` : ''}${queueCellHtml(s)}</td><td class="mono">${s.incidents}</td>
         <td class="mono" title="先行候选 / 复核完成 / 复核误报">${s.candidates_sent ?? 0}<span class="muted"> / ${s.reviews_done ?? 0} / ${s.false_positives ?? 0}</span></td>
         <td style="white-space:nowrap">
           <button class="btn sm" onclick="camAction('${s.camera_id}','start')">启动</button>
@@ -595,8 +627,19 @@ const RULE_FIELDS = [
   ['candidate_first', '候选先行告警·C2', 'bool', 'advanced'],
   ['candidate_notify', '粗判立即发告警·C2增强', 'bool', 'advanced'],
   ['verdict_key', '判定字段', 'text', 'advanced'],
+  ['verdict_value', '判定命中值', 'text', 'advanced'],
+  ['confidence_key', '置信字段', 'text', 'advanced'],
+  ['vlm_schema', 'VLM 输出 Schema (JSON)', 'json', 'advanced'],
   ['vlm_prompt', 'VLM 提示词', 'textarea', 'advanced'],
 ];
+
+/* P2：VLM 输出契约默认值，与后端 models.DEFAULT_VLM_SCHEMA 保持一致。 */
+const DEFAULT_VLM_SCHEMA = { type: 'object', properties: {
+  is_event: { type: 'boolean', description: '画面中是否正在发生该事件' },
+  confidence: { type: 'number', minimum: 0, maximum: 1 },
+  reason: { type: 'string', description: '判断依据，简短' },
+  description: { type: 'string', description: '画面内容客观描述' }
+}, required: ['is_event', 'confidence', 'reason'] };
 
 /* 数值字段的合法边界，与后端 models.py 的 Field(ge/le) 严格一致。
    min/max 只拦"必然出错"的值；括号里的建议区间见 USER_GUIDE §6.2。 */
@@ -626,6 +669,7 @@ function ruleHintsHtml() {
       · <b>持续确认 与 巡检周期</b>：pose_confirm_s 在每个评估点上累计，不是连续采样；确认时长小于巡检周期时延迟≈2×巡检周期。motion 模式在运动期走高频节拍可缓解这一点。<br>
       · <b>C2 候选先行</b>：开启后门控通过即先落一条候选事件（独立类型 <code>规则id_candidate</code>）。「粗判立即发告警」开=门控通过即告警（&lt;3s），VLM 复核只更新状态、先发通知不撤回；关=粗判只落本地记录(coarse_only)不告警，VLM 命中才升级正式事件并补发告警、未命中静默标记误报（误报零打扰）。默认关闭。<br>
       · <b>前置缓冲 与 容量</b>：pre_buffer_s 超过预取环形缓冲能力（ring_max_frames ÷ prefetch_fps 秒）后会被截断，多余部分不生效。<br>
+      · <b>VLM 输出契约</b>：「判定字段」「置信字段」必须出现在「VLM 输出 Schema」的 <code>properties</code> 里；「判定命中值」要与判定字段的 <code>type</code> 一致（boolean 用 true/false）。改判定字段时必须同步改 Schema，否则 VLM 仍按旧字段输出、判定永远不命中。<br>
       · 数值超界会被拒绝；鼠标悬停任一输入框可看单项合法范围与建议值。
     </div></div>`;
 }
@@ -642,6 +686,21 @@ function validateRulePayload(p) {
     errs.push('object/motion 模式要求「窗口时长」>0；单帧快照请改用 schedule 模式');
   if (Number(p.window_s) > 0 && Number(p.active_interval_s) >= Number(p.window_s))
     errs.push('「触发后周期」必须小于「窗口时长」，否则窗口只有 1 帧');
+  /* P2：判定字段/置信字段/命中值 与 Schema 联动校验 */
+  let schema = null;
+  try { schema = p.vlm_schema ? (typeof p.vlm_schema === 'string' ? JSON.parse(p.vlm_schema) : p.vlm_schema) : null; }
+  catch (e) { errs.push('「VLM 输出 Schema」不是合法 JSON'); }
+  if (schema) {
+    const props = (schema && typeof schema === 'object') ? (schema.properties || {}) : {};
+    if (Object.keys(props).length) {
+      if (!(p.verdict_key in props)) errs.push(`判定字段 ${p.verdict_key} 不在 Schema.properties 中`);
+      if (!(p.confidence_key in props)) errs.push(`置信字段 ${p.confidence_key} 不在 Schema.properties 中`);
+      const typ = (props[p.verdict_key] || {}).type;
+      const val = String(p.verdict_value).toLowerCase();
+      if (typ === 'boolean' && !['true', 'false', '1', '0'].includes(val))
+        errs.push(`判定字段是 boolean，「判定命中值」应为 true/false，当前 ${p.verdict_value}`);
+    } else errs.push('「VLM 输出 Schema」缺少 properties');
+  }
   return errs;
 }
 
@@ -649,7 +708,7 @@ function fieldHtml(f, v) {
   const [key, label, kind] = f;
   const id = 'rf_' + key;
   if (kind === 'bool') return `<div class="field"><label>${label}</label><label class="chk"><input id="${id}" type="checkbox" ${v ? 'checked' : ''}/> 开启</label></div>`;
-  if (kind === 'textarea') return `<div class="field full"><label>${label}</label><textarea id="${id}" rows="5">${esc(v || '')}</textarea></div>`;
+  if (kind === 'textarea' || kind === 'json') return `<div class="field full"><label>${label}</label><textarea id="${id}" rows="${kind === 'json' ? 8 : 5}" ${kind === 'json' ? 'class="mono" spellcheck="false"' : ''}>${esc(v || '')}</textarea></div>`;
   if (kind.startsWith('select:')) {
     const opts = kind.slice(7).split(',');
     return `<div class="field"><label>${label}</label><select id="${id}">${opts.map(o => `<option value="${o}" ${v === o ? 'selected' : ''}>${o}</option>`).join('')}</select></div>`;
@@ -668,15 +727,19 @@ function fieldHtml(f, v) {
 /* 渲染规则表单：通用配置直接展开，高级配置放在默认收起的 <details> 里。
    <details> 收起时输入框仍在 DOM 中，saveRule() 可照常读写。 */
 function renderRuleForm(v) {
+  // P2：把对象/布尔值转成表单可编辑的文本（保存时再还原）
+  const view = { ...v };
+  if (view.vlm_schema && typeof view.vlm_schema === 'object') view.vlm_schema = JSON.stringify(view.vlm_schema, null, 2);
+  if (typeof view.verdict_value === 'boolean') view.verdict_value = String(view.verdict_value);
   const common = RULE_FIELDS.filter(f => f[3] !== 'advanced');
   const advanced = RULE_FIELDS.filter(f => f[3] === 'advanced');
   return `
     <div class="section-title">通用配置</div>
-    <div class="formgrid">${common.map(f => fieldHtml(f, v[f[0]])).join('')}</div>
+    <div class="formgrid">${common.map(f => fieldHtml(f, view[f[0]])).join('')}</div>
     <details class="adv-group">
       <summary>高级配置 <span class="muted">采样周期、VLM 与各类阈值等（需 IT / 大模型知识，点击展开）</span></summary>
       <div class="formgrid">
-        ${advanced.map(f => fieldHtml(f, v[f[0]])).join('')}
+        ${advanced.map(f => fieldHtml(f, view[f[0]])).join('')}
         ${ruleHintsHtml()}
       </div>
     </details>`;
@@ -697,7 +760,9 @@ function newRule() {
     use_pose: false, pose_fall_threshold: 0.6, pose_confirm_s: 1.5, use_face: false, face_threshold: 0.45,
     face_empty_as_stranger: true,
     motion_hold_s: 8, motion_threshold: 0.02, candidate_first: false, candidate_notify: true,
-    verdict_key: 'is_event', save_evidence: true, vlm_prompt: '' };
+    verdict_key: 'is_event', verdict_value: 'true', confidence_key: 'confidence',
+    vlm_schema: JSON.stringify(DEFAULT_VLM_SCHEMA, null, 2),
+    save_evidence: true, vlm_prompt: '' };
   S.editing = { mode: 'new' };
   $('ruleModalTitle').textContent = '新建规则';
   $('ruleForm').innerHTML = renderRuleForm(blank);
@@ -714,6 +779,16 @@ async function saveRule() {
     if (kind === 'bool') payload[key] = el.checked;
     else if (kind === 'csv') payload[key] = el.value.split(',').map(s => s.trim()).filter(Boolean);
     else if (kind === 'number') payload[key] = Number(el.value);
+    else if (kind === 'json') {
+      try { payload[key] = JSON.parse(el.value); }
+      catch (e) { toast('「VLM 输出 Schema」不是合法 JSON', true); return; }
+    }
+    else if (key === 'verdict_value') {
+      const raw = el.value.trim(), low = raw.toLowerCase();
+      payload[key] = ['true', '1', 'yes', '是'].includes(low) ? true
+        : ['false', '0', 'no', '否'].includes(low) ? false
+        : (raw !== '' && Number.isFinite(Number(raw)) ? Number(raw) : raw);
+    }
     else payload[key] = el.value;
   }
   const errs = validateRulePayload(payload);
@@ -753,7 +828,8 @@ async function loadIncidents() {
       const frameTip = frameInfo ? `选帧: ${frameInfo.strategy}，触发后 ${frameInfo.after_trigger_s ?? 0}s，姿态分 ${frameInfo.pose_score ?? '—'}` : '';
       return `<tr>
         <td><input type="checkbox" class="inc-sel" value="${i.id}" ${S.selectedIds.has(i.id) ? 'checked' : ''} onchange="toggleIncSel('${i.id}', this.checked)"/></td>
-        <td class="mono">${esc((i.ts || '').slice(0, 19).replace('T', ' '))}</td>
+        <td class="mono">${esc((i.ts || '').slice(0, 19).replace('T', ' '))}
+          ${i.created_ts && i.event_ts ? `<div class="muted" style="font-size:11px" title="事发 ${esc(i.event_ts)} · 落库 ${esc(i.created_ts)} · VLM 排队 ${Number((i.evidence||{}).vlm_queue_wait_s || 0).toFixed(1)}s / 推理 ${Number((i.evidence||{}).vlm_inference_s || 0).toFixed(1)}s">落库 ${esc(i.created_ts.slice(11, 19))} · 延迟 ${Number((i.evidence || {}).analysis_delay_s || 0).toFixed(1)}s</div>` : ''}</td>
         <td>${esc(camName[i.camera_id] || i.camera_id)}</td>
         <td><span class="tag ${i.severity === 'critical' ? 'bad' : i.severity === 'high' ? 'warn' : ''}">${esc(i.incident_type)}</span>${i.is_candidate ? `<div style="margin-top:4px"><span class="tag ${i.review_status === 'false_positive' ? 'bad' : i.review_status === 'confirmed' ? '' : 'warn'}" title="候选粗判复核状态">${i.review_status === 'confirmed' ? '已确认' : i.review_status === 'false_positive' ? '误报' : i.review_status === 'coarse_only' ? '粗判·本地' : i.review_status === 'failed' ? '复核失败' : i.review_status === 'superseded' ? '已被取代' : '复核中'}</span></div>` : ''}${gates ? `<div class="muted" style="font-size:11px">初筛: ${esc(gates)}</div>` : ''}</td>
         <td><b>${esc(i.title)}</b><div class="muted" style="font-size:12px">${esc(i.detail || '')}</div></td>
@@ -854,11 +930,65 @@ async function loadFaces() {
   S.faces = await api('/api/faces');
   $('faceDir').textContent = S.faces.dir;
   const people = Object.entries(S.faces.people || {});
+  const photos = S.faces.photos || {};
   $('faceBody').innerHTML = people.length
-    ? people.map(([n, c]) => `<div class="card" style="margin:0"><b>${esc(n)}</b><div class="muted" style="font-size:12px">${c} 张有效人脸</div></div>`).join('')
+    ? people.map(([n, c]) => {
+        const imgs = (photos[n] || []).map(p => {
+          const f = p.file || p;  // 兼容旧结构（纯文件名字符串）
+          const ts = p.ts || '';
+          const url = `/api/faces/photo/${encodeURIComponent(n)}/${encodeURIComponent(f)}`;
+          const tip = `${n} / ${f}${ts ? ' · 上传于 ' + ts : ''}`;
+          return `<div class="face-thumb"><img data-face-src="${esc(url)}" data-face-title="${esc(tip)}" alt="${esc(n)} 已录入照片，点击放大" title="点击放大 · ${esc(tip)}" onclick="showFacePhoto(this)"/><button class="del" title="删除这张照片" onclick="deleteFacePhoto('${esc(n)}','${esc(f)}')">×</button><span class="ts">${esc(ts)}</span></div>`;
+        }).join('');
+        return `<div class="card" style="margin:0"><b>${esc(n)}</b><div class="muted" style="font-size:12px">${c} 张有效人脸${c < 3 ? '<span style="color:var(--warn)"> · 建议补到 3~5 张不同角度</span>' : ''}</div><div class="face-thumbs">${imgs || '<span class="muted" style="font-size:12px">无原图可查看</span>'}</div></div>`;
+      }).join('')
     : `<div class="empty">家人库为空。陌生人规则的「家人库空时见到人即陌生人」开关开启时，检出人脸即触发事件；关掉则库空跳过（宁可放过，也不误报）。</div>`;
   if (!S.faces.enabled) $('faceBody').innerHTML += `<div class="empty" style="color:var(--warn)">当前未启用人脸比对（CAMWATCH_FACE_ENABLED=0 或演示模式）。</div>`;
   if (S.faces.fallback) $('faceBody').innerHTML += `<div class="empty" style="color:var(--warn)">${esc(S.faces.message || '人脸比对不可用，陌生人规则已退回纯 VLM 判断')}</div>`;
+  fillFaceImages();
+}
+
+/* 家人照片走鉴权接口加载（fetch+blob，令牌不进 URL），与证据图同一机制 */
+function fillFaceImages() {
+  document.querySelectorAll('img[data-face-src]').forEach(async (img) => {
+    try {
+      const res = await fetch(img.dataset.faceSrc, { headers: authHeaders() });
+      if (!res.ok) { img.style.display = 'none'; return; }
+      if (img._objectUrl) URL.revokeObjectURL(img._objectUrl);
+      img._objectUrl = URL.createObjectURL(await res.blob());
+      img.src = img._objectUrl;
+    } catch (e) { img.style.display = 'none'; }
+  });
+}
+
+/* 复用证据大图弹窗查看家人照片 */
+async function showFacePhoto(img) {
+  const modal = $('evidenceModal');
+  const preview = $('evidencePreview');
+  $('evidenceTitle').textContent = `家人照片 · ${img.dataset.faceTitle || ''}`;
+  preview.removeAttribute('src');
+  modal.classList.add('on');
+  try {
+    const res = await fetch(img.dataset.faceSrc, { headers: authHeaders() });
+    if (!res.ok) throw new Error('照片加载失败');
+    const blob = await res.blob();
+    if (preview._objectUrl) URL.revokeObjectURL(preview._objectUrl);
+    preview._objectUrl = URL.createObjectURL(blob);
+    preview.src = preview._objectUrl;
+  } catch (e) {
+    closeEvidenceModal();
+    toast(e.message, true);
+  }
+}
+
+async function deleteFacePhoto(name, filename) {
+  if (!confirm(`确定删除「${name}」的这张照片（${filename}）吗？\n删除后会自动重建家人库索引。`)) return;
+  try {
+    const url = `/api/faces/photo/${encodeURIComponent(name)}/${encodeURIComponent(filename)}`;
+    await api(url, { method: 'DELETE' });
+    toast('已删除并重建索引');
+    loadFaces();
+  } catch (e) { toast(e.message, true); }
 }
 
 async function uploadFace() {
@@ -892,6 +1022,7 @@ async function reloadAll() {
     $('tzTag').textContent = '时区 ' + (h.timezone || '未知');
     $('modeTag').className = 'tag ' + (h.stub ? 'warn' : 'ok');
     $('modeTag').textContent = h.stub ? '演示模式 (stub)' : '真实模式';
+    $('queueTag').outerHTML = queueTagHtml(h.vlm_queue);
   } catch (e) { $('modeTag').textContent = '后端未就绪'; }
   [S.spaces, S.cameras, S.rules] = await Promise.all([api('/api/spaces'), api('/api/cameras'), api('/api/rules')]);
   fillSpaceSelect();

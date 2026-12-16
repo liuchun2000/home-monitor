@@ -422,8 +422,94 @@ def list_faces() -> dict[str, Any]:
         "dir": st.settings.face_dir,
         "threshold": st.settings.face_threshold,
         "people": people,
+        "photos": list_face_photos(st.settings.face_dir),
         "backend": type(st.face).__name__ if st.face is not None else None,
     }
+
+
+_IMG_EXT = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+
+
+def list_face_photos(face_dir: str) -> dict[str, list[dict[str, str]]]:
+    """列出每个人名下已录入照片：文件名 + 上传时间（文件写入时刻）。
+
+    供界面查看已录照片、避免重复上传。时间取文件 mtime（cv2.imwrite 上传时写入），
+    按本地时区格式化；读取失败留空串不影响展示。
+    """
+    from datetime import datetime
+
+    root = Path(face_dir)
+    out: dict[str, list[dict[str, str]]] = {}
+    if not root.exists():
+        return out
+    for d in sorted(p for p in root.iterdir() if p.is_dir()):
+        files: list[dict[str, str]] = []
+        for f in sorted(d.iterdir()):
+            if not (f.is_file() and f.suffix.lower() in _IMG_EXT):
+                continue
+            try:
+                ts = datetime.fromtimestamp(f.stat().st_mtime).astimezone().strftime("%Y-%m-%d %H:%M")
+            except Exception:  # noqa: BLE001
+                ts = ""
+            files.append({"file": f.name, "ts": ts})
+        if files:
+            out[d.name] = files
+    return out
+
+
+def _face_photo_path(face_dir: str, name: str, filename: str) -> Path:
+    """解析单张家人照片路径并做目录穿越校验，失败抛 400/404。"""
+    root = Path(face_dir).resolve()
+    # name 必须是单层目录名（禁止 /、..、绝对路径），filename 必须是纯文件名
+    if (
+        not name
+        or name in (".", "..")
+        or "/" in name
+        or "\\" in name
+        or Path(name).name != name
+    ):
+        raise HTTPException(400, "非法姓名")
+    if (
+        not filename
+        or filename in (".", "..")
+        or "/" in filename
+        or "\\" in filename
+        or Path(filename).name != filename
+        or Path(filename).suffix.lower() not in _IMG_EXT
+    ):
+        raise HTTPException(400, "非法文件名")
+    path = (root / name / filename).resolve()
+    if root not in path.parents:  # 解析后必须仍在家人库根目录内
+        raise HTTPException(400, "非法路径")
+    if not path.is_file():
+        raise HTTPException(404, "照片不存在")
+    return path
+
+
+@router.get("/faces/photo/{name}/{filename}")
+def face_photo(name: str, filename: str) -> FileResponse:
+    st = get_state()
+    path = _face_photo_path(st.settings.face_dir, name, filename)
+    media = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".bmp": "image/bmp", ".webp": "image/webp"}
+    return FileResponse(path, media_type=media.get(path.suffix.lower(), "image/jpeg"))
+
+
+@router.delete("/faces/photo/{name}/{filename}")
+def delete_face_photo(name: str, filename: str) -> dict[str, Any]:
+    st = get_state()
+    path = _face_photo_path(st.settings.face_dir, name, filename)
+    path.unlink()
+    # 删除后重建索引，让内存里的向量库立刻反映磁盘变化
+    people: dict[str, int] = {}
+    if st.face is not None and hasattr(st.face, "reload_gallery"):
+        try:
+            people = st.face.reload_gallery()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("删除照片后重建家人库失败: %s", exc)
+    if not people:
+        from ..vision.face import list_known_people
+        people = list_known_people(st.settings.face_dir)
+    return {"ok": True, "people": people, "photos": list_face_photos(st.settings.face_dir)}
 
 
 @router.post("/faces")
@@ -472,8 +558,21 @@ def reload_faces() -> dict[str, Any]:
 # --------------------------------------------------------------------------- status / sync
 @router.get("/status")
 def pipeline_status() -> list[dict[str, Any]]:
+    """P1：把全局 VLM 队列（含趋势告警）与 worker 的延迟队列随状态一并返回。
+
+    之前 vlm_queue 只在 /api/health 里，前端 reloadAll() 只取 stub/timezone，
+    运行状态页完全看不到排队与积压；现在每个摄像头状态都带同一份全局队列快照。
+    """
     st = get_state()
-    return [s.model_dump() for s in st.supervisor.all_status()]
+    rows = [s.model_dump() for s in st.supervisor.all_status()]
+    vq = st.vlm_executor.stats() if st.vlm_executor is not None else None
+    for row in rows:
+        row["vlm_queue"] = vq
+        if vq and vq.get("backlog_alert"):
+            row["queue_alert"] = vq.get("backlog_reason", "")
+        else:
+            row["queue_alert"] = ""
+    return rows
 
 
 @router.post("/pipeline/sync")

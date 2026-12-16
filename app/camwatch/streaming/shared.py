@@ -50,12 +50,18 @@ class SharedFrameSource:
         self._thumbnail = thumbnail
         self.prefetch_enabled = prefetch_enabled and thumb_ring is not None and thumbnail is not None
         self.prefetch_fps = max(1.0, float(prefetch_fps))
-        self.max_frame_age_s = max(0.1, float(max_frame_age_s))
+        self.buffer_s = max(0.0, float(buffer_s))
+        # 缓冲开启时，发布时刻 = 到达时刻 + buffer_s。若 max_frame_age_s 与 buffer_s
+        # 同值，释放线程只要抖动 > 几毫秒，latest() 就会把刚发布的帧判成陈旧，
+        # 主循环误进 CONNECTING。留出 1s 余量吸收抖动。
+        age = max(0.1, float(max_frame_age_s))
+        if self.buffer_s > 0:
+            age = max(age, self.buffer_s + 1.0)
+        self.max_frame_age_s = age
         self.reconnect_interval_s = max(0.01, float(reconnect_interval_s))
         self.rebuild_allowed = rebuild_allowed or (lambda: True)
         # 链路延迟/抖动较大时，先在内存里缓冲几秒再交给识别（识别晚几秒是可接受的），
         # 缓冲的帧按原始到达节奏延迟 buffer_s 秒发布，时间轴整体平移、内部相对时序不变。
-        self.buffer_s = max(0.0, float(buffer_s))
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._delay_lock = threading.Lock()
@@ -65,6 +71,9 @@ class SharedFrameSource:
         self._decoded_frames = 0
         self._dropped_frames = 0
         self._prefetch_frames = 0
+        # P1：延迟队列深度观测（瞬时/高水位/容量/溢出），供积压趋势判断
+        self._delay_high_water = 0
+        self._delay_dropped = 0
         self._decode_times: list[float] = []
         self._thread: threading.Thread | None = None
         self._release_thread: threading.Thread | None = None
@@ -186,6 +195,9 @@ class SharedFrameSource:
                 else 0.0
             )
             latest = self._latest
+            with self._delay_lock:
+                delay_len = len(self._delay_q)
+            cap = self._delay_cap()
             base = {
                 "rtsp_connections": 1,
                 "decoded_frames": self._decoded_frames,
@@ -194,10 +206,20 @@ class SharedFrameSource:
                 "decoded_fps": round(fps, 1),
                 "last_frame_age_s": round(now - latest.capture_ts, 2) if latest else 0.0,
                 "buffer_s": round(self.buffer_s, 2),
+                # P1：延迟队列深度（此前只有累计 dropped_frames，看不出瞬时积压）
+                "delay_queue_len": delay_len,
+                "delay_queue_cap": cap,
+                "delay_queue_high_water": self._delay_high_water,
+                "delay_queue_fill_pct": round(100.0 * delay_len / cap, 1) if cap else 0.0,
+                "delay_queue_dropped": self._delay_dropped,
                 "thread_alive": bool(self._thread and self._thread.is_alive()),
             }
         base.update(self._stream_health())
         return base
+
+    def _delay_cap(self) -> int:
+        """与 _run 里的容量估算保持一致，避免 health 显示与实际不一致。"""
+        return max(16, int(self.buffer_s * max(30.0, self.prefetch_fps)) + 8) if self.buffer_s > 0 else 0
 
     def _stream_health(self) -> dict[str, Any]:
         """兼容 VideoStream.health 属性和测试假流的 health() 方法。"""
@@ -316,14 +338,17 @@ class SharedFrameSource:
                     # 防御：缓冲不应无限增长。按约 30fps 估算容量上限；
                     # 满了丢"新到帧"而不是"最旧帧"，否则最早的帧还没到期就被丢掉，
                     # 队列永远凑不齐 buffer_s 的延迟，延迟发布就会失效。
-                    cap = max(16, int(self.buffer_s * max(30.0, self.prefetch_fps)) + 8)
+                    cap = self._delay_cap()
                     drop = False
                     with self._delay_lock:
                         if len(self._delay_q) >= cap:
                             drop = True
                         else:
                             self._delay_q.append((capture_ts, frame))
+                            depth = len(self._delay_q)
+                            self._delay_high_water = max(self._delay_high_water, depth)
                     if drop:
+                        self._delay_dropped += 1
                         self._count_drop()
                 else:
                     self._publish_and_prefetch(frame, capture_ts)

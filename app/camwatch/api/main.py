@@ -10,6 +10,7 @@ D11：不再把证据目录静态挂载到 /evidence，避免家人照片与证�
 from __future__ import annotations
 
 import logging
+import os
 import secrets
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -25,15 +26,56 @@ from .routes import router as api_router
 logger = logging.getLogger(__name__)
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 
+_LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
+
+
+def configure_logging(settings: Settings) -> None:
+    """配置根日志：终端 + 文件双输出。
+
+    - 终端 StreamHandler 与文件 FileHandler 用同一格式；
+    - ``settings.log_file`` 留空则只输出到终端；
+    - 幂等：同一路径的文件 handler 已挂载时不重复添加（--reload 场景）；
+    - 文件日志初始化失败（权限/磁盘）只告警，不阻止应用启动。
+    """
+    level = getattr(logging, settings.log_level.upper(), logging.INFO)
+    fmt = logging.Formatter(_LOG_FORMAT)
+    root = logging.getLogger()
+    root.setLevel(level)
+
+    # 终端：复用已存在的 StreamHandler（uvicorn 可能已配置），没有才补一个
+    if not any(
+        isinstance(h, logging.StreamHandler) and not isinstance(h, logging.FileHandler)
+        for h in root.handlers
+    ):
+        stream = logging.StreamHandler()
+        stream.setFormatter(fmt)
+        root.addHandler(stream)
+
+    log_file = (settings.log_file or "").strip()
+    if not log_file:
+        return
+
+    abs_path = os.path.abspath(log_file)
+    if any(
+        isinstance(h, logging.FileHandler) and h.baseFilename == abs_path
+        for h in root.handlers
+    ):
+        return
+    try:
+        Path(log_file).parent.mkdir(parents=True, exist_ok=True)
+        file_handler = logging.FileHandler(log_file, encoding="utf-8")
+        file_handler.setFormatter(fmt)
+        file_handler.setLevel(level)
+        root.addHandler(file_handler)
+    except Exception as exc:  # noqa: BLE001 - 文件日志不可用不能阻止启动
+        logging.getLogger(__name__).warning("文件日志初始化失败 %s: %s", log_file, exc)
+
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         s = settings or Settings.load()
-        logging.basicConfig(
-            level=getattr(logging, s.log_level.upper(), logging.INFO),
-            format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-        )
+        configure_logging(s)
         from .deps import build_state
 
         state = build_state(s)

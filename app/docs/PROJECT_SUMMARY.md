@@ -168,7 +168,7 @@ flowchart LR
 **P0-3 拉流硬超时与可观测性（✅ 2026-12-14 已实现基础部分）**
 
 - 实现：`VideoStream.open` 用 daemon 线程 + 硬超时（`open_timeout_s`，默认 8s），`probe` 真正使用 `timeout_s`；`--check` 与 `/api/health` 暴露组件可用性与 VLM 服务可达性；`/api/status` 新增 `vlm_errors`/`degraded` 降级标记，事件证据新增 `vlm_elapsed_s`。
-- 仍待做：连接/重连/推理的结构化日志与指标（见 ASSESSMENT §9 延迟分解）、VLM 全局并发上限（C3）。
+- 后续（C3，已实现并默认开启）：`GlobalVlmExecutor` 全局并发上限 + 优先级有界队列；2026-12-16 进一步补上排队等待超时、队列深度时序/积压趋势告警、排队与推理耗时拆分，并把队列状态接入 `/api/status` 与运行状态页。详见 `USER_GUIDE.md` §6.4。
 
 ### P1：让核心事件达到可用准确率
 
