@@ -902,7 +902,7 @@ class CameraWorker:
                 }
                 # 识别到人、判为陌生人 → 放行到 VLM，把每张贴脸比对结果也打到日志
                 stranger_detail = "、".join(
-                    f"{p.get('best_name') or '未知'}(sim={float(p.get('similarity', 0.0)):.2f})"
+                    f"最像家人={p.get('best_name') or '未知'}(sim={float(p.get('similarity', 0.0)):.2f})"
                     for p in strangers
                 )
                 logger.info(
@@ -916,7 +916,7 @@ class CameraWorker:
                 # 也不能清掉已有陌生人票，等后续更清晰的帧来定夺。
                 rt.face_decision = "uncertain"
                 detail = "、".join(
-                    f"{p.get('best_name') or '未知'}(sim={float(p.get('similarity', 0.0)):.2f})"
+                    f"最像家人={p.get('best_name') or '未知'}(sim={float(p.get('similarity', 0.0)):.2f})"
                     for p in uncertain
                 )
                 rt.gate_notes["face"] = {
@@ -940,7 +940,7 @@ class CameraWorker:
             names = "、".join(sorted({str(p.get("best_name") or "") for p in per_face}))
             # 识别到人、但不判为陌生人：把匹配到的家人姓名与相似度也打到日志
             details = "、".join(
-                f"{p.get('best_name') or '未知'}(sim={float(p.get('similarity', 0.0)):.2f})"
+                f"最像家人={p.get('best_name') or '未知'}(sim={float(p.get('similarity', 0.0)):.2f})"
                 for p in per_face
             )
             logger.info(

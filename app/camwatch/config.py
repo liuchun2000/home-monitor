@@ -87,12 +87,15 @@ class Settings(BaseModel):
     face_det_threshold: float = Field(
         default_factory=lambda: float(os.getenv("CAMWATCH_FACE_DET_THRESHOLD", "0.5"))
     )
-    # P3：人脸不确定带与跨帧投票。现场实测本人远景 sim=0.30、阈值 0.45，
+    # P3：人脸不确定带与跨帧投票。现场实测本人远景 sim=0.13~0.30、阈值 0.45，
     # 单帧一次判定直接把本人当陌生人。低于阈值但差距在 UNKNOWN_BAND 内视为
     # "不确定"（不放行、不计数），需要连续 VOTE_FRAMES 帧都明确低于
-    # (阈值 - 不确定带) 才确认陌生人。
+    # (阈值 - 不确定带) 才确认陌生人。默认 0.24：把 sim=0.24 纳入 [0.21,0.45)
+    # 不确定带，避免远景本人被直接放行 VLM（2026-12-16 现场复现）。
+    # 本人远景 sim(0.13~0.30) 与真陌生人 sim(0.18~0.30) 区间重叠，band 是折中，
+    # 再大会漏判真陌生人；治本靠补库多角度照片/改善机位让脸更大。
     face_unknown_band: float = Field(
-        default_factory=lambda: float(os.getenv("CAMWATCH_FACE_UNKNOWN_BAND", "0.20"))
+        default_factory=lambda: float(os.getenv("CAMWATCH_FACE_UNKNOWN_BAND", "0.24"))
     )
     face_vote_frames: int = Field(
         default_factory=lambda: int(os.getenv("CAMWATCH_FACE_VOTE_FRAMES", "2"))
