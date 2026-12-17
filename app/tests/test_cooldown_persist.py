@@ -9,6 +9,9 @@
   D  库里过期的冷却记录不会被恢复；
   E  Supervisor.sync() 因配置变化重建 worker 时，冷却不丢失（复现线上根因）。
   F  开关由 0 切到 1：0 时记录的冷却，改为 1 重启后被恢复（用户场景）。
+  G  per-rule 状态带 cooldown_until_wall，进入/退出冷却时同步；
+  H  worker.reset_cooldown 清内存、清库、回巡检，并清理瞬态重试；
+  I  Supervisor.reset_cooldown 透传，worker 未运行时也能清库。
 """
 
 from __future__ import annotations
@@ -214,6 +217,80 @@ def test_switch_off_then_on():
     passed.append("F 开关 0→1：切换前记录的冷却被恢复")
 
 
+def test_status_cooldown_field():
+    """G：per-rule 状态携带冷却墙上截止，供前端实时倒计时。"""
+    s, db, space, _ = make_env()
+    rule = make_rule(cooldown_s=30.0)
+    w, _, _ = make_worker(rule, s, db, space)
+    rt = w.runtimes["fall"]
+    w._set_cooldown(rt, 30.0)
+    w._set_rule_state(rt, PipelineState.COOLDOWN, "测试冷却")
+    entry = next(x for x in w.get_status().rules if x["rule_id"] == "fall")
+    assert entry["cooldown_until_wall"] > time.time() + 25
+
+    w._clear_cooldown(rt)
+    w._set_rule_state(rt, PipelineState.IDLE, "测试结束")
+    entry = next(x for x in w.get_status().rules if x["rule_id"] == "fall")
+    assert entry["cooldown_until_wall"] == 0.0, "退出冷却后状态字段应归零"
+    w.stop(); db.close()
+    passed.append("G 状态携带冷却截止时间")
+
+
+def test_worker_reset_cooldown():
+    """H：手动重置冷却同时清内存、清库、回巡检，并清理瞬态重试。"""
+    s, db, space, _ = make_env()
+    rule = make_rule(cooldown_s=30.0)
+    w, cam, _ = make_worker(rule, s, db, space)
+    rt = w.runtimes["fall"]
+    w._set_cooldown(rt, 30.0)
+    w._set_rule_state(rt, PipelineState.COOLDOWN, "测试冷却")
+    rt.retry_pending = True
+    rt.retry_frames = [object()]
+    assert db.get_cooldown(cam.id, "fall") > 0
+
+    result = w.reset_cooldown("fall")
+    assert result["was_cooling"] is True and result["reset"] is True
+    assert rt.state == PipelineState.IDLE
+    assert rt.cooldown_until == 0.0 and rt.cooldown_until_wall == 0.0
+    assert not rt.retry_pending and not rt.retry_frames
+    assert db.get_cooldown(cam.id, "fall") == 0.0
+    entry = next(x for x in w.get_status().rules if x["rule_id"] == "fall")
+    assert entry["state"] == "idle" and entry["cooldown_until_wall"] == 0.0
+
+    assert w.reset_cooldown("no-such")["reset"] is False
+    w.stop(); db.close()
+    passed.append("H 手动重置冷却（内存+库+状态）")
+
+
+def test_supervisor_reset_cooldown():
+    """I：Supervisor 透传重置；worker 不存在时也能清掉库记录。"""
+    s, db, space, _ = make_env()
+    rule = make_rule(cooldown_s=30.0)
+    cam = Camera(name="cam", space_id=space.id, rules=[CameraRule(rule_id=rule.id)])
+    db.save_camera(cam)
+    sup = Supervisor(s, db, StubDetector([["person"]]),
+                     StubVlm([{"is_event": True, "confidence": 0.9, "reason": "自测"}]),
+                     stream_factory=lambda: FakeStream())
+    sup.sync(autostart=False)
+    w = sup.workers[cam.id]
+    rt = w.runtimes["fall"]
+    w._set_cooldown(rt, 30.0)
+    w._set_rule_state(rt, PipelineState.COOLDOWN, "测试冷却")
+
+    result = sup.reset_cooldown(cam.id, "fall")
+    assert result["was_cooling"] is True
+    assert rt.state == PipelineState.IDLE
+    assert db.get_cooldown(cam.id, "fall") == 0.0
+
+    # worker 不存在：仍应清理库记录，避免日后启动被误恢复
+    db.set_cooldown("missing-worker", "fall", time.time() + 30)
+    result = sup.reset_cooldown("missing-worker", "fall")
+    assert result["reset"] is True and result["reason"] == "worker_not_running"
+    assert db.get_cooldown("missing-worker", "fall") == 0.0
+    sup.stop_all(); db.close()
+    passed.append("I Supervisor 重置冷却")
+
+
 if __name__ == "__main__":
     test_export_restore()
     test_persist_off()
@@ -221,5 +298,8 @@ if __name__ == "__main__":
     test_expired_not_restored()
     test_supervisor_rebuild()
     test_switch_off_then_on()
+    test_status_cooldown_field()
+    test_worker_reset_cooldown()
+    test_supervisor_reset_cooldown()
     print("\n".join(f"  PASS  {p}" for p in passed))
     print(f"\n全部通过：{len(passed)} 项")

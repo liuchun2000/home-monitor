@@ -22,6 +22,7 @@ from fastapi.testclient import TestClient      # noqa: E402
 from camwatch.api.deps import build_state, set_state   # noqa: E402
 from camwatch.api.main import create_app               # noqa: E402
 from camwatch.config import Settings                   # noqa: E402
+from camwatch.models import PipelineState               # noqa: E402
 
 passed: list[str] = []
 
@@ -49,6 +50,7 @@ def main() -> None:
     r = client.get("/")
     assert r.status_code == 200 and "camwatch" in r.text, "管理页面应可打开"
     assert "cameraModal" in r.text and "function editCam" in r.text, "摄像头编辑弹窗与脚本应随页面提供"
+    assert "tickCooldowns" in r.text and "reset-cooldown" in r.text, "冷却倒计时与重置入口应随页面提供"
     h = client.get("/api/health").json()
     assert h["stub"] is True, "应为演示模式"
     assert h["pose"] and h["face"], "演示模式应注入姿态与人脸 stub"
@@ -93,6 +95,21 @@ def main() -> None:
     first = incidents[0]
     assert first["incident_type"] == "fall", f"应为摔倒事件，实际 {first['incident_type']}"
     assert first["evidence"].get("gates", {}).get("pose"), "事件证据应包含姿态判断"
+
+    # --- 冷却倒计时字段 + 手动重置 API
+    w = state.supervisor.workers.get(cam["id"])
+    rt = w.runtimes["fall"]
+    w._set_cooldown(rt, 60.0)
+    w._set_rule_state(rt, PipelineState.COOLDOWN, "测试冷却")
+    st2 = client.get("/api/status").json()
+    row = next(x for x in st2 if x["camera_id"] == cam["id"])
+    fr = next(x for x in row["rules"] if x["rule_id"] == "fall")
+    assert fr["cooldown_until_wall"] > time.time() + 55, "状态应带冷却墙上截止供前端倒计时"
+    r = client.post(f"/api/cameras/{cam['id']}/rules/fall/reset-cooldown")
+    assert r.status_code == 200 and r.json()["was_cooling"] is True, r.text
+    assert client.post(f"/api/cameras/{cam['id']}/rules/not-bound/reset-cooldown").status_code == 400
+    assert client.post("/api/cameras/no-such/rules/fall/reset-cooldown").status_code == 404
+    passed.append("冷却倒计时字段 + 手动重置 API")
 
     client.post(f"/api/cameras/{cam['id']}/stop")
 

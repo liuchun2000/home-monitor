@@ -260,7 +260,7 @@
 <div class="toast" id="toast"></div>
 
 <script>
-const S = { spaces: [], cameras: [], rules: [], status: [], incidents: [], selectedIds: new Set(), faces: null, view: 'status', editing: null, editingCamera: null, editingNoteId: null, timer: null, stub: false };
+const S = { spaces: [], cameras: [], rules: [], status: [], incidents: [], selectedIds: new Set(), faces: null, view: 'status', editing: null, editingCamera: null, editingNoteId: null, timer: null, cooldownTimer: null, stub: false };
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -363,7 +363,12 @@ document.querySelectorAll('#nav button').forEach(btn => {
 
 function loadView() {
   clearInterval(S.timer);
-  if (S.view === 'status') { loadStatus(); S.timer = setInterval(loadStatus, 2000); }
+  clearInterval(S.cooldownTimer);
+  if (S.view === 'status') {
+    loadStatus();
+    S.timer = setInterval(loadStatus, 2000);
+    S.cooldownTimer = setInterval(tickCooldowns, 1000);
+  }
   if (S.view === 'incidents') { loadIncidents(); S.timer = setInterval(loadIncidents, 5000); }
   if (S.view === 'cameras') loadCameras();
   if (S.view === 'rules') loadRules();
@@ -373,6 +378,17 @@ function loadView() {
 
 /* ---------------- status ---------------- */
 const STATE_TAG = { idle: ['ok', '巡检中'], triggered: ['warn', '加密采样'], vlm: ['info', 'VLM 判定'], cooldown: ['', '冷却'], connecting: ['info', '连接中'], stopped: ['', '已停止'], error: ['bad', '错误'] };
+
+function cooldownRemaining(untilWall) {
+  const remain = Math.max(0, (Number(untilWall) || 0) - Date.now() / 1000);
+  return remain > 0 ? Math.ceil(remain) : 0;
+}
+function tickCooldowns() {
+  document.querySelectorAll('[data-cooldown-until]').forEach(el => {
+    const remain = cooldownRemaining(Number(el.dataset.cooldownUntil));
+    el.textContent = remain > 0 ? `冷却 ${remain}s` : '冷却结束';
+  });
+}
 
 /* P1：把全局 VLM 队列（含积压趋势告警）与流缓冲队列画进运行状态页。 */
 function queueTagHtml(q) {
@@ -411,7 +427,12 @@ async function loadStatus() {
         <td><b>${esc(camName[s.camera_id] || s.camera_name || s.camera_id)}</b></td>
         <td><span class="tag ${cls}">${label}</span></td>
         <td><div class="mono">${esc(s.active_rule || '—')}</div><div class="muted" style="font-size:12px">${esc(s.message || '')}</div>
-            ${(s.rules || []).length ? `<div style="margin-top:4px">${s.rules.map(r => `<div class="muted" style="font-size:11px">· ${esc(r.rule_name || r.rule_id)}: ${esc(r.state)} ${esc((r.message || '').slice(0, 46))}</div>`).join('')}</div>` : ''}
+            ${(s.rules || []).length ? `<div style="margin-top:4px">${s.rules.map(r => {
+              const cooling = r.state === 'cooldown';
+              const until = Number(r.cooldown_until_wall) || 0;
+              const remain = cooling ? cooldownRemaining(until) : 0;
+              return `<div class="muted" style="font-size:11px">· ${esc(r.rule_name || r.rule_id)}: ${esc(r.state)} ${esc((r.message || '').slice(0, 46))}${cooling ? ` <span class="cooldown-countdown" data-cooldown-until="${until}">冷却 ${remain}s</span> <button class="btn sm" onclick="resetCooldown('${s.camera_id}','${r.rule_id}')">重置</button>` : ''}</div>`;
+            }).join('')}</div>` : ''}
             ${s.last_error ? `<div style="color:var(--bad);font-size:12px">${esc(s.last_error)}</div>` : ''}</td>
         <td class="mono">${s.samples_total}</td><td class="mono" title="P1-3 后台预取小图帧数">${s.prefetch_frames ?? 0}</td>
         <td class="mono" title="单 RTSP 连接；解码 ${s.decoded_fps ?? 0}fps；最新帧 ${s.last_frame_age_s ?? 0}s。累计重建次数 / 当前连接寿命：${esc(s.stream_reconnect_reason || '尚未重建')}">${s.rtsp_connections ?? 1}<span class="muted"> / ${Math.round(s.stream_opened_age_s ?? 0)}s</span><div class="muted" style="font-size:11px">${s.decoded_fps ?? 0}fps · ${s.last_frame_age_s ?? 0}s</div></td><td class="mono">${s.yolo_hits}</td>
@@ -422,11 +443,20 @@ async function loadStatus() {
           <button class="btn sm" onclick="camAction('${s.camera_id}','stop')">停止</button>
         </td></tr>`;
     }).join('')}</tbody></table>`;
+  tickCooldowns();
 }
 
 async function camAction(id, action) {
   try { await api(`/api/cameras/${id}/${action}`, { method: 'POST' }); toast(action === 'start' ? '已启动' : '已停止'); loadStatus(); }
   catch (e) { toast(e.message, true); }
+}
+
+async function resetCooldown(cameraId, ruleId) {
+  try {
+    const r = await api(`/api/cameras/${cameraId}/rules/${ruleId}/reset-cooldown`, { method: 'POST' });
+    toast(r.was_cooling ? '冷却已重置，规则恢复巡检' : '当前不在冷却，已清理残留记录');
+    loadStatus();
+  } catch (e) { toast(e.message, true); }
 }
 
 /* ---------------- spaces ---------------- */

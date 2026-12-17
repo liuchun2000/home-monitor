@@ -221,6 +221,19 @@ class Supervisor:
             worker.stop()
             return True
 
+    def reset_cooldown(self, camera_id: str, rule_id: str) -> dict[str, Any]:
+        """立即重置某条规则的冷却；worker 未运行时也清理库记录。"""
+        with self._lock:
+            worker = self.workers.get(camera_id)
+        if worker is None:
+            self.db.delete_cooldown(camera_id, rule_id)
+            return {
+                "camera_id": camera_id, "rule_id": rule_id,
+                "was_cooling": False, "reset": True,
+                "remaining_s": 0.0, "reason": "worker_not_running",
+            }
+        return worker.reset_cooldown(rule_id)
+
     def stop_all(self) -> None:
         with self._lock:
             for cid in list(self.workers):

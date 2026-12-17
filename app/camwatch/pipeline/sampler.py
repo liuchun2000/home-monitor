@@ -199,6 +199,8 @@ class CameraWorker:
             motion_hold_s=max((r.motion_hold_s for r in motion_rules), default=8.0),
         )
         self._status_lock = threading.Lock()
+        # 冷却字段同时被主循环与 API（手动重置）访问，用可重入锁保证组合操作原子性。
+        self._cooldown_lock = threading.RLock()
         self._status = CameraStatus(
             camera_id=camera.id,
             camera_name=camera.name,
@@ -211,6 +213,7 @@ class CameraWorker:
                     "state": PipelineState.CONNECTING.value,
                     "message": "等待启动",
                     "vlm_inflight": 0,
+                    "cooldown_until_wall": 0.0,
                     "updated_at": time.time(),
                 }
                 for r in rules
@@ -397,6 +400,8 @@ class CameraWorker:
             entry.update(
                 state=state.value, message=text,
                 vlm_inflight=1 if state == PipelineState.VLM else 0,
+                # 前端按此墙上截止时间自行倒计时，不再依赖后端周期性刷新文案。
+                cooldown_until_wall=rt.cooldown_until_wall,
                 updated_at=time.time(),
             )
 
@@ -420,22 +425,23 @@ class CameraWorker:
         这样先以开关=0 记录、后改开关=1 重启，之前的冷却也能被恢复。
         persist=False 仅用于瞬态短重试（重试帧在内存、跨进程恢复无意义），跳过写库。
         """
-        if now is None:
-            now = time.monotonic()
-        rt.cooldown_until = now + seconds
-        rt.cooldown_until_wall = time.time() + seconds if seconds > 0 else 0.0
-        # 无条件写库（记录完整）：开关不参与写入判断；仅瞬态短重试 persist=False 跳过。
-        do_persist = persist is not False
-        if do_persist:
-            try:
-                if seconds > 0:
-                    self.db.set_cooldown(self.camera.id, rt.rule.id, rt.cooldown_until_wall)
-                else:
-                    self.db.delete_cooldown(self.camera.id, rt.rule.id)
-            except Exception:  # noqa: BLE001 - 冷却持久化失败不影响告警主流程
-                logger.warning(
-                    "冷却持久化失败 camera=%s rule=%s", self.camera.id, rt.rule.id, exc_info=True
-                )
+        with self._cooldown_lock:
+            if now is None:
+                now = time.monotonic()
+            rt.cooldown_until = now + seconds
+            rt.cooldown_until_wall = time.time() + seconds if seconds > 0 else 0.0
+            # 无条件写库（记录完整）：开关不参与写入判断；仅瞬态短重试 persist=False 跳过。
+            do_persist = persist is not False
+            if do_persist:
+                try:
+                    if seconds > 0:
+                        self.db.set_cooldown(self.camera.id, rt.rule.id, rt.cooldown_until_wall)
+                    else:
+                        self.db.delete_cooldown(self.camera.id, rt.rule.id)
+                except Exception:  # noqa: BLE001 - 冷却持久化失败不影响告警主流程
+                    logger.warning(
+                        "冷却持久化失败 camera=%s rule=%s", self.camera.id, rt.rule.id, exc_info=True
+                    )
 
     def _clear_cooldown(self, rt: RuleRuntime) -> None:
         """清除冷却（未命中等场景）：两个截止归零，并无条件删库记录。
@@ -443,56 +449,91 @@ class CameraWorker:
         写库无条件，删库也须无条件——否则开关=0 时清除冷却后库里仍留旧记录，
         改开关=1 重启会被误恢复成仍在冷却。
         """
-        rt.cooldown_until = 0.0
-        rt.cooldown_until_wall = 0.0
-        try:
-            self.db.delete_cooldown(self.camera.id, rt.rule.id)
-        except Exception:  # noqa: BLE001
-            logger.warning(
-                "冷却记录删除失败 camera=%s rule=%s", self.camera.id, rt.rule.id, exc_info=True
-            )
+        with self._cooldown_lock:
+            rt.cooldown_until = 0.0
+            rt.cooldown_until_wall = 0.0
+            try:
+                self.db.delete_cooldown(self.camera.id, rt.rule.id)
+            except Exception:  # noqa: BLE001
+                logger.warning(
+                    "冷却记录删除失败 camera=%s rule=%s", self.camera.id, rt.rule.id, exc_info=True
+                )
+
+    def reset_cooldown(self, rule_id: str) -> dict[str, Any]:
+        """立即重置指定规则的冷却：清内存、清库，冷却中的规则回到巡检。
+
+        仅在规则处于 COOLDOWN 时改状态；其他状态只清理残留记录，避免干扰在途 VLM。
+        返回 was_cooling 供调用方提示用户。
+        """
+        rt = self.runtimes.get(rule_id)
+        if rt is None:
+            return {
+                "camera_id": self.camera.id, "rule_id": rule_id,
+                "was_cooling": False, "reset": False, "reason": "rule_not_found",
+            }
+        with self._cooldown_lock:
+            was_cooling = rt.state == PipelineState.COOLDOWN
+            rt.retry_pending = False
+            rt.retry_frames = []
+            self._clear_cooldown(rt)
+            if was_cooling:
+                self._set_rule_state(rt, PipelineState.IDLE, "手动重置冷却")
+            else:
+                # 非冷却状态不改 state（可能正在 VLM），只同步状态数组里的截止字段。
+                with self._status_lock:
+                    for entry in self._status.rules:
+                        if entry.get("rule_id") == rule_id:
+                            entry["cooldown_until_wall"] = 0.0
+                            entry["updated_at"] = time.time()
+                            break
+        return {
+            "camera_id": self.camera.id, "rule_id": rule_id,
+            "was_cooling": was_cooling, "reset": True, "remaining_s": 0.0,
+        }
 
     def export_cooldowns(self) -> dict[str, dict[str, float]]:
         """导出仍在冷却的规则状态，供 worker 重建时迁移。
 
         返回 {rule_id: {"wall": until_wall, "mono_remaining": 剩余单调秒}}。
         """
-        now_mono = time.monotonic()
-        now_wall = time.time()
-        out: dict[str, dict[str, float]] = {}
-        for rid, rt in self.runtimes.items():
-            wall = rt.cooldown_until_wall
-            mono_remaining = rt.cooldown_until - now_mono
-            if wall > now_wall and mono_remaining > 0:
-                out[rid] = {"wall": wall, "mono_remaining": mono_remaining}
-        return out
+        with self._cooldown_lock:
+            now_mono = time.monotonic()
+            now_wall = time.time()
+            out: dict[str, dict[str, float]] = {}
+            for rid, rt in self.runtimes.items():
+                wall = rt.cooldown_until_wall
+                mono_remaining = rt.cooldown_until - now_mono
+                if wall > now_wall and mono_remaining > 0:
+                    out[rid] = {"wall": wall, "mono_remaining": mono_remaining}
+            return out
 
     def restore_cooldowns(self, saved: dict[str, dict[str, float]]) -> int:
         """把导出的冷却状态恢复到当前 runtimes，返回恢复的条数。
 
         用 max 合并：只在导出值比当前值更晚到期时才覆盖，取更保守（更长）的冷却。
         """
-        now_mono = time.monotonic()
-        restored = 0
-        for rid, data in saved.items():
-            rt = self.runtimes.get(rid)
-            if rt is None:
-                continue
-            wall = float(data.get("wall", 0.0))
-            mono_remaining = float(data.get("mono_remaining", 0.0))
-            if wall <= time.time() or mono_remaining <= 0:
-                continue
-            new_until = now_mono + mono_remaining
-            if new_until > rt.cooldown_until:
-                rt.cooldown_until = new_until
-                rt.cooldown_until_wall = max(wall, rt.cooldown_until_wall)
-                if rt.state in (PipelineState.IDLE, PipelineState.CONNECTING):
-                    self._set_rule_state(
-                        rt, PipelineState.COOLDOWN,
-                        f"恢复冷却（剩余 {mono_remaining:.1f}s）",
-                    )
-                restored += 1
-        return restored
+        with self._cooldown_lock:
+            now_mono = time.monotonic()
+            restored = 0
+            for rid, data in saved.items():
+                rt = self.runtimes.get(rid)
+                if rt is None:
+                    continue
+                wall = float(data.get("wall", 0.0))
+                mono_remaining = float(data.get("mono_remaining", 0.0))
+                if wall <= time.time() or mono_remaining <= 0:
+                    continue
+                new_until = now_mono + mono_remaining
+                if new_until > rt.cooldown_until:
+                    rt.cooldown_until = new_until
+                    rt.cooldown_until_wall = max(wall, rt.cooldown_until_wall)
+                    if rt.state in (PipelineState.IDLE, PipelineState.CONNECTING):
+                        self._set_rule_state(
+                            rt, PipelineState.COOLDOWN,
+                            "恢复冷却",  # 剩余秒数由前端按 cooldown_until_wall 实时计算
+                        )
+                    restored += 1
+            return restored
 
     # ---------------------------------------------------------------- main loop
     def _loop(self) -> None:

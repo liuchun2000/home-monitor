@@ -327,7 +327,7 @@ python -m camwatch.cli --port 8080                    # 正式启动（默认只
 |---|---|
 | 摄像头 | 名称 |
 | 状态 | 巡检中 / 加密采样 / VLM 判定 / 冷却 / 连接中 / 已停止 / 错误 |
-| 当前规则 / 消息 | 当前活跃规则；`message` 常写"未检出人脸""家人库为空""姿态未倒地"等跳过原因，排错优先看这里 |
+| 当前规则 / 消息 | 当前活跃规则；`message` 常写"未检出人脸""家人库为空""姿态未倒地"等跳过原因，排错优先看这里。下方逐规则显示状态；冷却中按 `cooldown_until_wall` 每秒实时倒计时，并显示"重置"按钮 |
 | 采样 | `samples_total`，持续增长的采样帧数 |
 | 预取 | `prefetch_frames`，P1-3 后台小图帧数（不含 YOLO 采样帧） |
 | YOLO 命中 | `yolo_hits` |
@@ -337,7 +337,7 @@ python -m camwatch.cli --port 8080                    # 正式启动（默认只
 | VLM 重试 | 块①：`vlm_retries`（瞬态重试次数）/ `vlm_hard_failures`（确定性失败或重试耗尽） |
 | VLM 队列 | 块② C3：`/api/health` 的 `vlm_queue`（`queued/inflight/max_inflight/submitted/dropped/displaced/completed`） |
 
-每行还有"启动""停止"按钮。若改了配置但状态没更新，可点右上角"刷新"或手动同步管道（见 [API](#9-rest-api-参考)）。
+每行还有"启动""停止"按钮；某条规则冷却中时，该规则行末尾显示"重置"，点击立即清掉这条规则的冷却并恢复巡检（不影响其他规则）。若改了配置但状态没更新，可点右上角"刷新"或手动同步管道（见 [API](#9-rest-api-参考)）。
 
 ### 5.2 空间管理
 
@@ -702,6 +702,7 @@ CAMWATCH_VLM_KEEPALIVE_INTERVAL=0  # P5：VLM 期间不再续帧
 | POST | `/api/cameras/{id}/probe` | 测试拉流（返回宽高/帧率） |
 | POST | `/api/cameras/{id}/start` | 启动管道 |
 | POST | `/api/cameras/{id}/stop` | 停止管道 |
+| POST | `/api/cameras/{id}/rules/{rule_id}/reset-cooldown` | 立即重置指定事件冷却（清内存与库记录，回到巡检） |
 | GET / POST | `/api/rules` | 规则列表 / 创建 |
 | PUT / DELETE | `/api/rules/{id}` | 更新 / 删除规则 |
 | GET | `/api/incidents?camera_id=&limit=200` | 事件列表（`limit` 1～1000） |
