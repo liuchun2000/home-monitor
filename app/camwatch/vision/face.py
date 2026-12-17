@@ -46,6 +46,14 @@ logger = logging.getLogger(__name__)
 _IMG_EXT = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 
 
+def valid_face_name(name: Any) -> bool:
+    """姓名能否作为家人库子目录名：非空、单层、非 . / ..、不含分隔符。"""
+    if not isinstance(name, str):
+        return False
+    n = name.strip()
+    return bool(n) and n not in (".", "..") and "/" not in n and "\\" not in n and Path(n).name == n
+
+
 @dataclass
 class FaceAssessment:
     """一次人脸比对的结果。
@@ -245,6 +253,64 @@ class InsightFaceRecognizer:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("家人照片保存失败: %s", exc)
         return True
+
+    def rename_person(self, old_name: str, new_name: str) -> dict[str, int]:
+        """给家人改名：同时改磁盘目录与内存索引。
+
+        姓名同时是 known_dir 下的目录名和内存索引 key，两处必须一起改，
+        否则下次 reload_gallery 会把改名结果还原。向量本身与姓名无关，直接搬 key 即可。
+
+        失败时抛 ValueError（由接口层转 400），保证不会留下"目录改了、索引没改"的中间态。
+        """
+        old, new = (old_name or "").strip(), (new_name or "").strip()
+        if not valid_face_name(old) or not valid_face_name(new):
+            raise ValueError("姓名非法：不能为空、含 / 或 \\，或为 . / ..")
+        if old == new:
+            with self._lock:
+                return dict(self._counts)
+
+        with self._lock:
+            old_dir = self.known_dir / old
+            new_dir = self.known_dir / new
+            if old not in self._counts and not old_dir.is_dir():
+                raise ValueError(f"家人「{old}」不存在")
+            if new in self._counts or new_dir.exists():
+                raise ValueError(f"姓名「{new}」已被占用")
+            try:
+                old_dir.rename(new_dir)
+            except OSError as exc:  # noqa: BLE001
+                raise ValueError(f"改名失败（目录重命名错误）: {exc}") from exc
+            if old in self._gallery:
+                self._gallery[new] = self._gallery.pop(old)
+            if old in self._counts:
+                self._counts[new] = self._counts.pop(old)
+            return dict(self._counts)
+
+    def delete_person(self, name: str) -> dict[str, int]:
+        """删除某位家人：删掉其照片目录并移除内存索引。
+
+        姓名同时是 known_dir 下的目录名和内存索引 key，两处必须一起清掉，
+        否则下次 reload_gallery 又会把这个人加载回来。
+        """
+        name = (name or "").strip()
+        if not valid_face_name(name):
+            raise ValueError("姓名非法：不能为空、含 / 或 \\，或为 . / ..")
+
+        with self._lock:
+            person_dir = self.known_dir / name
+            if name not in self._counts and not person_dir.is_dir():
+                raise ValueError(f"家人「{name}」不存在")
+            # 先删磁盘目录，成功后再移除索引；索引移除失败时目录已删，重载也不会复活。
+            if person_dir.is_dir():
+                import shutil
+
+                try:
+                    shutil.rmtree(person_dir)
+                except OSError as exc:  # noqa: BLE001
+                    raise ValueError(f"删除照片目录失败: {exc}") from exc
+            self._gallery.pop(name, None)
+            self._counts.pop(name, None)
+            return dict(self._counts)
 
     # ---------------------------------------------------------------- recognize
     def recognize(

@@ -385,10 +385,24 @@ def incident_frame(incident_id: str) -> FileResponse:
 
 # --------------------------------------------------------------------------- faces (P1)
 class FaceAddIn(BaseModel):
-    """用 base64 传图，避免为了 multipart 再装 python-multipart。"""
+    """用 base64 传图，避免为了 multipart 再装 python-multipart。
+
+    兼容两种调用（可同时给，会合并去重）：
+    - 单张（旧）：{"name": ..., "image_b64": "..."}
+    - 多张（新）：{"name": ..., "images_b64": ["...", "..."]}
+    """
 
     name: str = Field(min_length=1, max_length=32)
-    image_b64: str
+    image_b64: str | None = None
+    images_b64: list[str] | None = None
+
+    def all_images(self) -> list[str]:
+        """单张/多张统一成一个列表，保持顺序并去重（image_b64 在前）。"""
+        out: list[str] = []
+        for one in [self.image_b64, *(self.images_b64 or [])]:
+            if one and one not in out:
+                out.append(one)
+        return out
 
 
 @router.get("/faces")
@@ -525,25 +539,50 @@ def add_face(payload: FaceAddIn) -> dict[str, Any]:
                 f"人脸比对组件不可用（{err}），请安装 insightface/onnxruntime 后重启应用",
             )
         raise HTTPException(400, "未启用人脸比对（CAMWATCH_FACE_ENABLED=0），无法录入家人")
-    try:
-        import base64
-        import binascii
 
-        raw = payload.image_b64.split(",", 1)[-1]   # 兼容 data:image/jpeg;base64, 前缀
+    images = payload.all_images()
+    if not images:
+        raise HTTPException(400, "未提供图片：请传 image_b64（单张）或 images_b64（多张）")
+
+    import base64
+    import binascii
+
+    # 逐张解码/录入，单张失败不影响其余；全部失败才沿用旧的 400 语义。
+    added = 0
+    failed: list[dict[str, Any]] = []
+    for idx, one in enumerate(images):
+        reason: str | None = None
         try:
+            raw = one.split(",", 1)[-1]   # 兼容 data:image/jpeg;base64, 前缀
             buf = base64.b64decode(raw, validate=False)
+            img = _decode_upload_image(buf)
+            if img is None:
+                reason = "不是有效图片"
+            elif not st.face.add_person(payload.name, img):
+                reason = "这张照片里没检出人脸，换一张正脸清晰的照片"
         except (binascii.Error, ValueError) as exc:
-            raise HTTPException(400, f"图片 base64 解析失败: {exc}") from exc
-        img = _decode_upload_image(buf)
-    except HTTPException:
-        raise
-    except Exception as exc:  # noqa: BLE001
-        raise HTTPException(400, f"图片解码失败: {exc}") from exc
-    if img is None:
-        raise HTTPException(400, "不是有效图片")
-    if not st.face.add_person(payload.name, img):
-        raise HTTPException(400, "这张照片里没检出人脸，换一张正脸清晰的照片")
-    return {"ok": True, "people": st.face.list_people() if hasattr(st.face, "list_people") else {}}
+            reason = f"图片 base64 解析失败: {exc}"
+        except Exception as exc:  # noqa: BLE001
+            reason = f"图片解码失败: {exc}"
+        if reason is None:
+            added += 1
+        else:
+            failed.append({"index": idx, "reason": reason})
+
+    if added == 0:
+        first = failed[0]["reason"] if failed else "录入失败"
+        raise HTTPException(
+            400,
+            first if len(failed) <= 1 else f"全部 {len(failed)} 张录入失败：{first}",
+        )
+
+    return {
+        "ok": True,
+        "added": added,
+        "total": len(images),
+        "failed": failed,
+        "people": st.face.list_people() if hasattr(st.face, "list_people") else {},
+    }
 
 
 @router.post("/faces/reload")
@@ -553,6 +592,51 @@ def reload_faces() -> dict[str, Any]:
         raise HTTPException(400, "人脸比对未启用")
     counts = st.face.reload_gallery()
     return {"ok": True, "people": counts}
+
+
+class FaceRenameIn(BaseModel):
+    old_name: str = Field(min_length=1, max_length=32)
+    new_name: str = Field(min_length=1, max_length=32)
+
+
+@router.put("/faces/rename")
+def rename_face(payload: FaceRenameIn) -> dict[str, Any]:
+    """给家人改名：磁盘目录 + 内存索引一起改（向量与姓名无关，无需重算）。"""
+    st = get_state()
+    if st.stub:
+        raise HTTPException(400, "演示模式不支持修改家人库，请切换到真实模式后重试")
+    if st.face is None or not hasattr(st.face, "rename_person"):
+        raise HTTPException(400, "人脸比对未启用或不支持改名")
+    try:
+        people = st.face.rename_person(payload.old_name, payload.new_name)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {
+        "ok": True,
+        "people": people,
+        "photos": list_face_photos(st.settings.face_dir),
+    }
+
+
+@router.delete("/faces/person/{name}")
+def delete_face_person(name: str) -> dict[str, Any]:
+    """按人删除：删掉某位家人的全部照片及其人脸索引。"""
+    st = get_state()
+    if st.stub:
+        raise HTTPException(400, "演示模式不支持修改家人库，请切换到真实模式后重试")
+    if st.face is None or not hasattr(st.face, "delete_person"):
+        raise HTTPException(400, "人脸比对未启用或不支持删除家人")
+    try:
+        deleted = st.face.list_people().get(name, 0) if hasattr(st.face, "list_people") else 0
+        people = st.face.delete_person(name)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {
+        "ok": True,
+        "deleted": deleted,
+        "people": people,
+        "photos": list_face_photos(st.settings.face_dir),
+    }
 
 
 # --------------------------------------------------------------------------- status / sync

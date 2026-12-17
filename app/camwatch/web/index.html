@@ -66,6 +66,8 @@
   .face-thumb img{width:64px;height:64px;object-fit:cover;border-radius:8px;border:1px solid var(--line);background:#f3f4f6;cursor:zoom-in;display:block}
   .face-thumb .del{position:absolute;top:-6px;right:-6px;width:20px;height:20px;line-height:18px;text-align:center;border-radius:50%;background:var(--err,#dc2626);color:#fff;font-size:13px;cursor:pointer;border:2px solid #fff;padding:0}
   .face-thumb .ts{display:block;font-size:10px;color:var(--muted);text-align:center;margin-top:3px;white-space:nowrap}
+  .face-add{width:64px;height:64px;border:1px dashed var(--line);border-radius:8px;background:#fff;color:var(--muted);font-size:26px;line-height:1;cursor:pointer;display:flex;align-items:center;justify-content:center}
+  .face-add:hover{border-color:var(--accent);color:var(--accent);background:var(--accent-soft)}
   .face-item-time{font-size:11px;color:var(--muted);margin-top:2px}
   #evidenceModal .box{width:min(1200px,100%)}
   #evidencePreview{display:block;max-width:100%;max-height:78vh;margin:0 auto;object-fit:contain;border-radius:8px;background:#f3f4f6}
@@ -205,12 +207,12 @@
         <h3>录入家人</h3>
         <div class="row">
           <div class="field"><label>姓名</label><input id="faceName" placeholder="如：爸爸" /></div>
-          <div class="field"><label>正脸照片</label><input id="faceFile" type="file" accept="image/*" /></div>
+          <div class="field"><label>正脸照片（可多选）</label><input id="faceFile" type="file" accept="image/*" multiple /></div>
           <button class="btn primary" onclick="uploadFace()">上传并提取人脸</button>
           <button class="btn" onclick="reloadFaces()">重建索引</button>
         </div>
         <div class="muted" style="margin-top:8px;font-size:12px">
-          建议每人 3～5 张：正脸、侧脸、不同光线。照片太小或糊会被拒。
+          建议每人 3～5 张：正脸、侧脸、不同光线，可按住 Ctrl/⌘ 一次多选批量上传。照片太小或糊会被拒。
         </div>
       </div>
     </section>
@@ -959,7 +961,8 @@ async function loadFaces() {
           const tip = `${n} / ${f}${ts ? ' · 上传于 ' + ts : ''}`;
           return `<div class="face-thumb"><img data-face-src="${esc(url)}" data-face-title="${esc(tip)}" alt="${esc(n)} 已录入照片，点击放大" title="点击放大 · ${esc(tip)}" onclick="showFacePhoto(this)"/><button class="del" title="删除这张照片" onclick="deleteFacePhoto('${esc(n)}','${esc(f)}')">×</button><span class="ts">${esc(ts)}</span></div>`;
         }).join('');
-        return `<div class="card" style="margin:0"><b>${esc(n)}</b><div class="muted" style="font-size:12px">${c} 张有效人脸${c < 3 ? '<span style="color:var(--warn)"> · 建议补到 3~5 张不同角度</span>' : ''}</div><div class="face-thumbs">${imgs || '<span class="muted" style="font-size:12px">无原图可查看</span>'}</div></div>`;
+        const addBtn = `<button class="face-add" title="给「${esc(n)}」追加照片（可多选）" onclick="appendFacePhotos('${esc(n)}')">+</button>`;
+        return `<div class="card" style="margin:0"><div style="display:flex;align-items:center;gap:8px"><b>${esc(n)}</b><button class="btn sm ghost" title="修改姓名" onclick="renameFace('${esc(n)}')">改名</button><button class="btn sm danger" title="删除此人所有照片" onclick="deleteFacePerson('${esc(n)}')">删除此人</button></div><div class="muted" style="font-size:12px">${c} 张有效人脸${c < 3 ? '<span style="color:var(--warn)"> · 建议补到 3~5 张不同角度</span>' : ''}</div><div class="face-thumbs">${imgs}${addBtn}</div></div>`;
       }).join('')
     : `<div class="empty">家人库为空。陌生人规则的「家人库空时见到人即陌生人」开关开启时，检出人脸即触发事件；关掉则库空跳过（宁可放过，也不误报）。</div>`;
   if (!S.faces.enabled) $('faceBody').innerHTML += `<div class="empty" style="color:var(--warn)">当前未启用人脸比对（CAMWATCH_FACE_ENABLED=0 或演示模式）。</div>`;
@@ -1010,20 +1013,83 @@ async function deleteFacePhoto(name, filename) {
   } catch (e) { toast(e.message, true); }
 }
 
-async function uploadFace() {
-  const name = $('faceName').value.trim();
-  const file = $('faceFile').files[0];
-  if (!name || !file) return toast('填姓名并选择照片', true);
-  const b64 = await new Promise((res, rej) => {
+/* 把一组 File 读成 data URL 数组（含 data:image/... 前缀） */
+function filesToB64(files) {
+  return Promise.all([...files].map(file => new Promise((res, rej) => {
     const fr = new FileReader();
     fr.onload = () => res(fr.result);
     fr.onerror = rej;
     fr.readAsDataURL(file);
-  });
+  })));
+}
+
+/* 给已有家人追加照片：复用录入接口，姓名不变即追加到同一目录/索引 */
+function appendFacePhotos(name) {
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.accept = 'image/*';
+  input.multiple = true;
+  input.style.display = 'none';
+  document.body.appendChild(input);
+  input.onchange = async () => {
+    const files = [...input.files];
+    input.remove();
+    if (!files.length) return;
+    try {
+      const images = await filesToB64(files);
+      const r = await api('/api/faces', {
+        method: 'POST',
+        body: JSON.stringify({ name, images_b64: images }),
+      });
+      const added = r.added ?? 1, total = r.total ?? images.length, failed = r.failed || [];
+      if (failed.length) toast(`已追加 ${added}/${total} 张，${failed.length} 张失败：${failed[0].reason}`, true);
+      else toast(`已给「${name}」追加 ${added} 张`);
+      loadFaces();
+    } catch (e) { toast(e.message, true); }
+  };
+  input.click();
+}
+
+async function renameFace(oldName) {
+  const newName = (prompt(`把「${oldName}」改名为：`, oldName) || '').trim();
+  if (!newName || newName === oldName) return;
+  if (!confirm(`确定把家人「${oldName}」改名为「${newName}」吗？\n照片和人脸索引会一并迁移，已产生的历史事件不受影响。`)) return;
   try {
-    await api('/api/faces', { method: 'POST', body: JSON.stringify({ name, image_b64: b64 }) });
+    await api('/api/faces/rename', {
+      method: 'PUT',
+      body: JSON.stringify({ old_name: oldName, new_name: newName }),
+    });
+    toast('已改名'); loadFaces();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function deleteFacePerson(name) {
+  if (!confirm(`确定删除家人「${name}」的全部照片吗？\n该姓名下所有照片和人脸索引都会被清除，操作不可恢复。已产生的历史事件不受影响。`)) return;
+  try {
+    const r = await api(`/api/faces/person/${encodeURIComponent(name)}`, { method: 'DELETE' });
+    toast(`已删除「${name}」的 ${r.deleted ?? 0} 张照片`); loadFaces();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function uploadFace() {
+  const name = $('faceName').value.trim();
+  const files = [...$('faceFile').files];
+  if (!name || !files.length) return toast('填姓名并选择照片', true);
+  try {
+    const images = await filesToB64(files);
+    const r = await api('/api/faces', {
+      method: 'POST',
+      body: JSON.stringify({ name, images_b64: images }),
+    });
     $('faceName').value = ''; $('faceFile').value = '';
-    toast('已录入'); loadFaces();
+    const added = r.added ?? 1, total = r.total ?? images.length;
+    const failed = r.failed || [];
+    if (failed.length) {
+      toast(`已录入 ${added}/${total} 张，${failed.length} 张失败：${failed[0].reason}`, true);
+    } else {
+      toast(`已录入 ${added} 张`);
+    }
+    loadFaces();
   } catch (e) { toast(e.message, true); }
 }
 

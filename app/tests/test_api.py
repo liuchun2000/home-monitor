@@ -136,6 +136,132 @@ def main() -> None:
     r = client.post("/api/faces", json={"name": "爸爸", "image_b64": "AAAA"})
     assert r.status_code == 400, "演示模式不允许录入家人"
 
+    # --- 家人库：一次录入多张 + 单张向后兼容
+    # stub 模式会拒绝一切录入，这里临时注入一个假识别器来跑通成功/部分成功路径。
+    import base64
+    import cv2
+    import numpy as np
+
+    def _png(color: int) -> str:
+        ok, buf = cv2.imencode(".png", np.full((48, 48, 3), color, dtype=np.uint8))
+        assert ok
+        return "data:image/png;base64," + base64.b64encode(buf.tobytes()).decode()
+
+    class FakeFace:
+        def __init__(self, root: Path) -> None:
+            self.root = root
+            self.calls: list[str] = []
+            self.counts: dict[str, int] = {}
+
+        def add_person(self, name: str, image: object) -> bool:
+            # 全黑图模拟「没检出人脸」，返回 False；其余成功
+            ok = bool(image is not None and image.mean() > 0)  # type: ignore[union-attr]
+            self.calls.append(name)
+            if ok:
+                self.counts[name] = self.counts.get(name, 0) + 1
+                d = self.root / name
+                d.mkdir(parents=True, exist_ok=True)
+                (d / f"{self.counts[name]}.jpg").write_bytes(b"fake")
+            return ok
+
+        def list_people(self) -> dict[str, int]:
+            return dict(self.counts)
+
+        def rename_person(self, old_name: str, new_name: str) -> dict[str, int]:
+            from camwatch.vision.face import valid_face_name
+            old, new = old_name.strip(), new_name.strip()
+            if not valid_face_name(old) or not valid_face_name(new):
+                raise ValueError("姓名非法")
+            if old not in self.counts:
+                raise ValueError(f"家人「{old}」不存在")
+            if old == new:
+                return dict(self.counts)
+            if new in self.counts:
+                raise ValueError(f"姓名「{new}」已被占用")
+            self.counts[new] = self.counts.pop(old)
+            src, dst = self.root / old, self.root / new
+            if src.is_dir():
+                src.rename(dst)
+            return dict(self.counts)
+
+        def delete_person(self, name: str) -> dict[str, int]:
+            from camwatch.vision.face import valid_face_name
+            import shutil
+            name = name.strip()
+            if not valid_face_name(name):
+                raise ValueError("姓名非法")
+            d = self.root / name
+            if name not in self.counts and not d.is_dir():
+                raise ValueError(f"家人「{name}」不存在")
+            if d.is_dir():
+                shutil.rmtree(d)
+            self.counts.pop(name, None)
+            return dict(self.counts)
+
+    face_root = tmp / "faces"           # 与 Settings(face_dir=...) 一致
+    old_face, old_stub = state.face, state.stub
+    state.face, state.stub = FakeFace(face_root), False
+    try:
+        # 旧格式 image_b64 单张仍可用
+        r = client.post("/api/faces", json={"name": "测试人", "image_b64": _png(200)})
+        assert r.status_code == 200 and r.json()["added"] == 1 and r.json()["total"] == 1
+        # 新格式 images_b64 一次录入多张
+        r = client.post("/api/faces", json={"name": "测试人", "images_b64": [_png(150), _png(160)]})
+        assert r.status_code == 200 and r.json()["added"] == 2 and r.json()["total"] == 2
+        # 部分成功：一张有效 + 一张「没检出人脸」，成功的不被失败的拖累
+        r = client.post("/api/faces", json={"name": "测试人", "images_b64": [_png(120), _png(0)]})
+        body = r.json()
+        assert r.status_code == 200 and body["added"] == 1 and body["total"] == 2
+        assert len(body["failed"]) == 1 and body["failed"][0]["index"] == 1, "应报告第 2 张失败"
+        # 全部失败：沿用旧的 400 语义
+        r = client.post("/api/faces", json={"name": "测试人", "image_b64": _png(0)})
+        assert r.status_code == 400
+
+        # --- 家人改名
+        # 先把「测试人」的名字腾出来，验证改名后目录与索引都跟着变
+        r = client.put("/api/faces/rename", json={"old_name": "测试人", "new_name": "爸爸"})
+        assert r.status_code == 200, "改名应成功"
+        body = r.json()
+        assert "爸爸" in body["people"] and "测试人" not in body["people"]
+        assert "爸爸" in body["photos"] and (face_root / "爸爸").is_dir(), "目录应同步改名"
+        assert not (face_root / "测试人").exists()
+        # 改成同名视为 no-op
+        r = client.put("/api/faces/rename", json={"old_name": "爸爸", "new_name": "爸爸"})
+        assert r.status_code == 200
+        # 目标名已占用 -> 400
+        client.post("/api/faces", json={"name": "妈妈", "images_b64": [_png(180)]})
+        r = client.put("/api/faces/rename", json={"old_name": "爸爸", "new_name": "妈妈"})
+        assert r.status_code == 400, "改到已占用的姓名应拒绝"
+        # 非法姓名（目录穿越）-> 400
+        r = client.put("/api/faces/rename", json={"old_name": "爸爸", "new_name": "../evil"})
+        assert r.status_code == 400, "非法姓名应拒绝"
+        # 不存在的 old -> 400
+        r = client.put("/api/faces/rename", json={"old_name": "不存在", "new_name": "某人"})
+        assert r.status_code == 400
+
+        # --- 按人批量删除
+        assert (face_root / "爸爸").is_dir(), "删除前目录应存在"
+        r = client.delete("/api/faces/person/爸爸")
+        assert r.status_code == 200, "按人删除应成功"
+        body = r.json()
+        assert body["deleted"] >= 1 and "爸爸" not in body["people"], "应报告删除数并移除索引"
+        assert not (face_root / "爸爸").exists(), "照片目录应被删除"
+        assert "妈妈" in body["people"], "删除一人不应影响其他人"
+        # 删除不存在的人 -> 400
+        r = client.delete("/api/faces/person/不存在")
+        assert r.status_code == 400
+        # 非法姓名（目录穿越）-> 路由层 404 或接口层 400 都算拦截成功
+        r = client.delete("/api/faces/person/..%2Fevil")
+        assert r.status_code in (400, 404)
+    finally:
+        state.face, state.stub = old_face, old_stub
+
+    # 演示模式下改名/删除同样被拒绝
+    r = client.put("/api/faces/rename", json={"old_name": "爸爸", "new_name": "妈妈"})
+    assert r.status_code == 400, "演示模式不允许改名"
+    r = client.delete("/api/faces/person/爸爸")
+    assert r.status_code == 400, "演示模式不允许删除家人"
+
     # --- 更新与删除
     r = client.put(f"/api/rules/fall", json={"confidence_threshold": 0.75})
     assert r.status_code == 200 and r.json()["confidence_threshold"] == 0.75, "规则应可局部更新"
@@ -150,6 +276,9 @@ def main() -> None:
     passed.append("摄像头全字段编辑 + 规则绑定/覆盖可改")
     passed.append("管道落库 + 姿态证据")
     passed.append("家人库接口与规则局部更新")
+    passed.append("家人库一次录入多张 + 单张兼容")
+    passed.append("家人改名 + 冲突/非法校验")
+    passed.append("按人批量删除照片")
     print("PASS:", " / ".join(passed))
 
 
