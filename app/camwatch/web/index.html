@@ -635,6 +635,7 @@ const RULE_FIELDS = [
   ['severity', '级别', 'select:info,low,medium,high,critical', 'common'],
   ['cooldown_s', '冷却(s)', 'number', 'common'],
   ['face_empty_as_stranger', '家人库空时见到人即陌生人', 'bool', 'common'],
+  ['face_authoritative', '以人脸比对为准（不调用 VLM）', 'bool', 'common'],
   ['save_evidence', '保存证据图', 'bool', 'common'],
   /* 高级配置 */
   ['idle_interval_s', '巡检周期(s)', 'number', 'advanced'], ['active_interval_s', '触发后周期(s)', 'number', 'advanced'],
@@ -654,13 +655,19 @@ const RULE_FIELDS = [
   ['vlm_prompt', 'VLM 提示词', 'textarea', 'advanced'],
 ];
 
-/* P2：VLM 输出契约默认值，与后端 models.DEFAULT_VLM_SCHEMA 保持一致。 */
-const DEFAULT_VLM_SCHEMA = { type: 'object', properties: {
+/* P2：VLM 输出契约默认值——权威在后端 rule_specs.py，经 GET /api/meta/defaults 拉取。
+   下方 FALLBACK 仅在接口不可达时兜底，避免新建规则完全不可用；正常路径一律用后端值。 */
+const FALLBACK_VLM_SCHEMA = { type: 'object', properties: {
   is_event: { type: 'boolean', description: '画面中是否正在发生该事件' },
   confidence: { type: 'number', minimum: 0, maximum: 1 },
   reason: { type: 'string', description: '判断依据，简短' },
   description: { type: 'string', description: '画面内容客观描述' }
 }, required: ['is_event', 'confidence', 'reason'] };
+let RULE_DEFAULTS = { vlm_schema: FALLBACK_VLM_SCHEMA, vlm_prompt: '' };
+async function loadRuleDefaults() {
+  try { RULE_DEFAULTS = await api('/api/meta/defaults'); }
+  catch (e) { /* 接口不可达时用兜底值，不阻断页面 */ }
+}
 
 /* 数值字段的合法边界，与后端 models.py 的 Field(ge/le) 严格一致。
    min/max 只拦"必然出错"的值；括号里的建议区间见 USER_GUIDE §6.2。 */
@@ -725,24 +732,63 @@ function validateRulePayload(p) {
   return errs;
 }
 
-function fieldHtml(f, v) {
+/* 门控联动：某些参数只在对应开关/触发方式下才有意义，动态隐藏无关项，
+   但元素始终留在 DOM 中，saveRule() 照常读写、切换开关不丢失已填的值。
+   值格式：'字段名' = 该 checkbox 勾选时显示；'trigger_mode:motion' = 下拉等于该值时显示。 */
+const GATED_FIELDS = {
+  pose_fall_threshold: 'use_pose',
+  pose_confirm_s: 'use_pose',
+  face_threshold: 'use_face',
+  face_empty_as_stranger: 'use_face',
+  face_authoritative: 'use_face',
+  motion_hold_s: 'trigger_mode:motion',
+  motion_threshold: 'trigger_mode:motion',
+};
+const GATE_CONTROLS = ['use_pose', 'use_face', 'trigger_mode'];
+
+function gateSatisfied(gate, view) {
+  if (gate.startsWith('trigger_mode:')) return view.trigger_mode === gate.slice(13);
+  return !!view[gate];
+}
+
+/* 切换开关/触发方式后，即时显示或隐藏被门控的字段。 */
+function syncGatedFields() {
+  document.querySelectorAll('#ruleForm [data-gate]').forEach(el => {
+    const gate = el.getAttribute('data-gate');
+    let show;
+    if (gate.startsWith('trigger_mode:')) {
+      const sel = $('rf_trigger_mode');
+      show = !!(sel && sel.value === gate.slice(13));
+    } else {
+      const sw = $('rf_' + gate);
+      show = !!(sw && sw.checked);
+    }
+    el.style.display = show ? '' : 'none';
+  });
+}
+
+function fieldHtml(f, v, view) {
   const [key, label, kind] = f;
   const id = 'rf_' + key;
-  if (kind === 'bool') return `<div class="field"><label>${label}</label><label class="chk"><input id="${id}" type="checkbox" ${v ? 'checked' : ''}/> 开启</label></div>`;
-  if (kind === 'textarea' || kind === 'json') return `<div class="field full"><label>${label}</label><textarea id="${id}" rows="${kind === 'json' ? 8 : 5}" ${kind === 'json' ? 'class="mono" spellcheck="false"' : ''}>${esc(v || '')}</textarea></div>`;
+  const gate = GATED_FIELDS[key] || '';
+  const gateAttr = gate ? ` data-gate="${esc(gate)}"` : '';
+  const hidden = gate && view && !gateSatisfied(gate, view) ? ' style="display:none"' : '';
+  const onChange = GATE_CONTROLS.includes(key) ? ' onchange="syncGatedFields()"' : '';
+  if (kind === 'bool') return `<div class="field"${gateAttr}${hidden}><label>${label}</label><label class="chk"><input id="${id}" type="checkbox" ${v ? 'checked' : ''}${onChange}/> 开启</label></div>`;
+  if (kind === 'textarea' || kind === 'json') return `<div class="field full"${gateAttr}${hidden}><label>${label}</label><textarea id="${id}" rows="${kind === 'json' ? 8 : 5}" ${kind === 'json' ? 'class="mono" spellcheck="false"' : ''}>${esc(v || '')}</textarea></div>`;
   if (kind.startsWith('select:')) {
     const opts = kind.slice(7).split(',');
-    return `<div class="field"><label>${label}</label><select id="${id}">${opts.map(o => `<option value="${o}" ${v === o ? 'selected' : ''}>${o}</option>`).join('')}</select></div>`;
+    return `<div class="field"${gateAttr}${hidden}><label>${label}</label><select id="${id}"${onChange}>${opts.map(o => `<option value="${o}" ${v === o ? 'selected' : ''}>${o}</option>`).join('')}</select></div>`;
   }
-  if (kind === 'csv') return `<div class="field"><label>${label}</label><input id="${id}" value="${esc((v || []).join(','))}" /></div>`;
+  if (kind === 'csv') return `<div class="field"${gateAttr}${hidden}><label>${label}</label><input id="${id}" value="${esc((v || []).join(','))}" /></div>`;
   if (kind === 'number') {
     const lim = RULE_FIELD_LIMITS[key];
     const attrs = lim
       ? `min="${lim.min}" max="${lim.max}" step="${lim.step}" title="${esc(lim.tip)}"`
       : 'step="0.01"';
-    return `<div class="field"><label>${label} <span class="muted">${lim ? `${lim.min}~${lim.max}${lim.unit || ''}` : ''}</span></label><input id="${id}" type="number" ${attrs} value="${esc(v ?? '')}" /></div>`;
+    return `<div class="field"${gateAttr}${hidden}><label>${label} <span class="muted">${lim ? `${lim.min}~${lim.max}${lim.unit || ''}` : ''}</span></label><input id="${id}" type="number" ${attrs} value="${esc(v ?? '')}" /></div>`;
   }
-  return `<div class="field"><label>${label}</label><input id="${id}" type="text" value="${esc(v ?? '')}" /></div>`;
+  return `<div class="field"${gateAttr}${hidden}><label>${label}</label><input id="${id}" type="text" value="${esc(v ?? '')}" /></div>`;
 }
 
 /* 渲染规则表单：通用配置直接展开，高级配置放在默认收起的 <details> 里。
@@ -756,11 +802,11 @@ function renderRuleForm(v) {
   const advanced = RULE_FIELDS.filter(f => f[3] === 'advanced');
   return `
     <div class="section-title">通用配置</div>
-    <div class="formgrid">${common.map(f => fieldHtml(f, view[f[0]])).join('')}</div>
+    <div class="formgrid">${common.map(f => fieldHtml(f, view[f[0]], view)).join('')}</div>
     <details class="adv-group">
       <summary>高级配置 <span class="muted">采样周期、VLM 与各类阈值等（需 IT / 大模型知识，点击展开）</span></summary>
       <div class="formgrid">
-        ${advanced.map(f => fieldHtml(f, view[f[0]])).join('')}
+        ${advanced.map(f => fieldHtml(f, view[f[0]], view)).join('')}
         ${ruleHintsHtml()}
       </div>
     </details>`;
@@ -772,6 +818,7 @@ function editRule(id) {
   S.editing = { mode: 'edit', id };
   $('ruleModalTitle').textContent = '编辑规则 · ' + r.name;
   $('ruleForm').innerHTML = renderRuleForm(r);
+  syncGatedFields();
   $('ruleModal').classList.add('on');
 }
 
@@ -779,14 +826,15 @@ function newRule() {
   const blank = { name: '新规则', trigger_mode: 'object', trigger_classes: ['person'], idle_interval_s: 5, active_interval_s: 0.3,
     pre_buffer_s: 1, window_s: 3, vlm_max_frames: 6, confidence_threshold: 0.6, cooldown_s: 10, severity: 'medium',
     use_pose: false, pose_fall_threshold: 0.6, pose_confirm_s: 1.5, use_face: false, face_threshold: 0.45,
-    face_empty_as_stranger: true,
+    face_empty_as_stranger: true, face_authoritative: false,
     motion_hold_s: 8, motion_threshold: 0.02, candidate_first: false, candidate_notify: true,
     verdict_key: 'is_event', verdict_value: 'true', confidence_key: 'confidence',
-    vlm_schema: JSON.stringify(DEFAULT_VLM_SCHEMA, null, 2),
+    vlm_schema: JSON.stringify(RULE_DEFAULTS.vlm_schema, null, 2),
     save_evidence: true, vlm_prompt: '' };
   S.editing = { mode: 'new' };
   $('ruleModalTitle').textContent = '新建规则';
   $('ruleForm').innerHTML = renderRuleForm(blank);
+  syncGatedFields();
   $('ruleModal').classList.add('on');
 }
 
@@ -1109,7 +1157,9 @@ async function reloadAll() {
     $('modeTag').textContent = h.stub ? '演示模式 (stub)' : '真实模式';
     $('queueTag').outerHTML = queueTagHtml(h.vlm_queue);
   } catch (e) { $('modeTag').textContent = '后端未就绪'; }
-  [S.spaces, S.cameras, S.rules] = await Promise.all([api('/api/spaces'), api('/api/cameras'), api('/api/rules')]);
+  [S.spaces, S.cameras, S.rules] = await Promise.all([
+    api('/api/spaces'), api('/api/cameras'), api('/api/rules'), loadRuleDefaults(),
+  ]);
   fillSpaceSelect();
   loadView();
 }

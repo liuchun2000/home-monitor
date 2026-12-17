@@ -242,17 +242,23 @@ def test_p3_face_independent_vote_and_band():
     assert rt.state == PipelineState.TRIGGERED, "第二票应放行"
     assert rt.gate_notes["face"]["vote_frames"] == 2
 
-    # 不确定带：0.30 落在 [0.25, 0.45)，多帧也不放行
+    # 不确定带：0.30 落在 [0.25, 0.45)，人脸不下结论，放行给 VLM 结合参考照仲裁
     s2, db2, space2 = make_env(face_vote_frames=2, face_unknown_band=0.20)
     face2 = StubFaceRecognizer([{"known": False, "similarity": 0.30, "best_name": "我1"}])
     w2 = make_worker(rule, db2, space2, s2, face=face2)
     rt2 = w2.runtimes["stranger"]
+    used_t = 0.0
     for i in range(3):
-        w2._step_rule(rt2, 2.0 + i * 0.02, frame, [], 2.0 + i * 0.02)
-    assert rt2.state == PipelineState.IDLE, "不确定带不该被判陌生人"
-    assert rt2.face_decision == "uncertain" and rt2.face_votes == []
+        used_t = 2.0 + i * 0.02
+        w2._step_rule(rt2, used_t, frame, [], used_t)
+        if rt2.state != PipelineState.IDLE:
+            break
+    assert rt2.state == PipelineState.TRIGGERED, "不确定带应放行进入 VLM 窗口，由 VLM 仲裁身份"
+    assert rt2.face_decision == "uncertain", "不确定带不应被当陌生人确认"
+    assert rt2.face_votes == [], "不确定带不应累计陌生人票"
+    assert rt2.gate_notes["face"]["_decision"] == "uncertain"
     db.close(); db2.close()
-    passed.append("P3 人脸独立通路 + 不确定带 + 跨帧投票")
+    passed.append("P3 人脸独立通路 + 不确定带放行 VLM 仲裁 + 跨帧投票")
 
 
 def test_p3_roi_union():

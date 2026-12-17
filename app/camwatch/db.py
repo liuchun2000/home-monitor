@@ -12,7 +12,8 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from .models import Camera, EventRule, Incident, Space, TriggerMode, now_iso
+from .models import Camera, EventRule, Incident, Space, now_iso
+from .rule_specs import PRESET_RULES
 
 
 def _dump(obj: Any) -> str:
@@ -341,115 +342,12 @@ class Database:
 
 # --------------------------------------------------------------------------- 预置规则
 def _default_rules() -> list[EventRule]:
-    """5 类预置事件规则。
+    """5 类预置事件规则——唯一事实来源在 rule_specs.PRESET_RULES。
 
     参数取"家用还够用"的折中值：摔倒要看清过程所以窗口长、抽样密；
     窗户/漏水是低频状态判断，巡检可以很慢；冷却时间用来压住重复告警。
-    这些都可在界面里改。
+    这些都可在界面里改；要改初始化默认值请改 rule_specs.py，不要在这里改。
     """
-    return [
-        EventRule(
-            id="fall",
-            name="摔倒",
-            description="家中有人意外摔倒、躺地不起",
-            trigger_classes=["person"],
-            object_min_confidence=0.4,
-            idle_interval_s=5.0,
-            active_interval_s=0.25,
-            pre_buffer_s=1.0,
-            window_s=4.0,
-            vlm_max_frames=8,
-            cooldown_s=30.0,
-            severity="critical",
-            # 摔倒用姿态先确认倒地，确认后才加密采样送 VLM 复核
-            use_pose=True,
-            pose_fall_threshold=0.6,
-            pose_confirm_s=2.0,
-            vlm_prompt=(
-                "你是家庭安全监控分析助手。下面按时间顺序给出一组同一摄像头的连续画面。"
-                "请判断画面中是否有人摔倒、滑倒、或被撞倒后躺在地上起不来。"
-                "注意区分：正常躺卧在沙发/床上、弯腰捡东西、蹲下、坐下，都不算摔倒。"
-                "判断依据是身体姿态从直立到倒地的变化过程，以及倒地后是否长时间不起。"
-                "只依据可见事实，不要臆测。严格按指定 JSON schema 输出。"
-            ),
-        ),
-        EventRule(
-            id="stranger",
-            name="陌生人",
-            description="出现非家庭成员的人",
-            trigger_classes=["person"],
-            object_min_confidence=0.45,
-            idle_interval_s=3.0,
-            active_interval_s=0.5,
-            pre_buffer_s=0.0,
-            window_s=3.0,
-            vlm_max_frames=6,
-            cooldown_s=60.0,
-            severity="high",
-            # 陌生人用人脸库先把家人排除，只把确认非家人的画面送 VLM
-            use_face=True,
-            face_threshold=0.45,
-            # 家人库空时见到人即陌生人（默认 True），关掉则库空跳过
-            face_empty_as_stranger=True,
-            vlm_prompt=(
-                "你是家庭安全监控分析助手。下面按时间顺序给出同一摄像头的连续画面。"
-                "请判断画面中是否出现了不属于这个家庭的人（陌生人、快递员、上门维修人员等）。"
-                "家庭成员通常神态自然、直接进门或做家务；陌生人常在门口徘徊、张望、按门铃。"
-                "只依据可见事实，不要臆测身份。严格按指定 JSON schema 输出。"
-            ),
-        ),
-        EventRule(
-            id="pet_appear",
-            name="宠物出现",
-            description="画面中出现猫或狗",
-            trigger_classes=["cat", "dog"],
-            object_min_confidence=0.35,
-            idle_interval_s=5.0,
-            active_interval_s=0.5,
-            pre_buffer_s=1.0,
-            window_s=3.0,
-            vlm_max_frames=6,
-            cooldown_s=60.0,
-            severity="medium",
-            vlm_prompt=(
-                "你是家庭安全监控分析助手。下面按时间顺序给出同一摄像头的连续画面。"
-                "请判断画面中是否出现了猫或狗等宠物，并说明它在做什么（走动、进食、扒门、异常挣扎等）。"
-                "只依据可见事实，不要臆测。严格按指定 JSON schema 输出。"
-            ),
-        ),
-        EventRule(
-            id="window_open",
-            name="窗户未关",
-            description="窗户处于打开状态",
-            trigger_mode=TriggerMode.SCHEDULE,
-            idle_interval_s=120.0,
-            window_s=0.0,
-            vlm_max_frames=1,
-            cooldown_s=300.0,
-            severity="medium",
-            vlm_prompt=(
-                "你是家庭安全监控分析助手。请看这张画面，判断画面里的窗户是打开还是关闭的。"
-                "以窗扇与窗框的位置关系为准；看不清或没有窗户时应判为未命中。"
-                "只依据可见事实。严格按指定 JSON schema 输出。"
-            ),
-        ),
-        EventRule(
-            id="water_leak",
-            name="漏水",
-            description="地面出现积水或渗水",
-            trigger_mode=TriggerMode.SCHEDULE,
-            idle_interval_s=180.0,
-            window_s=0.0,
-            vlm_max_frames=1,
-            cooldown_s=600.0,
-            severity="critical",
-            vlm_prompt=(
-                "你是家庭安全监控分析助手。请看这张画面，判断地面或墙边是否出现积水、渗水、反光水渍。"
-                "注意区分：瓷砖正常反光、拖地后未干、地毯纹理，都不算漏水。"
-                "只依据可见事实。严格按指定 JSON schema 输出。"
-            ),
-        ),
-    ]
-
+    return [EventRule(**spec) for spec in PRESET_RULES]
 
 __all__ = ["Database"]

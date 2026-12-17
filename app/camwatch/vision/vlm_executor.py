@@ -115,6 +115,7 @@ class GlobalVlmExecutor:
         confidence_key: str = "confidence",
         confidence_threshold: float = 0.6,
         priority: int = 20,
+        reference_frames: list[Any] | None = None,
         **_: Any,
     ) -> VlmVerdict:
         if not self.enabled:
@@ -122,6 +123,7 @@ class GlobalVlmExecutor:
                 frames, prompt, schema,
                 verdict_key=verdict_key, verdict_value=verdict_value,
                 confidence_key=confidence_key, confidence_threshold=confidence_threshold,
+                reference_frames=reference_frames,
             )
         fut: Future[VlmVerdict] = Future()
         kwargs = {
@@ -129,6 +131,7 @@ class GlobalVlmExecutor:
             "verdict_value": verdict_value,
             "confidence_key": confidence_key,
             "confidence_threshold": confidence_threshold,
+            "reference_frames": reference_frames,
         }
         with self._cv:
             if len(self._queue) >= self.queue_max:

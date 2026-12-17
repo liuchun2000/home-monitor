@@ -92,6 +92,36 @@ def test_json_parse():
     passed.append("JSON 解析：标准/回显/包裹三种结构都能取到判定对象")
 
 
+def test_typed_value_wrapper_contract():
+    """tokenhub 把每个字段包成 {"type","value"} 时，仍应解析为命中而非契约不匹配。"""
+    wrapped = {
+        "type": "object",
+        "properties": {
+            "is_event": {"type": "boolean", "value": True},
+            "confidence": {"type": "number", "value": 0.9},
+            "reason": {"type": "string", "value": "平躺倒地不起"},
+            "description": {"type": "string", "value": "人物持续平躺"},
+        },
+    }
+    cap = _Capture()
+    old_level = vlm_logger.level
+    vlm_logger.setLevel(logging.INFO)
+    vlm_logger.addHandler(cap)
+    try:
+        verdict = _client(_completion(wrapped)).analyze(
+            [_frame()], "prompt", {}, confidence_threshold=0.6
+        )
+        assert verdict.ok, f"不应判失败: {verdict.error}"
+        assert verdict.is_event is True, verdict
+        assert abs(verdict.confidence - 0.9) < 1e-6, verdict.confidence
+        assert "倒地" in verdict.reason, verdict.reason
+        assert not any("契约不匹配" in ln for ln in cap.lines), cap.lines
+    finally:
+        vlm_logger.removeHandler(cap)
+        vlm_logger.setLevel(old_level)
+    passed.append("解包 {\"type\",\"value\"}：tokenhub 包装格式解析为命中，非契约不匹配")
+
+
 def test_client_logs_both_paths():
     cap = _Capture()
     old_level = vlm_logger.level
@@ -277,6 +307,7 @@ def test_face_independent_off_skips_detection():
 
 if __name__ == "__main__":
     test_json_parse()
+    test_typed_value_wrapper_contract()
     test_client_logs_both_paths()
     test_sampler_logs_missed_with_face_match()
     test_pose_gate_logs_and_final_verdict_carry_pose()

@@ -34,7 +34,7 @@ OVERRIDE_FIELDS: frozenset[str] = frozenset({
     "verdict_key", "verdict_value", "confidence_key",  # P2：VLM 输出契约一致性
     "cooldown_s", "severity", "save_evidence",
     "use_pose", "pose_fall_threshold", "pose_confirm_s",
-    "use_face", "face_threshold", "face_empty_as_stranger",
+    "use_face", "face_threshold", "face_empty_as_stranger", "face_authoritative",
     "motion_hold_s", "motion_threshold", "candidate_first", "candidate_notify",  # C1/C2（trigger_mode 仍不可覆盖）
 })
 

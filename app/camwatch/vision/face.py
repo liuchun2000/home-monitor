@@ -72,6 +72,9 @@ class FaceAssessment:
     roi: dict[str, Any] | None = None
     per_face: list[dict[str, Any]] = field(default_factory=list)
     gallery_size: int = 0              # 家人库人数；0 表示库空，门控按 face_empty_as_stranger 开关决定跳过/判陌生人
+    # 不确定带辅助：与"最像家人的那张脸"相似度最高的 top-K 家人原始照片（含姓名/相似度/路径），
+    # 供不确定带把参考照一起送 VLM 做外貌比对；仅在 recognize(reference_top_k>0) 时填充。
+    reference_photos: list[dict[str, Any]] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -85,6 +88,13 @@ class FaceAssessment:
         }
         if self.per_face:
             out["per_face"] = self.per_face[:10]
+        if self.reference_photos:
+            # 只落盘可审计的元数据，不带图像本体
+            out["reference_photos"] = [
+                {"name": r.get("name", ""), "similarity": round(float(r.get("similarity", 0.0)), 3),
+                 "path": r.get("path", "")}
+                for r in self.reference_photos[:5]
+            ]
         if self.roi is not None:
             out["roi"] = self.roi
         return out
@@ -135,7 +145,9 @@ class InsightFaceRecognizer:
         self.roi_face_boost_trigger_px = roi_face_boost_trigger_px
         self._app: Any = None
         self._lock = threading.Lock()
-        self._gallery: dict[str, Any] = {}      # name -> 平均后的 embedding
+        # name -> {"mean": 平均 embedding, "photos": [{"path","emb","det_score"}, ...]}
+        # mean 用于身份判定/阈值比较（稳定）；photos 保留逐张向量，供不确定带取 top1-2 参考照。
+        self._gallery: dict[str, dict[str, Any]] = {}
         self._counts: dict[str, int] = {}
         self._load_error = ""
         self.reload_gallery()
@@ -177,6 +189,7 @@ class InsightFaceRecognizer:
 
         for person_dir in sorted(p for p in self.known_dir.iterdir() if p.is_dir()):
             embs = []
+            photos: list[dict[str, Any]] = []
             for img_path in sorted(person_dir.iterdir()):
                 if img_path.suffix.lower() not in _IMG_EXT:
                     continue
@@ -192,11 +205,16 @@ class InsightFaceRecognizer:
                     logger.warning("照片里没检出人脸，已跳过: %s", img_path)
                     continue
                 best = max(faces, key=lambda f: float(getattr(f, "det_score", 0.0)))
-                embs.append(np.asarray(best.normed_embedding, dtype="float32"))
+                emb = np.asarray(best.normed_embedding, dtype="float32")
+                embs.append(emb)
+                photos.append({
+                    "path": str(img_path), "emb": emb,
+                    "det_score": float(getattr(best, "det_score", 0.0)),
+                })
             if embs:
                 mean = np.mean(np.stack(embs), axis=0)
                 norm = float(np.linalg.norm(mean)) or 1.0
-                gallery[person_dir.name] = mean / norm
+                gallery[person_dir.name] = {"mean": mean / norm, "photos": photos}
                 counts[person_dir.name] = len(embs)
 
         with self._lock:
@@ -231,27 +249,33 @@ class InsightFaceRecognizer:
             return False
         best = max(faces, key=lambda f: float(getattr(f, "det_score", 0.0)))
         emb = np.asarray(best.normed_embedding, dtype="float32")
+        det_score = float(getattr(best, "det_score", 0.0))
 
-        with self._lock:
-            old = self._gallery.get(name)
-            if old is None:
-                mean = emb
-                self._counts[name] = 1
-            else:
-                n = self._counts.get(name, 1)
-                mean = (old * n + emb) / (n + 1)
-                self._counts[name] = n + 1
-            norm = float(np.linalg.norm(mean)) or 1.0
-            self._gallery[name] = mean / norm
-
+        saved_path = ""
         if save:
             folder = self.known_dir / name
             folder.mkdir(parents=True, exist_ok=True)
             path = folder / f"{len(list(folder.iterdir())) + 1}.jpg"
             try:
-                cv2.imwrite(str(path), image)
+                if cv2.imwrite(str(path), image):
+                    saved_path = str(path)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("家人照片保存失败: %s", exc)
+
+        with self._lock:
+            entry = self._gallery.get(name)
+            if entry is None:
+                mean = emb
+                self._counts[name] = 1
+                photos: list[dict[str, Any]] = []
+            else:
+                n = self._counts.get(name, 1)
+                mean = (entry["mean"] * n + emb) / (n + 1)
+                self._counts[name] = n + 1
+                photos = list(entry.get("photos", []))
+            norm = float(np.linalg.norm(mean)) or 1.0
+            photos.append({"path": saved_path, "emb": emb, "det_score": det_score})
+            self._gallery[name] = {"mean": mean / norm, "photos": photos}
         return True
 
     def rename_person(self, old_name: str, new_name: str) -> dict[str, int]:
@@ -281,7 +305,14 @@ class InsightFaceRecognizer:
             except OSError as exc:  # noqa: BLE001
                 raise ValueError(f"改名失败（目录重命名错误）: {exc}") from exc
             if old in self._gallery:
-                self._gallery[new] = self._gallery.pop(old)
+                entry = self._gallery.pop(old)
+                # 目录已改名，逐张照片的 path 要同步到新目录，否则不确定带参考照会读不到文件
+                old_prefix = str(old_dir)
+                for ph in entry.get("photos", []):
+                    p = str(ph.get("path", ""))
+                    if p.startswith(old_prefix):
+                        ph["path"] = str(new_dir) + p[len(old_prefix):]
+                self._gallery[new] = entry
             if old in self._counts:
                 self._counts[new] = self._counts.pop(old)
             return dict(self._counts)
@@ -314,7 +345,8 @@ class InsightFaceRecognizer:
 
     # ---------------------------------------------------------------- recognize
     def recognize(
-        self, frame: Any, boxes: Any = None, *, threshold: float | None = None
+        self, frame: Any, boxes: Any = None, *, threshold: float | None = None,
+        reference_top_k: int = 0,
     ) -> FaceAssessment:
         # D4：门控把规则级 face_threshold 传进来，识别器不再自行用全局阈值判 known。
         thr = float(self.threshold if threshold is None else threshold)
@@ -436,16 +468,19 @@ class InsightFaceRecognizer:
         # 聚合字段仍取"最像家人"的那张，保持 FaceAssessment 既有语义。
         per_face: list[dict[str, Any]] = []
         best_name, best_sim = "", -1.0
+        best_emb: Any = None
         best_bbox, best_transforms = usable[0][1], usable[0][2]
         for face, bbox, transforms in usable:
             emb = np.asarray(face.normed_embedding, dtype="float32")
             face_name, face_sim = "", -1.0
             for name, ref in gallery.items():
-                sim = float(np.dot(emb, ref))
+                mean = ref["mean"] if isinstance(ref, dict) else ref
+                sim = float(np.dot(emb, mean))
                 if sim > face_sim:
                     face_name, face_sim = name, sim
             if face_sim > best_sim:
                 best_name, best_sim = face_name, face_sim
+                best_emb = emb
                 best_bbox, best_transforms = bbox, transforms
             mapped = _map_bbox(bbox, transforms)
             per_face.append({
@@ -469,6 +504,24 @@ class InsightFaceRecognizer:
                 gallery_size=0,
             )
 
+        # 不确定带辅助：用"最像家人的那张脸"的向量，与家人库逐张原始 photo 向量比对，
+        # 取全局 top-K（姓名/相似度/图片路径），供不确定带连同监控帧一起送 VLM 辅助比对。
+        reference_photos: list[dict[str, Any]] = []
+        if reference_top_k > 0 and best_emb is not None:
+            scored: list[tuple[float, str, str]] = []
+            for name, ref in gallery.items():
+                photos = ref.get("photos", []) if isinstance(ref, dict) else []
+                for ph in photos:
+                    pemb = ph.get("emb")
+                    if pemb is None:
+                        continue
+                    scored.append((float(np.dot(best_emb, pemb)), name, str(ph.get("path", ""))))
+            scored.sort(key=lambda t: t[0], reverse=True)
+            reference_photos = [
+                {"name": n, "similarity": max(0.0, s), "path": p}
+                for s, n, p in scored[:reference_top_k]
+            ]
+
         known = best_sim >= thr
         strangers = [p for p in per_face if not p["known"]]
         return FaceAssessment(
@@ -486,6 +539,7 @@ class InsightFaceRecognizer:
             bbox=best_bbox,
             roi=roi_info,
             per_face=per_face,
+            reference_photos=reference_photos,
             gallery_size=len(gallery),
         )
 
@@ -500,7 +554,8 @@ class StubFaceRecognizer:
         self.calls = 0
 
     def recognize(
-        self, frame: Any, boxes: Any = None, *, threshold: float | None = None
+        self, frame: Any, boxes: Any = None, *, threshold: float | None = None,
+        reference_top_k: int = 0,
     ) -> FaceAssessment:
         self.calls += 1
         if not self.script:
@@ -528,6 +583,12 @@ class StubFaceRecognizer:
             p["known"] = bool(gallery_size) and s >= thr
             p.setdefault("best_name", "家人" if p["known"] else "")
             per_face.append(p)
+        # 不确定带参考照：脚本可给 reference_photos=[{name,similarity,path}, ...]，
+        # 按 reference_top_k 截断返回（默认 []，保持既有测试行为不变）。
+        refs: list[dict[str, Any]] = []
+        if reference_top_k > 0:
+            raw_refs = data.get("reference_photos") or []
+            refs = [dict(r) for r in raw_refs[:reference_top_k]]
         known = bool(gallery_size) and sim >= thr
         return FaceAssessment(
             known=known,
@@ -537,6 +598,7 @@ class StubFaceRecognizer:
             faces=faces,
             reason=str(data.get("reason", "stub")),
             per_face=per_face,
+            reference_photos=refs,
             gallery_size=gallery_size,
         )
 

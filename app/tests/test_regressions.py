@@ -401,8 +401,11 @@ def test_d15_context_budget_and_error_body():
     assert _vlm_frames(fake) == 2, "超预算的帧必须被裁掉"
     assert verdict.frames_used == 2 and verdict.frames_dropped == 3
     assert verdict.is_event is True and verdict.confidence == 0.9
-    # 字段名约束写进了 prompt
-    assert "不得翻译" in fake.payload["messages"][0]["content"][0]["text"]
+    # 字段名/取值约束与扁平示例都写进了 prompt（不再回显 schema 本身）
+    _prompt_text = fake.payload["messages"][0]["content"][0]["text"]
+    assert "字段名用英文" in _prompt_text
+    assert "输出示例" in _prompt_text
+    assert "value" in _prompt_text  # 明确禁止 {"type","value"} 包装
 
     # 400 的服务端正文必须出现在 error 里，而不是只剩 "400 Bad Request"
     err_body = json.dumps({"error": {"message": "request (8367 tokens) exceeds the available context size (8192 tokens)"}})

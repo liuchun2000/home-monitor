@@ -36,22 +36,9 @@ class _TimeLocalized(BaseModel):
         return to_local_iso(value)
 
 
-DEFAULT_VLM_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "properties": {
-        "is_event": {"type": "boolean", "description": "画面中是否正在发生该事件"},
-        "confidence": {"type": "number", "minimum": 0, "maximum": 1},
-        "reason": {"type": "string", "description": "判断依据，简短"},
-        "description": {"type": "string", "description": "画面内容客观描述"},
-    },
-    "required": ["is_event", "confidence", "reason"],
-}
-
-DEFAULT_PROMPT = (
-    "你是家庭安全监控分析助手。下面按时间顺序给出一组来自同一摄像头的连续画面。"
-    "请判断画面中是否正在发生目标事件，只依据可见事实，不要臆测。"
-    "严格按指定 JSON schema 输出，不要输出多余文字。"
-)
+# 规则初始化信息（默认 VLM 契约 / 提示词 / 预置规则）统一在 rule_specs.py 维护。
+# 这里仅 re-export 保持既有 import 路径兼容，避免两处定义漂移。
+from .rule_specs import DEFAULT_PROMPT, DEFAULT_VLM_SCHEMA  # noqa: E402
 
 # --------------------------------------------------------------------------- 采样参数边界
 # 硬边界只拦"必然出错"的值，业务建议区间另见 docs/USER_GUIDE.md §6.2 与管理页提示。
@@ -182,6 +169,10 @@ class EventRuleBase(_TimeLocalized):
     # 默认 True——没有家人库就等于没有已知家人，出现人即陌生人；
     # 关掉后沿用旧的"库空跳过"保守行为（宁可放过，不误报）。仅 use_face=True 时有意义。
     face_empty_as_stranger: bool = True
+    # 以人脸比对为最终裁决：开启后陌生人规则不再调用 VLM，人脸判 stranger 即直接告警，
+    # 家人/不确定均不告警（"三档都以人脸为准"）。默认关闭=沿用三档分区 + VLM 复核。
+    # 仅 use_face=True、且人脸组件可用时有意义；组件不可用时自动退回 VLM（D3）。
+    face_authoritative: bool = False
 
     # ---- C1 分级触发（默认关闭，保持既有巡检行为）----
     # trigger_mode=motion 时，取帧线程用缩略帧帧差产生廉价运动信号：

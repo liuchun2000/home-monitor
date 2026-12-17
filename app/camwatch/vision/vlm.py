@@ -63,6 +63,7 @@ class VlmAnalyzer(Protocol):
         verdict_value: Any = True,
         confidence_key: str = "confidence",
         confidence_threshold: float = 0.6,
+        reference_frames: list[Any] | None = None,
     ) -> VlmVerdict:
         ...
 
@@ -150,6 +151,37 @@ def _extract_json(text: str, verdict_key: str = "is_event") -> dict[str, Any]:
     return max(candidates, key=lambda o: (has_nested_verdict(o), len(o)))
 
 
+def _flat_example(
+    schema: dict[str, Any], verdict_key: str, verdict_value: Any, confidence_key: str
+) -> str:
+    """按 Schema 生成一个"扁平实例"示例，而不是回显 Schema 本身。
+
+    背景：把完整 JSON Schema 文本塞进 prompt 会诱导部分服务（tokenhub 实测）
+    把 Schema 当模板回填，输出 {"type":..., "value":...} 包装。给一个值就是
+    标量的具体示例，锚定"输出实例、不要输出结构"的预期，格式漂移明显下降。
+    """
+    props = schema.get("properties") if isinstance(schema, dict) else None
+    if not isinstance(props, dict) or not props:
+        return json.dumps(
+            {verdict_key: verdict_value, confidence_key: 0.9, "reason": "简短判断依据"},
+            ensure_ascii=False,
+        )
+    sample: dict[str, Any] = {}
+    for key, spec in props.items():
+        typ = (spec or {}).get("type") if isinstance(spec, dict) else None
+        if key == verdict_key:
+            sample[key] = verdict_value
+        elif key == confidence_key:
+            sample[key] = 0.9
+        elif typ == "boolean":
+            sample[key] = True
+        elif typ in ("number", "integer"):
+            sample[key] = 0.9
+        else:
+            sample[key] = "简短文字"
+    return json.dumps(sample, ensure_ascii=False)
+
+
 def _trim_frames(frames: list[Any], limit: int) -> list[Any]:
     """上下文超限时均匀抽帧，并强制保留时间窗口的首帧与尾帧。"""
     limit = max(1, int(limit))
@@ -224,8 +256,34 @@ def _find_verdict_object(raw: dict[str, Any], verdict_key: str) -> dict[str, Any
     return backfill(_normalize_keys(raw, norm_keys))
 
 
+def _unwrap_typed_value(value: Any) -> Any:
+    """解包模型把 JSON Schema 当模板回填时产生的 ``{"type":..., "value":...}`` 叶子。
+
+    某些 OpenAI 兼容服务（如 tokenhub）在 ``response_format=json_object`` +
+    prompt 内嵌 Schema 时，会把每个字段值也写成带 ``type`` 的对象：
+        {"is_event": {"type": "boolean", "value": true}, ...}
+    而不是 Schema 的实例 {"is_event": true, ...}。这里递归取 ``value``，
+    让契约校验与判定读到真实标量。只认同时含 ``type`` 和 ``value`` 两个键的
+    dict，避免误伤合法的对象类型字段；``raw`` 始终保留原文供审计。
+    """
+    seen: set[int] = set()
+    cur = value
+    while isinstance(cur, dict) and "type" in cur and "value" in cur:
+        if id(cur) in seen:  # 防御异常自引用
+            break
+        seen.add(id(cur))
+        cur = cur["value"]
+    return cur
+
+
+def _unwrap_verdict_obj(obj: dict[str, Any]) -> dict[str, Any]:
+    """对判定对象的每个字段值做 ``{"type","value"}`` 解包，返回浅拷贝。"""
+    return {k: _unwrap_typed_value(v) for k, v in obj.items()}
+
+
 def _coerce_bool(value: Any) -> Any:
     """把字符串/数值布尔归一成 bool，其余原样返回（便于与 verdict_value 比较）。"""
+    value = _unwrap_typed_value(value)
     if isinstance(value, bool):
         return value
     if isinstance(value, (int, float)):
@@ -241,6 +299,7 @@ def _coerce_bool(value: Any) -> Any:
 
 def _coerce_float(value: Any) -> float:
     """置信度归一：数值、数值字符串、百分号字符串都可读。"""
+    value = _unwrap_typed_value(value)
     if isinstance(value, bool):
         return 1.0 if value else 0.0
     if isinstance(value, (int, float)):
@@ -268,6 +327,7 @@ def validate_response_contract(
     boolean/number/string 类型是否可归一。额外字段一律容忍（模型爱加解释）。
     schema={} 或没有 properties 时跳过结构校验，但判定字段仍必须存在。
     """
+    obj = _unwrap_verdict_obj(obj)
     problems: list[str] = []
     # 只有判定/置信字段是"硬必填"；reason/description 等解释性字段经常省略，
     # 不该把一次有效判定打成契约失败（只记 warning）。
@@ -314,6 +374,7 @@ def interpret_verdict(
     confidence_threshold: float,
 ) -> tuple[bool, float, str, str]:
     """从归一后的判定对象读出 (命中, 置信度, reason, description)。"""
+    obj = _unwrap_verdict_obj(obj)
     hit = _coerce_bool(obj.get(verdict_key)) == _coerce_bool(verdict_value)
     conf = _coerce_float(obj.get(confidence_key, 0.0))
     reason = str(obj.get("reason", "") or "")
@@ -425,13 +486,16 @@ class VlmClient:
         confidence_key: str = "confidence",
         confidence_threshold: float = 0.6,
         temperature: float = 0.0,
+        reference_frames: list[Any] | None = None,
     ) -> VlmVerdict:
         started = time.monotonic()
         if not frames:
             return VlmVerdict(False, 0.0, "无帧可分析", {}, error="空帧列表")
+        # 不确定带辅助：家人参考照随监控帧一起送 VLM（与帧共用上下文预算，最多 2 张）。
+        refs = list(reference_frames or [])[:2]
         # 上下文预算裁剪：宁可少送几帧，也不要让整次请求被 400 拒掉（D15）。
         # 必须保留首尾：摔倒判定依赖"变化前"和"持续不起"的两端证据，不能简单截掉尾部。
-        limit = self.max_frames
+        limit = max(1, self.max_frames - len(refs))
         used = _trim_frames(frames, limit)
         dropped = max(0, len(frames) - len(used))
         if dropped:
@@ -441,17 +505,29 @@ class VlmClient:
             )
         status_code: int | None = None
         try:
-            content: list[dict[str, Any]] = [
-                {
-                    "type": "text",
-                    "text": (
-                        f"{prompt}\n\n严格按以下 JSON Schema 输出，只输出 JSON 对象本身：\n"
-                        f"{json.dumps(schema, ensure_ascii=False)}\n\n"
-                        "字段名必须是 Schema 里的英文字段，不得翻译、改写或增加其他字段。\n\n"
-                        f"以下为按时间顺序排列的连续帧（共 {len(used)} 帧）："
-                    ),
-                }
-            ]
+            header = (
+                f"{prompt}\n\n"
+                "只输出一个 JSON 对象，不要任何解释文字。字段名用英文，"
+                f"必须包含 {verdict_key} 和 {confidence_key}。\n"
+                "每个字段直接给出【值本身】（true/false、数字或文字字符串），"
+                "不要写成 {\"type\":..., \"value\":...} 这种带类型包装的结构，"
+                "也不要回显字段的定义/说明。\n"
+                f"输出示例（仅示意结构，值按你的判断填写）：{_flat_example(schema, verdict_key, verdict_value, confidence_key)}"
+            )
+            if refs:
+                header += f"\n\n以下为家人库参考照片（共 {len(refs)} 张，用于与监控帧中的人脸比对）："
+            content: list[dict[str, Any]] = [{"type": "text", "text": header}]
+            for idx, ref in enumerate(refs, 1):
+                content.append({"type": "text", "text": f"[家人参考照 {idx}/{len(refs)}]"})
+                content.append(
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/jpeg;base64,{self._encode(ref)}"},
+                    }
+                )
+            content.append(
+                {"type": "text", "text": f"以下为按时间顺序排列的连续帧（共 {len(used)} 帧）："}
+            )
             for idx, frame in enumerate(used, 1):
                 content.append({"type": "text", "text": f"[帧 {idx}/{len(used)}]"})
                 content.append(
@@ -477,6 +553,9 @@ class VlmClient:
             text = data["choices"][0]["message"]["content"]
             raw = _extract_json(text, verdict_key)
             verdict_obj = _find_verdict_object(raw, verdict_key)
+            # 模型把 Schema 当模板回填时，叶子值会是 {"type":..., "value":...}；
+            # 统一解成裸值再校验/判定/记日志。raw 仍保留原文供审计。
+            verdict_obj = _unwrap_verdict_obj(verdict_obj)
 
             try:
                 raw_json = json.dumps(raw, ensure_ascii=False)
@@ -543,6 +622,8 @@ class StubVlm:
         self.script = script or []
         self.calls = 0
         self.frames_seen: list[list[Any]] = []
+        self.prompts_seen: list[str] = []
+        self.reference_frames_seen: list[list[Any]] = []
 
     def analyze(
         self,
@@ -554,10 +635,13 @@ class StubVlm:
         verdict_value: Any = True,
         confidence_key: str = "confidence",
         confidence_threshold: float = 0.6,
+        reference_frames: list[Any] | None = None,
         **_: Any,
     ) -> VlmVerdict:
         self.calls += 1
         self.frames_seen.append(frames)
+        self.prompts_seen.append(prompt)
+        self.reference_frames_seen.append(list(reference_frames or []))
         if not self.script:
             return VlmVerdict(False, 0.0, "stub 默认不命中", {}, error="stub 无脚本")
         item = self.script[min(self.calls - 1, len(self.script) - 1)]

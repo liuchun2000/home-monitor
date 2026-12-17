@@ -26,6 +26,7 @@ from ..models import (
     Space,
     SpaceBase,
 )
+from ..rule_specs import DEFAULT_PROMPT, DEFAULT_VLM_SCHEMA, PRESET_RULES
 from ..streaming.source import VideoStream, resolve_url
 from ..timeutil import get_timezone_name
 from .deps import AppState, get_state
@@ -268,6 +269,21 @@ def stop_camera(camera_id: str) -> dict[str, Any]:
     st = get_state()
     ok = st.supervisor.stop_camera(camera_id)
     return {"ok": ok}
+
+
+# --------------------------------------------------------------------------- meta
+@router.get("/meta/defaults")
+def get_defaults() -> dict[str, Any]:
+    """新建规则用的默认契约/提示词，唯一来源 rule_specs.py。
+
+    前端不再硬编码 VLM schema：新建规则时拉本端点，避免前后端两处定义漂移。
+    同时返回预置规则 id 列表，便于前端/脚本核对。
+    """
+    return {
+        "vlm_schema": DEFAULT_VLM_SCHEMA,
+        "vlm_prompt": DEFAULT_PROMPT,
+        "preset_rule_ids": [r["id"] for r in PRESET_RULES],
+    }
 
 
 # --------------------------------------------------------------------------- rules

@@ -18,7 +18,7 @@ import logging
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable
 
@@ -26,6 +26,9 @@ from ..config import Settings
 from ..db import Database
 from ..models import (
     Camera, CameraStatus, EventRule, Incident, PipelineState, ReviewStatus, TriggerMode, now_iso,
+)
+from ..rule_specs import (
+    stranger_confirmed_prompt, stranger_uncertain_prompt, strip_stranger_misleading,
 )
 from ..vision.detector import Detector
 from ..timeutil import mono_to_local_iso
@@ -628,6 +631,18 @@ class CameraWorker:
                     message=note if not passed else vote_note,
                 )
                 return
+            # 以人脸为准（face_authoritative）：三档都以人脸模型结论为准，不再调用 VLM。
+            # 不确定带=人脸自己也没判陌生人 → 不告警（保守，留给人工/补库解决）。
+            if (
+                bool(getattr(rule, "face_authoritative", False))
+                and self.face is not None
+                and rt.face_decision == "uncertain"
+            ):
+                self._update_status(
+                    state=PipelineState.IDLE, rule=rule.id,
+                    message="人脸相似度处于不确定带：规则以人脸为准，不告警、不调用 VLM",
+                )
+                return
 
         # D2：进入 TRIGGERED 时清掉持续确认状态，下一次巡检必须重新累计倒地时长
         rt.pose_since = 0.0
@@ -639,6 +654,16 @@ class CameraWorker:
         rt.trigger_ts = ts
         rt.last_active_ts = ts
         rt.window = self._build_window(ts, ts, rule.pre_buffer_s)
+        # 以人脸为准：人脸判 stranger 后不调用 VLM，直接落库告警（跳过候选先行流程，
+        # 因为候选先行是为"等 VLM 复核"设计的，这里没有 VLM 复核可等）。
+        if (
+            rule.use_face
+            and self.face is not None
+            and bool(getattr(rule, "face_authoritative", False))
+            and rt.face_decision == "stranger"
+        ):
+            self._emit_face_authoritative(rt, now)
+            return
         names = ",".join(sorted({d.class_name for d in hits})) or "pose:person"
         gate = ""
         if "pose" in rt.gate_notes:
@@ -811,10 +836,29 @@ class CameraWorker:
         rt.pose_hits = 0
         return True, ""
 
+    def _recognize_face(self, frame: Any, boxes: list[Any], threshold: float) -> Any:
+        """调用人脸识别器，并索取 top-2 最接近的家人参考照片（不确定带用）。
+
+        兼容不同签名的组件/测试桩：依次尝试 (reference_top_k+threshold) →
+        (threshold) → (boxes only)，只有 TypeError 才降级，避免把模型内部异常吞掉。
+        """
+        attempts: tuple[dict[str, Any], ...] = (
+            {"boxes": boxes, "threshold": threshold, "reference_top_k": 2},
+            {"boxes": boxes, "threshold": threshold},
+            {"boxes": boxes},
+        )
+        last_exc: Exception | None = None
+        for kwargs in attempts:
+            try:
+                return self.face.recognize(frame, **kwargs)
+            except TypeError as exc:
+                last_exc = exc
+        raise last_exc or TypeError("face.recognize 签名不兼容")
+
     def _face_gate(
         self, rt: RuleRuntime, ts: float, frame: Any, hits: list[Any]
     ) -> tuple[bool, str]:
-        """人脸比对：任一检测到的人脸"确认是陌生人"就放行；家人、没脸都跳过。
+        """人脸比对三档分区：明确陌生人放行；不确定带放行（携参考照交 VLM 仲裁）；家人跳过。
 
         D4：阈值来源统一为规则级 rule.face_threshold，直接传给识别器，
         避免"识别器用全局阈值判 known、门控用规则阈值判放行"的语义耦合。
@@ -827,21 +871,13 @@ class CameraWorker:
         rt.face_decision = "skip"
         if self.face is None:
             return True, ""
-        # P3：低于阈值但接近阈值（[thr-band, thr)）判"不确定"，不放行、不投票。
-        # 现场本人远景 sim=0.30 / 阈值 0.45 / band 0.20 正落在这一带。
+        # P3：三档分区——明确陌生人区 < ceiling；不确定带 [ceiling, thr)；家人区 >= thr。
+        # 现场本人远景 sim=0.30 / 阈值 0.45 / band 0.20 正落在不确定带。
         band = max(0.0, float(getattr(self.settings, "face_unknown_band", 0.0)))
         ceiling = rule.face_threshold - band
         boxes = [d.bbox for d in hits]
         try:
-            fa = self.face.recognize(frame, boxes=boxes, threshold=rule.face_threshold)
-        except TypeError:  # 兼容不接受 threshold 的自定义/旧组件
-            try:
-                fa = self.face.recognize(frame, boxes=boxes)
-            except Exception as exc:  # noqa: BLE001
-                self._update_status(error=f"人脸比对失败: {exc}")
-                logger.warning("摄像头 %s 规则 %s：人脸比对失败，跳过门控: %s",
-                               self.camera.name, rule.name, exc)
-                return True, ""
+            fa = self._recognize_face(frame, boxes, rule.face_threshold)
         except Exception as exc:  # noqa: BLE001
             self._update_status(error=f"人脸比对失败: {exc}")
             logger.warning("摄像头 %s 规则 %s：人脸比对失败，跳过门控: %s",
@@ -900,20 +936,22 @@ class CameraWorker:
                     "faces_evaluated": len(per_face),
                     "_decision": "stranger",
                 }
-                # 识别到人、判为陌生人 → 放行到 VLM，把每张贴脸比对结果也打到日志
+                # 识别到人、判为陌生人 → 这里只是单帧门控判定，还要过跨帧投票关
+                # （_face_vote_step）确认后才真正送 VLM；把每张贴脸比对结果也打到日志。
                 stranger_detail = "、".join(
                     f"最像家人={p.get('best_name') or '未知'}(sim={float(p.get('similarity', 0.0)):.2f})"
                     for p in strangers
                 )
                 logger.info(
-                    "摄像头 %s 规则 %s：人脸比对判为陌生人 → 放行 VLM（共 %d 张脸，%d 张陌生人：%s，阈值 %.2f）",
+                    "摄像头 %s 规则 %s：人脸门控单帧判为陌生人（共 %d 张脸，%d 张陌生人：%s，阈值 %.2f），"
+                    "待跨帧投票确认后才送 VLM",
                     self.camera.name, rule.name, len(per_face), len(strangers),
                     stranger_detail, rule.face_threshold,
                 )
                 return True, ""
             if uncertain:
-                # 不确定带：既不能当陌生人放行（现场 0.30 被误判的根源），
-                # 也不能清掉已有陌生人票，等后续更清晰的帧来定夺。
+                # 不确定带：人脸自己拿不准，不再直接拦截，而是放行给 VLM：
+                # prompt 注入"不确定"说明，并附 top1-2 最接近的家人参考照让 VLM 做辅助比对。
                 rt.face_decision = "uncertain"
                 detail = "、".join(
                     f"最像家人={p.get('best_name') or '未知'}(sim={float(p.get('similarity', 0.0)):.2f})"
@@ -927,16 +965,14 @@ class CameraWorker:
                     "uncertain": uncertain[:10],
                     "_decision": "uncertain",
                 }
+                refs = len(rt.gate_notes["face"].get("reference_photos") or [])
                 logger.info(
-                    "摄像头 %s 规则 %s：人脸相似度处于不确定带 [%.2f, %.2f)，暂不放行"
-                    "（%d 张脸：%s）",
+                    "摄像头 %s 规则 %s：人脸相似度处于不确定带 [%.2f, %.2f)，"
+                    "放行 VLM 结合参考照仲裁（%d 张脸：%s；参考照 %d 张）",
                     self.camera.name, rule.name, ceiling, rule.face_threshold,
-                    len(uncertain), detail,
+                    len(uncertain), detail, refs,
                 )
-                return False, (
-                    f"人脸相似度处于不确定带 [{ceiling:.2f}, {rule.face_threshold:.2f})，"
-                    f"暂不放行：{detail}"
-                )
+                return True, ""
             names = "、".join(sorted({str(p.get("best_name") or "") for p in per_face}))
             # 识别到人、但不判为陌生人：把匹配到的家人姓名与相似度也打到日志
             details = "、".join(
@@ -968,14 +1004,25 @@ class CameraWorker:
             return False, f"人脸库命中家人 {fa.best_name or ''}（sim={similarity:.2f}），不告警"
         if similarity >= ceiling:
             rt.face_decision = "uncertain"
+            rt.gate_notes["face"] = {
+                **fa.as_dict(),
+                "threshold": rule.face_threshold,
+                "unknown_band": round(band, 3),
+                "stranger_ceiling": round(ceiling, 3),
+                "uncertain": [{
+                    "similarity": round(similarity, 3),
+                    "best_name": fa.best_name or "",
+                    "known": False,
+                }],
+                "_decision": "uncertain",
+            }
+            refs = len(rt.gate_notes["face"].get("reference_photos") or [])
             logger.info(
-                "摄像头 %s 规则 %s：人脸相似度 %.2f 落在不确定带 [%.2f, %.2f)，暂不放行",
-                self.camera.name, rule.name, similarity, ceiling, rule.face_threshold,
+                "摄像头 %s 规则 %s：人脸相似度 %.2f 落在不确定带 [%.2f, %.2f)，"
+                "放行 VLM 结合参考照仲裁（参考照 %d 张）",
+                self.camera.name, rule.name, similarity, ceiling, rule.face_threshold, refs,
             )
-            return False, (
-                f"人脸相似度 {similarity:.2f} 处于不确定带 "
-                f"[{ceiling:.2f}, {rule.face_threshold:.2f})，暂不放行"
-            )
+            return True, ""
         rt.face_decision = "stranger"
         rt.gate_notes["face"] = {
             **fa.as_dict(), "threshold": rule.face_threshold,
@@ -983,7 +1030,8 @@ class CameraWorker:
             "_decision": "stranger",
         }
         logger.info(
-            "摄像头 %s 规则 %s：人脸比对判为陌生人 → 放行 VLM（最像家人 %s，sim=%.2f < 阈值 %.2f）",
+            "摄像头 %s 规则 %s：人脸门控单帧判为陌生人（最像家人 %s，sim=%.2f < 阈值 %.2f），"
+            "待跨帧投票确认后才送 VLM",
             self.camera.name, rule.name, fa.best_name or "未知", similarity, rule.face_threshold,
         )
         return True, ""
@@ -993,8 +1041,9 @@ class CameraWorker:
 
         - stranger 票：追加时间戳（窗口外的旧票作废）；
         - known / skip：清空票（家人出现或没检出脸，本轮确认作废）；
-        - uncertain：保持现有票不变，等更清晰的帧（不加票、不清票）。
-        返回 (是否达到放行票数, 说明)。face_vote_frames=1 时等价于旧的单帧行为。
+        - uncertain：保持现有票不变；本身不靠投票，直接放行交 VLM 带参考照仲裁
+          （人脸自己拿不准，投票也投不出结论）。
+        返回 (是否放行, 说明)。face_vote_frames=1 时等价于旧的单帧行为。
         """
         need = max(1, int(getattr(self.settings, "face_vote_frames", 1)))
         window = max(0.1, float(getattr(self.settings, "face_vote_window_s", 8.0)))
@@ -1004,10 +1053,23 @@ class CameraWorker:
         elif decision == "stranger" and passed:
             rt.face_votes = [t for t in rt.face_votes if ts - t <= window]
             rt.face_votes.append(ts)
+        if passed and decision == "uncertain":
+            logger.info(
+                "摄像头 %s 规则 %s：人脸处于不确定带 → 放行 VLM（附参考照仲裁，不走陌生人投票）",
+                self.camera.name, rt.rule.name,
+            )
+            return True, ""
         votes = len(rt.face_votes)
         if not passed or decision != "stranger":
             return False, ""
         if votes < need:
+            # 投票未达标不送 VLM：此前只更新内存状态、日志无任何痕迹，
+            # 导致"门控判了陌生人却看不到后续"的误诊。留一条 debug 便于追溯。
+            logger.debug(
+                "摄像头 %s 规则 %s：人脸门控单帧判为陌生人，但跨帧投票 %d/%d 未达标，"
+                "本帧不送 VLM（窗口 %.1f%s）",
+                self.camera.name, rt.rule.name, votes, need, window, "s",
+            )
             return False, (
                 f"人脸跨帧确认 {votes}/{need}（不确定带与家人票不计入，"
                 f"窗口 {window:.1f}s），继续观察"
@@ -1024,6 +1086,43 @@ class CameraWorker:
         return True, ""
 
     # ---------------------------------------------------------------- VLM
+    def _emit_face_authoritative(self, rt: RuleRuntime, now: float) -> None:
+        """face_authoritative=True：人脸判陌生人即最终裁决，不调用 VLM 直接告警。"""
+        rule = rt.rule
+        note = rt.gate_notes.get("face") or {}
+        pick = note.get("stranger") or {}
+        sim_raw = pick.get("similarity", note.get("similarity", 0.0))
+        try:
+            sim_val = max(0.0, float(sim_raw))
+        except (TypeError, ValueError):
+            sim_val = 0.0
+        threshold = float(note.get("threshold", rule.face_threshold))
+        ceiling = float(note.get("stranger_ceiling", threshold))
+        reason = (
+            f"人脸比对确认陌生人（相似度 {sim_val:.2f}，判定阈值 {threshold:.2f}，"
+            f"陌生人确认线 {ceiling:.2f}）；规则以人脸为准，未调用 VLM"
+        )
+        rt.gate_notes["_face_vlm_agreement"] = "人脸为准（未调用 VLM）"
+        verdict = VlmVerdict(
+            is_event=True,
+            confidence=1.0,
+            reason=reason,
+            raw={"mode": "face_authoritative", "face": note, "vlm_called": False},
+        )
+        logger.info(
+            "人脸为准直接告警 camera=%s rule=%s: 最像家人=%s sim=%.2f < 确认线 %.2f，"
+            "不调用 VLM（窗口 %d 帧）",
+            self.camera.name, rule.name,
+            pick.get("best_name") or note.get("best_name") or "未知",
+            sim_val, ceiling, len(rt.window),
+        )
+        self._emit(rt, verdict, rule.id, rule.severity, f"{rule.name}：{reason}")
+        rt.cooldown_until = now + rule.cooldown_s
+        self._set_rule_state(
+            rt, PipelineState.COOLDOWN,
+            f"人脸判定陌生人（以人脸为准），直接告警，不调用 VLM，冷却 {rule.cooldown_s}s",
+        )
+
     def _submit_vlm(self, rt: RuleRuntime) -> None:
         rule = rt.rule
         if not self.settings.vlm_enabled:
@@ -1058,6 +1157,99 @@ class CameraWorker:
         self._set_rule_state(rt, PipelineState.VLM, f"送 VLM 判定（{len(frames)} 帧）")
         self._launch_vlm(rt, frames)
 
+    def _load_reference_photos(
+        self, face_note: dict[str, Any], limit: int = 2
+    ) -> list[tuple[Any, dict[str, Any]]]:
+        """读取不确定带的家人参考照片（已按 similarity 降序），返回 (图像, 元数据)。
+
+        文件缺失/损坏时跳过并告警，不影响主帧送检；最多取 limit 张（默认 top1-2）。
+        """
+        photos = face_note.get("reference_photos") or []
+        loaded: list[tuple[Any, dict[str, Any]]] = []
+        for meta in photos[:limit]:
+            path = str(meta.get("path") or "")
+            if not path:
+                continue
+            img = None
+            try:
+                import cv2
+                import numpy as np
+                data = np.fromfile(path, dtype=np.uint8)
+                if data.size:
+                    img = cv2.imdecode(data, cv2.IMREAD_COLOR)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("家人参考照读取异常 %s: %s", path, exc)
+            if img is None:
+                logger.warning("家人参考照不可用，已跳过: %s", path)
+                continue
+            loaded.append((img, meta))
+        return loaded
+
+    def _vlm_inputs(self, rt: RuleRuntime) -> tuple[str, list[Any]]:
+        """按人脸分区生成实际送 VLM 的 prompt 与家人参考照。
+
+        - 明确陌生人区：注入"人脸已判定陌生人"的前置结论（身份已定，VLM 无权推翻），
+          不附照片，只让 VLM 复核可疑行为；
+        - 不确定带：附 top1-2 最接近的家人照片 + 比对指令，由 VLM 辅助仲裁身份；
+        - 其它（无脸门控/未启用/组件兜底）：原样使用规则 prompt。
+        """
+        rule = rt.rule
+        base = rule.vlm_prompt or ""
+        face_note = rt.gate_notes.get("face") or {}
+        decision = face_note.get("_decision")
+        if not rule.use_face or not face_note or decision not in ("stranger", "uncertain"):
+            return base, []
+        threshold = float(face_note.get("threshold", rule.face_threshold))
+        ceiling = float(face_note.get("stranger_ceiling", threshold))
+        if decision == "stranger":
+            pick = face_note.get("stranger") or {}
+            sim_raw = pick.get("similarity", face_note.get("similarity", 0.0))
+            try:
+                sim_val = max(0.0, float(sim_raw))
+            except (TypeError, ValueError):
+                sim_val = 0.0
+            prompt = stranger_confirmed_prompt(
+                base, similarity=sim_val, threshold=threshold, ceiling=ceiling
+            )
+            logger.info(
+                "摄像头 %s 规则 %s：VLM prompt 按明确陌生人区注入身份结论（sim=%.2f，"
+                "阈值 %.2f，确认线 %.2f）；不附参考照",
+                self.camera.name, rule.name, sim_val, threshold, ceiling,
+            )
+            return prompt, []
+        refs = self._load_reference_photos(face_note, limit=2)
+        if not refs:
+            # 没有可用参考照：至少清掉"用行为反推身份"的误导句，让 VLM 仅凭画面判断
+            logger.info(
+                "摄像头 %s 规则 %s：不确定带无可用参考照，仅清理误导句后送 VLM",
+                self.camera.name, rule.name,
+            )
+            return strip_stranger_misleading(base), []
+        sims: list[float] = []
+        for item in face_note.get("uncertain") or []:
+            try:
+                sims.append(float(item.get("similarity", 0.0)))
+            except (TypeError, ValueError):
+                continue
+        if not sims:
+            try:
+                sims.append(float(face_note.get("similarity", 0.0)))
+            except (TypeError, ValueError):
+                sims.append(0.0)
+        prompt = stranger_uncertain_prompt(
+            base, similarity=max(sims), threshold=threshold, ceiling=ceiling,
+            references=[meta for _, meta in refs],
+        )
+        logger.info(
+            "摄像头 %s 规则 %s：VLM prompt 按不确定带注入并附参考照 %d 张（%s）",
+            self.camera.name, rule.name, len(refs),
+            "、".join(
+                f"{m.get('name') or '未知'} sim={float(m.get('similarity', 0.0)):.2f}"
+                for _, m in refs
+            ),
+        )
+        return prompt, [img for img, _ in refs]
+
     def _launch_vlm(self, rt: RuleRuntime, frames: list[Any]) -> None:
         """把一批帧提交给 VLM（首次与重试共用）。"""
         rule = rt.rule
@@ -1065,6 +1257,8 @@ class CameraWorker:
         rt.vlm_elapsed_s = 0.0
         rt.vlm_queue_wait_s = 0.0
         rt.vlm_inference_s = 0.0
+        # 三档分区：明确陌生人区注入身份结论，不确定带附家人参考照（重试时同一窗口复用）
+        prompt, reference_frames = self._vlm_inputs(rt)
         # C3：全局队列按 severity 定优先级（摔倒/漏水 > 陌生人 > 宠物）。
         # StubVlm/VlmClient 不接受 priority，统一由 _submit_vlm_kwargs 生成安全参数。
         submit_kwargs = dict(
@@ -1073,13 +1267,16 @@ class CameraWorker:
             confidence_key=rule.confidence_key,
             confidence_threshold=rule.confidence_threshold,
         )
+        if reference_frames:
+            # 仅非空才传，兼容不认识该参数的自定义 VlmAnalyzer（契约已声明，作保险）
+            submit_kwargs["reference_frames"] = reference_frames
         if hasattr(self.vlm, "stats"):  # GlobalVlmExecutor 才支持 priority
             submit_kwargs["priority"] = priority_for_severity(rule.severity)
         try:
             rt.vlm_future = self._executor.submit(
                 self.vlm.analyze,
                 frames,
-                rule.vlm_prompt,
+                prompt,
                 rule.vlm_schema,
                 **submit_kwargs,
             )
@@ -1156,10 +1353,45 @@ class CameraWorker:
         rt.retry_pending = False
         rt.vlm_errors = 0
         self._update_status(vlm_failure=False)
+        face_note = rt.gate_notes.get("face") or {}
+        # 明确陌生人区：人脸是铁证，VLM 无权推翻身份判断。若 VLM 仍以"是家庭成员"
+        # 之类理由判未命中，按人脸结论兜底为命中事件，同时保留 VLM 原判供审计。
+        if (
+            rule.use_face
+            and not bool(getattr(rule, "face_authoritative", False))
+            and face_note.get("_decision") == "stranger"
+            and not verdict.is_event
+        ):
+            pick = face_note.get("stranger") or {}
+            sim_raw = pick.get("similarity", face_note.get("similarity", 0.0))
+            try:
+                sim_val = max(0.0, float(sim_raw))
+            except (TypeError, ValueError):
+                sim_val = 0.0
+            ceiling = float(face_note.get("stranger_ceiling", rule.face_threshold))
+            vlm_reason = (verdict.reason or "").strip() or "(空)"
+            override_reason = (
+                f"人脸比对确认陌生人（相似度 {sim_val:.2f} < 确认线 {ceiling:.2f}）；"
+                f"VLM 原判未命中（{vlm_reason}），明确陌生人区以人脸结论为准，判定为事件"
+            )
+            raw = dict(verdict.raw or {})
+            raw["face_override"] = {
+                "vlm_is_event": False,
+                "vlm_confidence": verdict.confidence,
+                "vlm_reason": vlm_reason,
+                "face_similarity": sim_val,
+                "stranger_ceiling": ceiling,
+            }
+            verdict = replace(verdict, is_event=True, reason=override_reason, raw=raw)
+            rt.gate_notes["_face_vlm_override"] = True
+            logger.info(
+                "明确陌生人区 VLM 判未命中，按人脸结论兜底为命中 camera=%s rule=%s："
+                "sim=%.2f < 确认线 %.2f，VLM 原 reason=%s",
+                self.camera.name, rule.name, sim_val, ceiling, vlm_reason,
+            )
         # 命中/未命中都打印最终判定结果：之前 _set_rule_state 只更新内存状态不写日志，
         # 导致"放行 VLM 后看不到任何结果"。这里把判定、置信度、门控依据（人脸匹配到谁）、
         # 送检帧数与耗时一次性落到日志，方便判断是模型判断、阈值还是人脸初筛的问题。
-        face_note = rt.gate_notes.get("face") or {}
         matched = face_note.get("best_name") or ""
         per_face = face_note.get("per_face") or []
         matched_names = "、".join(
