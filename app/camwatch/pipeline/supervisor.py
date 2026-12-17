@@ -102,6 +102,10 @@ class Supervisor:
                     continue
 
                 was_running = cam.id in self._desired
+                # 重建前先导出旧 worker 的未到期冷却，重建后按 rule_id 迁移回去。
+                # 否则改一次规则/摄像头配置就会把在途冷却清零（冷却状态是纯内存字段）。
+                old = self.workers.get(cam.id)
+                saved_cooldowns = old.export_cooldowns() if old is not None else {}
                 self._drop(cam.id)
                 worker = CameraWorker(
                     cam,
@@ -117,6 +121,9 @@ class Supervisor:
                 )
                 self.workers[cam.id] = worker
                 self._signatures[cam.id] = sig
+                migrated = worker.restore_cooldowns(saved_cooldowns)
+                if migrated:
+                    logger.info("冷却迁移 camera=%s rules=%d", cam.name, migrated)
                 if start_all or was_running:
                     self._desired.add(cam.id)
                     worker.start()
@@ -180,6 +187,8 @@ class Supervisor:
                 return False
             worker = self.workers.get(camera_id)
             if worker is None or self._signatures.get(camera_id) != self._signature(cam, resolved):
+                # 同样在重建前导出旧冷却，避免手动启停/签名变化时丢失在途冷却。
+                saved_cooldowns = worker.export_cooldowns() if worker is not None else {}
                 self._drop(camera_id)
                 worker = CameraWorker(
                     cam,
@@ -195,6 +204,9 @@ class Supervisor:
                 )
                 self.workers[camera_id] = worker
                 self._signatures[camera_id] = self._signature(cam, resolved)
+                migrated = worker.restore_cooldowns(saved_cooldowns)
+                if migrated:
+                    logger.info("冷却迁移 camera=%s rules=%d", cam.name, migrated)
             self._desired.add(camera_id)
             worker.start()
             return True

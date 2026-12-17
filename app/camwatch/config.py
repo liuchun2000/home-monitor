@@ -172,6 +172,15 @@ class Settings(BaseModel):
         default_factory=lambda: int(os.getenv("CAMWATCH_VLM_PROMPT_TOKENS", "400"))
     )
 
+    # 冷却持久化开关：默认关闭。无论开关，命中冷却都会写入 SQLite（记录完整）；
+    # 本开关只决定"启动时是否使用库里的冷却记录"，不影响写入。
+    #   0（默认）：worker 重建（配置热更新）时按 rule_id 内存迁移冷却；进程重启不使用库记录。
+    #   1：进程重启后从库恢复未到期冷却，避免刷屏重复告警。
+    # 故先以 0 记录、后改 1 重启，之前的冷却也能被恢复使用。
+    cooldown_persist: bool = Field(
+        default_factory=lambda: os.getenv("CAMWATCH_COOLDOWN_PERSIST", "0") == "1"
+    )
+
     # 采样与帧处理
     frame_width: int = Field(default_factory=lambda: int(os.getenv("CAMWATCH_FRAME_WIDTH", "640")))
     jpeg_quality: int = Field(default_factory=lambda: int(os.getenv("CAMWATCH_JPEG_QUALITY", "80")))

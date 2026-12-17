@@ -106,7 +106,8 @@ class RuleRuntime:
         self.last_eval_ts = 0.0       # 上次巡检评估（monotonic）
         self.last_active_ts = 0.0     # 上次加密采样
         self.trigger_ts = 0.0
-        self.cooldown_until = 0.0
+        self.cooldown_until = 0.0       # 单调时钟截止（同一进程内判断用，time.monotonic）
+        self.cooldown_until_wall = 0.0  # 墙上时钟截止（跨 worker 重建/进程重启迁移用，time.time）
         self.window: list[FrameItem] = []
         self.last_verdict: bool | None = None   # schedule 模式状态翻转用
         self.vlm_future: Future[VlmVerdict] | None = None
@@ -266,6 +267,19 @@ class CameraWorker:
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
             return
+        # 跨进程恢复：开关开启时，启动前从库里读回未到期冷却并合并进 runtimes。
+        # 与 supervisor 在重建时做的内存迁移用 max 合并，二者不冲突（冷启动只有库、热重建两路值相同）。
+        if self._cooldown_persist_enabled():
+            try:
+                saved = {
+                    rid: {"wall": wall, "mono_remaining": wall - time.time()}
+                    for rid, wall in self.db.get_cooldowns(self.camera.id).items()
+                }
+                n = self.restore_cooldowns(saved)
+                if n:
+                    logger.info("从库恢复冷却 camera=%s rules=%d", self.camera.name, n)
+            except Exception:  # noqa: BLE001 - 恢复失败不应阻止启动
+                logger.warning("冷却恢复失败 camera=%s", self.camera.id, exc_info=True)
         self._stop.clear()
         self._thread = threading.Thread(
             target=self._loop, name=f"camwatch-{self.camera.id}", daemon=True
@@ -385,6 +399,100 @@ class CameraWorker:
                 vlm_inflight=1 if state == PipelineState.VLM else 0,
                 updated_at=time.time(),
             )
+
+    # ---------------------------------------------------------------- cooldown
+    # 冷却用两种时钟表示，各司其职：
+    #   - cooldown_until       单调时钟（monotonic），进程内运行判断用，不受系统调时影响；
+    #   - cooldown_until_wall  墙上时间（time.time()），用于跨 worker 重建 / 进程重启迁移。
+    # 每次进入冷却两个都设，并无条件写库（记录完整）；是否"使用"库记录由启动时的
+    # 全局开关 cooldown_persist 决定（见 start()）。写与用解耦，开关切换不丢历史记录。
+    def _cooldown_persist_enabled(self) -> bool:
+        """启动时是否使用库里的冷却记录（只控制读取，不控制写入）。"""
+        return bool(getattr(self.settings, "cooldown_persist", False))
+
+    def _set_cooldown(
+        self, rt: RuleRuntime, seconds: float, *, now: float | None = None,
+        persist: bool | None = None,
+    ) -> None:
+        """进入冷却：同时设单调截止与墙上截止，并无条件写库（记录完整）。
+
+        写库与全局开关无关：开关只决定启动时是否"使用"库记录（start() 里判断）。
+        这样先以开关=0 记录、后改开关=1 重启，之前的冷却也能被恢复。
+        persist=False 仅用于瞬态短重试（重试帧在内存、跨进程恢复无意义），跳过写库。
+        """
+        if now is None:
+            now = time.monotonic()
+        rt.cooldown_until = now + seconds
+        rt.cooldown_until_wall = time.time() + seconds if seconds > 0 else 0.0
+        # 无条件写库（记录完整）：开关不参与写入判断；仅瞬态短重试 persist=False 跳过。
+        do_persist = persist is not False
+        if do_persist:
+            try:
+                if seconds > 0:
+                    self.db.set_cooldown(self.camera.id, rt.rule.id, rt.cooldown_until_wall)
+                else:
+                    self.db.delete_cooldown(self.camera.id, rt.rule.id)
+            except Exception:  # noqa: BLE001 - 冷却持久化失败不影响告警主流程
+                logger.warning(
+                    "冷却持久化失败 camera=%s rule=%s", self.camera.id, rt.rule.id, exc_info=True
+                )
+
+    def _clear_cooldown(self, rt: RuleRuntime) -> None:
+        """清除冷却（未命中等场景）：两个截止归零，并无条件删库记录。
+
+        写库无条件，删库也须无条件——否则开关=0 时清除冷却后库里仍留旧记录，
+        改开关=1 重启会被误恢复成仍在冷却。
+        """
+        rt.cooldown_until = 0.0
+        rt.cooldown_until_wall = 0.0
+        try:
+            self.db.delete_cooldown(self.camera.id, rt.rule.id)
+        except Exception:  # noqa: BLE001
+            logger.warning(
+                "冷却记录删除失败 camera=%s rule=%s", self.camera.id, rt.rule.id, exc_info=True
+            )
+
+    def export_cooldowns(self) -> dict[str, dict[str, float]]:
+        """导出仍在冷却的规则状态，供 worker 重建时迁移。
+
+        返回 {rule_id: {"wall": until_wall, "mono_remaining": 剩余单调秒}}。
+        """
+        now_mono = time.monotonic()
+        now_wall = time.time()
+        out: dict[str, dict[str, float]] = {}
+        for rid, rt in self.runtimes.items():
+            wall = rt.cooldown_until_wall
+            mono_remaining = rt.cooldown_until - now_mono
+            if wall > now_wall and mono_remaining > 0:
+                out[rid] = {"wall": wall, "mono_remaining": mono_remaining}
+        return out
+
+    def restore_cooldowns(self, saved: dict[str, dict[str, float]]) -> int:
+        """把导出的冷却状态恢复到当前 runtimes，返回恢复的条数。
+
+        用 max 合并：只在导出值比当前值更晚到期时才覆盖，取更保守（更长）的冷却。
+        """
+        now_mono = time.monotonic()
+        restored = 0
+        for rid, data in saved.items():
+            rt = self.runtimes.get(rid)
+            if rt is None:
+                continue
+            wall = float(data.get("wall", 0.0))
+            mono_remaining = float(data.get("mono_remaining", 0.0))
+            if wall <= time.time() or mono_remaining <= 0:
+                continue
+            new_until = now_mono + mono_remaining
+            if new_until > rt.cooldown_until:
+                rt.cooldown_until = new_until
+                rt.cooldown_until_wall = max(wall, rt.cooldown_until_wall)
+                if rt.state in (PipelineState.IDLE, PipelineState.CONNECTING):
+                    self._set_rule_state(
+                        rt, PipelineState.COOLDOWN,
+                        f"恢复冷却（剩余 {mono_remaining:.1f}s）",
+                    )
+                restored += 1
+        return restored
 
     # ---------------------------------------------------------------- main loop
     def _loop(self) -> None:
@@ -548,6 +656,7 @@ class CameraWorker:
                 else:
                     rt.state = PipelineState.IDLE
                     rt.last_eval_ts = now
+                    self._clear_cooldown(rt)
                     self._set_rule_state(rt, PipelineState.IDLE, "回到巡检")
             return
 
@@ -1117,7 +1226,7 @@ class CameraWorker:
             sim_val, ceiling, len(rt.window),
         )
         self._emit(rt, verdict, rule.id, rule.severity, f"{rule.name}：{reason}")
-        rt.cooldown_until = now + rule.cooldown_s
+        self._set_cooldown(rt, rule.cooldown_s, now=now)
         self._set_rule_state(
             rt, PipelineState.COOLDOWN,
             f"人脸判定陌生人（以人脸为准），直接告警，不调用 VLM，冷却 {rule.cooldown_s}s",
@@ -1337,7 +1446,9 @@ class CameraWorker:
                 # 仍走短 COOLDOWN 兼容旧行为，到期回巡检。
                 can_retry_frames = bool(rt.retry_frames)
                 rt.retry_pending = can_retry_frames
-                rt.cooldown_until = now + retry_s
+                # 短重试冷却不写库：重试帧在内存，跨进程恢复没有意义；
+                # 但同进程重建时迁移它无害（新 runtime 无 retry_pending，到期直接回巡检）。
+                self._set_cooldown(rt, retry_s, now=now, persist=False)
                 with self._status_lock:
                     self._status.vlm_retries += 1
                 self._set_rule_state(
@@ -1442,14 +1553,14 @@ class CameraWorker:
         else:
             hit = self._handle_verdict(rt, verdict)
         if hit:
-            rt.cooldown_until = now + rule.cooldown_s
+            self._set_cooldown(rt, rule.cooldown_s, now=now)
             self._set_rule_state(
                 rt, PipelineState.COOLDOWN,
                 f"判定命中 conf={verdict.confidence:.2f}，冷却 {rule.cooldown_s}s"
                 + ("（候选已升级 confirmed）" if rule.candidate_first else ""),
             )
         else:
-            rt.cooldown_until = now
+            self._clear_cooldown(rt)
             self._set_rule_state(
                 rt, PipelineState.IDLE,
                 f"判定未命中 conf={verdict.confidence:.2f}，回到巡检（不冷却）"
@@ -1476,7 +1587,7 @@ class CameraWorker:
             )
             rt.candidate_incident_id = ""
             rt.candidate_is_cached = False
-        rt.cooldown_until = now
+        self._clear_cooldown(rt)
         self._set_rule_state(
             rt, PipelineState.IDLE,
             f"VLM 失败且不可重试（{verdict.error_class or 'unknown'}）：{verdict.error[:80]}，回巡检",

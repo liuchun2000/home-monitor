@@ -1,0 +1,225 @@
+"""冷却迁移与跨进程持久化回归自测。
+
+运行：cd app && .venv/bin/python tests/test_cooldown_persist.py
+
+覆盖：
+  A  worker 重建时按 rule_id 迁移在途冷却（export/restore），新 runtime 仍在冷却；
+  B  开关关闭：命中冷却照样写库（记录完整），但冷启动时不使用库记录；
+  C  开关开启：命中冷却写库，"进程重启"（新 db/worker）后恢复未到期冷却；
+  D  库里过期的冷却记录不会被恢复；
+  E  Supervisor.sync() 因配置变化重建 worker 时，冷却不丢失（复现线上根因）。
+  F  开关由 0 切到 1：0 时记录的冷却，改为 1 重启后被恢复（用户场景）。
+"""
+
+from __future__ import annotations
+
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from camwatch.config import Settings                          # noqa: E402
+from camwatch.db import Database                              # noqa: E402
+from camwatch.models import (                                 # noqa: E402
+    Camera, CameraRule, EventRule, PipelineState, Space,
+)
+from camwatch.pipeline.sampler import CameraWorker            # noqa: E402
+from camwatch.pipeline.supervisor import Supervisor           # noqa: E402
+from camwatch.vision.detector import StubDetector             # noqa: E402
+from camwatch.vision.vlm import StubVlm                       # noqa: E402
+
+passed: list[str] = []
+
+
+class FakeStream:
+    is_opened = False
+    health: dict = {}
+
+    def close(self): pass
+    def open(self): return True
+    def read(self, latest=False): return None
+
+
+def make_env(**kw):
+    tmp = Path(tempfile.mkdtemp(prefix="camwatch-cd-"))
+    s = Settings(db_path=str(tmp / "t.db"), evidence_dir=str(tmp / "ev"),
+                 stream_buffer_s=0.0, **kw)
+    db = Database(s.db_path)
+    space = Space(name="客厅")
+    db.save_space(space)
+    return s, db, space, tmp
+
+
+def make_rule(rid="fall", cooldown_s=30.0, **kw) -> EventRule:
+    base = dict(
+        id=rid, name=rid, trigger_classes=["person"], object_min_confidence=0.3,
+        idle_interval_s=0.02, active_interval_s=0.01, pre_buffer_s=0.0,
+        window_s=0.05, vlm_max_frames=3, cooldown_s=cooldown_s,
+        confidence_threshold=0.5, save_evidence=False,
+    )
+    base.update(kw)
+    return EventRule(**base)
+
+
+def make_worker(rule, s, db, space, cam=None, **kw):
+    if cam is None:
+        cam = Camera(name="cam", space_id=space.id, rules=[CameraRule(rule_id=rule.id)])
+    db.save_camera(cam)
+    vlm = StubVlm([{"is_event": True, "confidence": 0.9, "reason": "自测"}])
+    w = CameraWorker(
+        cam, [rule], s, db, StubDetector([["person"]]), vlm,
+        stream_factory=lambda: FakeStream(), **kw,
+    )
+    return w, cam, vlm
+
+
+def test_export_restore():
+    """A：在途冷却导出后恢复到新 runtime，仍处于 COOLDOWN 且剩余时间基本保留。"""
+    s, db, space, _ = make_env()
+    rule = make_rule(cooldown_s=30.0)
+    w, cam, _ = make_worker(rule, s, db, space)
+    rt = w.runtimes["fall"]
+    w._set_cooldown(rt, 30.0)                 # 进入 30s 冷却
+    assert rt.state == PipelineState.IDLE      # _set_cooldown 只设时间，不动 state（由调用方设）
+    rt.state = PipelineState.COOLDOWN
+
+    saved = w.export_cooldowns()
+    assert "fall" in saved and saved["fall"]["mono_remaining"] > 28
+
+    # 模拟重建：全新 worker + 空 runtime，恢复后应进入冷却
+    w2, _, _ = make_worker(rule, s, db, space)
+    rt2 = w2.runtimes["fall"]
+    assert rt2.state == PipelineState.IDLE or rt2.state == PipelineState.CONNECTING
+    n = w2.restore_cooldowns(saved)
+    assert n == 1, "应恢复 1 条冷却"
+    assert rt2.state == PipelineState.COOLDOWN, "恢复后应处于 COOLDOWN"
+    assert 28 < rt2.cooldown_until - time.monotonic() <= 30.5
+    assert rt2.cooldown_until_wall > time.time() + 28
+
+    w.stop(); w2.stop(); db.close()
+    passed.append("A 冷却按 rule_id 迁移（export/restore）")
+
+
+def test_persist_off():
+    """B：开关关闭时命中冷却照样写库（记录完整），但冷启动不使用库记录。"""
+    s, db, space, _ = make_env(cooldown_persist=False)
+    rule = make_rule(cooldown_s=30.0)
+    w, cam, _ = make_worker(rule, s, db, space)
+    rt = w.runtimes["fall"]
+    w._set_cooldown(rt, 30.0)
+    until = db.get_cooldown(cam.id, "fall")
+    assert until > time.time() + 25, "开关关闭也应写库（记录完整，供日后开关切到 1 时使用）"
+
+    # 冷启动：开关关闭，即便库里有未到期记录，也不恢复使用
+    w2, _, _ = make_worker(rule, s, db, space)
+    w2.start()
+    rt2 = w2.runtimes["fall"]
+    assert rt2.state != PipelineState.COOLDOWN, "开关关闭：即使库有记录也不恢复"
+    w.stop(); w2.stop(); db.close()
+    passed.append("B 开关关闭：写库但不使用")
+
+
+def test_persist_on_restart():
+    """C：开关开启时命中冷却写库，模拟进程重启（新 db 句柄/新 worker）恢复未到期冷却。"""
+    s, db, space, tmp = make_env(cooldown_persist=True)
+    rule = make_rule(cooldown_s=60.0)
+    w, cam, _ = make_worker(rule, s, db, space)
+    rt = w.runtimes["fall"]
+    w._set_cooldown(rt, 60.0)
+    until = db.get_cooldown(cam.id, "fall")
+    assert until > time.time() + 55, "开关开启应写入墙上截止到库"
+    w.stop(); db.close()
+
+    # 模拟进程重启：重新打开库句柄，用同一个 camera id 新建 worker 并 start
+    db2 = Database(s.db_path)
+    w2, _, _ = make_worker(rule, s, db2, space, cam=cam)
+    w2.start()
+    rt2 = w2.runtimes["fall"]
+    assert rt2.state == PipelineState.COOLDOWN, "冷启动应从库恢复冷却"
+    assert 55 < rt2.cooldown_until - time.monotonic() <= 61
+    w2.stop(); db2.close()
+    passed.append("C 开关开启：写库且跨进程恢复")
+
+
+def test_expired_not_restored():
+    """D：库里已过期的冷却记录不会被恢复。"""
+    s, db, space, _ = make_env(cooldown_persist=True)
+    rule = make_rule(cooldown_s=30.0)
+    cam = Camera(name="cam", space_id=space.id, rules=[CameraRule(rule_id=rule.id)])
+    db.save_camera(cam)
+    db.set_cooldown(cam.id, "fall", time.time() - 5)   # 5 秒前就到期
+    w, _, _ = make_worker(rule, s, db, space)
+    w.start()
+    assert w.runtimes["fall"].state != PipelineState.COOLDOWN, "过期冷却不应恢复"
+    assert db.get_cooldown(cam.id, "fall") == 0.0, "过期记录应被过滤"
+    w.stop(); db.close()
+    passed.append("D 过期冷却不恢复")
+
+
+def test_supervisor_rebuild():
+    """E：Supervisor.sync() 因规则参数变化重建 worker 时，冷却不丢失（线上根因）。"""
+    s, db, space, _ = make_env(cooldown_persist=False)
+    rule = make_rule(cooldown_s=30.0)
+    cam = Camera(name="cam", space_id=space.id, rules=[CameraRule(rule_id=rule.id)])
+    db.save_camera(cam)
+
+    vlm = StubVlm([{"is_event": True, "confidence": 0.9, "reason": "自测"}])
+    sup = Supervisor(s, db, StubDetector([["person"]]), vlm,
+                     stream_factory=lambda: FakeStream())
+    states = sup.sync(autostart=True)
+    assert cam.id in sup.workers
+    w_old = sup.workers[cam.id]
+    rt_old = w_old.runtimes["fall"]
+    w_old._set_cooldown(rt_old, 30.0)
+    rt_old.state = PipelineState.COOLDOWN
+    assert states[cam.id] is not None
+
+    # 改规则参数 → 签名变化 → sync 重建 worker
+    changed = rule.model_copy(update={"confidence_threshold": 0.55})
+    db.save_rule(changed)
+    sup.sync(autostart=True)
+    w_new = sup.workers[cam.id]
+    assert w_new is not w_old, "应重建 worker"
+    rt_new = w_new.runtimes["fall"]
+    assert rt_new.state == PipelineState.COOLDOWN, "重建后冷却应保持"
+    assert rt_new.cooldown_until - time.monotonic() > 28, "重建后剩余冷却应基本保留"
+    sup.stop_all(); db.close()
+    passed.append("E 配置热更新重建 worker 冷却不丢失")
+
+
+def test_switch_off_then_on():
+    """F：开关=0 时触发事件写入冷却，切到 1 后重启能恢复该冷却（用户场景）。"""
+    # 阶段一：开关=0，命中写库（但不使用）
+    s_off, db, space, _ = make_env(cooldown_persist=False)
+    rule = make_rule(cooldown_s=60.0)
+    w, cam, _ = make_worker(rule, s_off, db, space)
+    w._set_cooldown(w.runtimes["fall"], 60.0)
+    saved_until = db.get_cooldown(cam.id, "fall")
+    assert saved_until > time.time() + 55, "开关=0 也必须把冷却写库"
+    w.stop(); db.close()
+
+    # 阶段二：开关切到 1，模拟进程重启（新 db 句柄 / 新 settings / 新 worker）
+    s_on = Settings(db_path=s_off.db_path, evidence_dir=s_off.evidence_dir,
+                    stream_buffer_s=0.0, cooldown_persist=True)
+    db2 = Database(s_off.db_path)
+    w2, _, _ = make_worker(rule, s_on, db2, space, cam=cam)
+    w2.start()
+    rt2 = w2.runtimes["fall"]
+    assert rt2.state == PipelineState.COOLDOWN, "开关切到 1 后应恢复开关=0 时记录的冷却"
+    assert abs(rt2.cooldown_until_wall - saved_until) < 0.5, "恢复的墙上截止应与记录一致"
+    assert 55 < rt2.cooldown_until - time.monotonic() <= 61
+    w2.stop(); db2.close()
+    passed.append("F 开关 0→1：切换前记录的冷却被恢复")
+
+
+if __name__ == "__main__":
+    test_export_restore()
+    test_persist_off()
+    test_persist_on_restart()
+    test_expired_not_restored()
+    test_supervisor_rebuild()
+    test_switch_off_then_on()
+    print("\n".join(f"  PASS  {p}" for p in passed))
+    print(f"\n全部通过：{len(passed)} 项")

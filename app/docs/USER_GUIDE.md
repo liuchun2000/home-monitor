@@ -646,6 +646,7 @@ curl -s localhost:8080/api/faces | python3 -m json.tool
 | `CAMWATCH_VLM_QUEUE_WAIT_TIMEOUT` | `240` | 排队等待超时秒数（0=不限）；超时返回 `queue_timeout` |
 | `CAMWATCH_VLM_BACKLOG_STREAK` | `4` | 连续 N 次队列深度上升判积压告警 |
 | `CAMWATCH_VLM_KEEPALIVE_INTERVAL` | `1.0` | 全部规则在 VLM 时的低频续帧间隔（0=关闭） |
+| `CAMWATCH_COOLDOWN_PERSIST` | `0` | 冷却持久化开关：无论开关命中冷却都会写入 SQLite（记录完整），本开关只决定启动时是否**使用**库记录。默认 `0` 时 worker 重建（配置热更新）按 rule_id 迁移、进程重启不使用库记录；设 `1` 时进程重启也从库恢复未到期冷却。故先用 `0` 记录、后改 `1` 重启，之前在途冷却也能恢复 |
 | `CAMWATCH_FACE_UNKNOWN_BAND` | `0.20` | 人脸不确定带宽度（相似度落在 `[阈值-带宽, 阈值)` 不放行） |
 | `CAMWATCH_FACE_VOTE_FRAMES` | `2` | 连续 N 帧明确陌生人票才放行（1=关闭） |
 | `CAMWATCH_FACE_VOTE_WINDOW_S` | `8.0` | 陌生人票有效窗口（秒） |

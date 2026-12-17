@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -76,6 +77,12 @@ class Database:
                 );
                 CREATE INDEX IF NOT EXISTS idx_incidents_camera ON incidents(camera_id);
                 CREATE INDEX IF NOT EXISTS idx_incidents_ts ON incidents(ts DESC);
+                CREATE TABLE IF NOT EXISTS cooldowns (
+                    camera_id TEXT NOT NULL,
+                    rule_id TEXT NOT NULL,
+                    until_wall REAL NOT NULL,
+                    PRIMARY KEY (camera_id, rule_id)
+                );
                 """
             )
 
@@ -338,6 +345,51 @@ class Database:
             else:
                 row = self._conn.execute("SELECT COUNT(*) AS n FROM incidents").fetchone()
         return int(row["n"]) if row else 0
+
+    # ---------------------------------------------------------------- cooldowns
+    # 冷却截止存墙上时间（time.time() + cooldown_s），与单调时钟无关，
+    # 因此既能跨 worker 重建也能跨进程重启恢复。是否启用由全局开关 cooldown_persist 决定。
+    def get_cooldown(self, camera_id: str, rule_id: str) -> float:
+        """返回该 (摄像头,规则) 的冷却截止墙上时间戳；无记录或过期返回 0.0。"""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT until_wall FROM cooldowns WHERE camera_id=? AND rule_id=?",
+                (camera_id, rule_id),
+            ).fetchone()
+        until = float(row["until_wall"]) if row else 0.0
+        return until if until > time.time() else 0.0
+
+    def get_cooldowns(self, camera_id: str) -> dict[str, float]:
+        """返回该摄像头所有未过期规则的冷却截止 {rule_id: until_wall}。"""
+        now = time.time()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT rule_id, until_wall FROM cooldowns WHERE camera_id=?", (camera_id,)
+            ).fetchall()
+        return {
+            r["rule_id"]: float(r["until_wall"])
+            for r in rows
+            if float(r["until_wall"]) > now
+        }
+
+    def set_cooldown(self, camera_id: str, rule_id: str, until_wall: float) -> None:
+        """写入/更新冷却截止墙上时间戳（upsert）。"""
+        with self._lock, self._conn:
+            self._conn.execute(
+                """INSERT INTO cooldowns(camera_id,rule_id,until_wall) VALUES(?,?,?)
+                   ON CONFLICT(camera_id,rule_id) DO UPDATE SET until_wall=excluded.until_wall""",
+                (camera_id, rule_id, float(until_wall)),
+            )
+
+    def delete_cooldown(self, camera_id: str, rule_id: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "DELETE FROM cooldowns WHERE camera_id=? AND rule_id=?", (camera_id, rule_id)
+            )
+
+    def delete_camera_cooldowns(self, camera_id: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM cooldowns WHERE camera_id=?", (camera_id,))
 
 
 # --------------------------------------------------------------------------- 预置规则
