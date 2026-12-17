@@ -67,7 +67,7 @@ OpenCV 取帧 → YOLO 关联物初筛 → （姿态/人脸确定性初筛）→
 | `idle` | 巡检中（按 `idle_interval_s` 取帧） |
 | `triggered` | 命中关联物，加密采样中（按 `active_interval_s`） |
 | `vlm` | 正在请求 VLM 判定 |
-| `cooldown` | 命中后的冷却，防止重复告警（未命中不冷却，VLM 失败短重试） |
+| `cooldown` | 命中后的冷却，防止重复告警（VLM 失败短重试；未命中可按 `CAMWATCH_VLM_MISS_BACKOFF_S` 短退避，人脸不确定带仲裁未命中至少冷却 `cooldown_s`） |
 | `error` | 出错（详见运行状态页的错误信息） |
 
 流程如下：
@@ -196,7 +196,8 @@ CAMWATCH_VLM_MODEL=qwen2.5vl:7b
 CAMWATCH_VLM_TIMEOUT=180
 CAMWATCH_VLM_CONTEXT_TOKENS=8192
 CAMWATCH_VLM_TOKENS_PER_IMAGE=1100
-CAMWATCH_VLM_PROMPT_TOKENS=400
+CAMWATCH_VLM_PROMPT_TOKENS=800
+CAMWATCH_VLM_MISS_BACKOFF_S=20
 
 CAMWATCH_FRAME_WIDTH=640
 CAMWATCH_JPEG_QUALITY=80
@@ -437,7 +438,7 @@ python -m camwatch.cli --port 8080                    # 正式启动（默认只
 | `verdict_value` | `true` | 该字段等于此值算命中 |
 | `confidence_key` | `confidence` | 置信度字段 |
 | `confidence_threshold` | 0.6 | 置信度阈值 |
-| `cooldown_s` | 10.0 | 仅命中后冷却，防重复告警；未命中立即回巡检，VLM 失败短重试 |
+| `cooldown_s` | 10.0 | 命中后冷却 / 人脸不确定带仲裁未命中退避；其它未命中按 `CAMWATCH_VLM_MISS_BACKOFF_S` 短退避（0 则立即回巡检），VLM 失败短重试 |
 | `severity` | `high` | 级别：`info`/`low`/`medium`/`high`/`critical` |
 | `save_evidence` | `true` | 是否保存窗口关键帧为证据图 |
 
@@ -461,13 +462,21 @@ python -m camwatch.cli --port 8080                    # 正式启动（默认只
 
 **陌生人（人脸库比对）** — `use_face=true`（陌生人规则默认开启）：
 
-- 现场人脸向量与家人库逐个算余弦相似度，最大值 `< face_threshold` 视为陌生人。
-- 刻意跳过三种"没结论"的情况：没检出人脸、人脸太小/太糊（`< CAMWATCH_FACE_MIN_PX`）、家人库为空——宁可漏报也不刷屏。
+- 现场人脸向量与家人库逐个算余弦相似度，按 `face_threshold` 与 `CAMWATCH_FACE_UNKNOWN_BAND` 分三档（可用 `scripts/calibrate_face_threshold.py` 现场标定）：
+  - **明确陌生人区** `sim < 阈值-带宽`：需跨帧投票（`CAMWATCH_FACE_VOTE_FRAMES`，现场 2）连续确认后才最终裁决；
+  - **不确定带** `[阈值-带宽, 阈值)`：人脸模型自己也拿不准，不累计陌生人票；
+  - **家人区** `sim >= 阈值`：不告警。
+- **两条路线明确分层**（规则级开关 `face_authoritative`，也可在摄像头 overrides 里逐路覆盖）：
+  - **开（现场推荐，stranger 规则当前为 1）**：三档都以人脸为最终裁决，全程不调用 VLM。明确陌生人经多帧投票确认后直接告警（约 2~3s）；不确定带与家人都不告警、不调 VLM。低 sim 误报回到人脸侧治理：多帧投票、按标定调 band、每人补 3~5 张多角度照片、改善机位让脸更大。
+  - **关（预置默认）**：明确陌生人经投票后仍送 VLM 复核可疑行为（VLM 判未命中也按人脸结论兜底为命中，且置信度抬到至少 `confidence_threshold`）；不确定带附 top1-2 家人参考照交 VLM 仲裁身份，**仲裁未命中会按 `cooldown_s` 冷却退避**，避免同一张脸反复占用全局单并发 VLM 队列。7B 模型在远景小脸上做身份比对可靠性有限，现场不建议走这条。
+  - 人脸组件不可用时（D3）两种开关都自动退回纯 VLM 判断。
+- 刻意跳过三种"没结论"的情况：没检出人脸、人脸太小/太糊（`< CAMWATCH_FACE_MIN_PX`）、家人库为空（`face_empty_as_stranger` 可改为"见到人即陌生人"）——宁可漏报也不刷屏。
 - 人脸太小时默认会先做**二次增强放大**（`CAMWATCH_ROI_FACE_BOOST=1`）：对远景小脸再紧裁放大到约 192px 后重检，达到 `min_face_px` 才比对；仍不达标才跳过。关掉该开关即回到旧的直接跳过行为。
 
 | 参数 | 规则默认值 | 说明 |
 |---|---:|---|
-| `face_threshold` | 0.45 | 余弦相似度阈值；家人被认成陌生人→调低（如 0.38），反之调高 |
+| `face_threshold` | 0.45 | 余弦相似度阈值；家人被认成陌生人→优先补库/调 band，必要时再调低（如 0.38），反之调高 |
+| `face_authoritative` | false（预置）/ true（现场） | 以人脸为最终裁决，不调用 VLM |
 
 关掉方式：`use_face=false`，或全局 `CAMWATCH_FACE_ENABLED=0`。
 
@@ -477,6 +486,12 @@ python -m camwatch.cli --port 8080                    # 正式启动（默认只
 {"gates": {"pose": {"score": 0.87, "angle_deg": 78.4, "held_s": 5.0}}}
 {"gates": {"face": {"similarity": 0.21, "threshold": 0.45, "faces": 1}}}
 ```
+
+**调用量治理（2026-12-17）** — 针对"全局单并发 VLM 队列容易被周期性调用占满"：
+
+- 长周期 `schedule` 规则（窗户/漏水）在画面无变化时跳过本轮 VLM，静止画面状态不可能翻转；为防渐变漏水被长期漏掉，最多隔 `CAMWATCH_SCHEDULE_MAX_INTERVAL_S` 强制复核一次。短间隔快照规则不受影响。
+- `object` 规则 VLM 判未命中后按 `CAMWATCH_VLM_MISS_BACKOFF_S` 短退避；人脸不确定带仲裁未命中至少按规则 `cooldown_s` 冷却，避免同一张脸每 30~60s 重复提交、把摔倒等高优先级事件挡在队列后面。
+- 每请求帧数按动态上下文预算（实际 prompt 长度 + 参考照数量）在提交前主动抽帧并保留首尾，不再出现"选 8 帧被裁成 7 帧"每次刷 WARNING、真实 token 略超估算就 400 丢事件。
 
 ### 6.4.1 C1 运动触发与 C2 候选先行（可选增强）
 
@@ -516,13 +531,13 @@ python -m camwatch.cli --port 8080                    # 正式启动（默认只
 - **现默认 `CAMWATCH_VLM_GLOBAL_QUEUE=1`**（此前默认 0）。关闭时并发会压到 Ollama 内部排队，客户端完全不可见、无上限、无等待超时，正是"VLM 慢阻塞整体分析"的隐性来源。设 0 才回到旧的每 worker 各自并发。
 - 队列观测同时出现在 `/api/health` 与 `/api/status`（每条摄像头状态都带 `vlm_queue`、`queue_alert`、`delay_queue`）：除 `queued/inflight/max_inflight/submitted/dropped/displaced/completed` 外，还有 `depth_history`（深度时序）、`depth_trend`（rising/falling/flat）、`rising_streak`（连续上升次数）、`growth_per_s`、`backlog_alert`（连续 N 次上升且深度过半即告警）、`oldest_wait_s`、`wait_timeouts`。流延迟队列另有 `delay_queue_len/cap/high_water/fill_pct/dropped`。运行状态页顶部标签与 VLM 列会直接显示积压告警。
 - `CAMWATCH_VLM_QUEUE_WAIT_TIMEOUT`（默认 240s）给 `fut.result()` 加排队等待上限，超时返回可重试的 `queue_timeout` 并取消该次提交，避免"8 个等待位 × 100s"的不可见长挂起。`CAMWATCH_VLM_BACKLOG_STREAK`（默认 4）控制连续上升告警阈值。
-- 关于"批量"：Ollama 的 batch 是 token 级内部概念，应用层没有跨请求 batch；应用层能控的是"每请求帧数"（`vlm_max_frames` + `max_frames` 上下文预算裁剪，已在 `VlmClient` 做）。C3 的收益是**并发恒定**而非批量合并。
+- 关于"批量"：Ollama 的 batch 是 token 级内部概念，应用层没有跨请求 batch；应用层能控的是"每请求帧数"（`vlm_max_frames` + 按实际 prompt 长度/参考照数量动态计算的 `frame_limit`，提交前主动抽帧、客户端内再兜底一次）。C3 的收益是**并发恒定**而非批量合并。
 
 > C1/C2/C3 源于 `ASSESSMENT_2026-12-13.md` 的延迟改造路线（C1→C2→C3 顺序评估）。C1/C2 仍是规则/全局可选开关；C3 现默认开启，可按部署规模关闭。
 
 **本轮 1–5 项增强（可观测性 / 契约 / 人脸 / 时间 / 并发）**：
 - **VLM JSON 契约**：`vision/vlm.py` 对字符串布尔、数字/百分号置信度、中文/别名字段、数组包裹、markdown 与并列多 JSON 对象统一归一化；按 `vlm_schema` 校验；"契约不匹配"独立为 `contract_mismatch`（确定性、不重试、显性日志 + 降级态），不再与"模型判未命中"混在一起。管理页高级配置新增「判定命中值」「置信字段」「VLM 输出 Schema」，保存时做联动校验；后端 `EventRule` 同样校验字段必须在 `properties` 中。
-- **人脸链路**：陌生人规则不再依赖 YOLO person 框（insightface 自带人脸检测）；`CAMWATCH_FACE_UNKNOWN_BAND`（默认 0.20）把 `[阈值-带宽, 阈值)` 判为"不确定"、`CAMWATCH_FACE_VOTE_FRAMES`（默认 2）+ `CAMWATCH_FACE_VOTE_WINDOW_S`（默认 8s）做跨帧投票；ROI 多人时取所有框并集；证据里写 `face_vlm_agreement` 记录人脸门控与 VLM 结论是否一致。现场标定用 `scripts/calibrate_face_threshold.py`；**同一人的多角度照片必须放在同一个姓名目录下**（每人建议 3～5 张）。
+- **人脸链路**：陌生人规则不再依赖 YOLO person 框（insightface 自带人脸检测）；`CAMWATCH_FACE_UNKNOWN_BAND`（默认 0.24，现场标定值）把 `[阈值-带宽, 阈值)` 判为"不确定"、`CAMWATCH_FACE_VOTE_FRAMES`（默认 2，现场 2）+ `CAMWATCH_FACE_VOTE_WINDOW_S`（默认 8s）做跨帧投票；规则级 `face_authoritative` 决定不确定带是"人脸为准不告警"还是"附参考照交 VLM 仲裁"（后者未命中会冷却退避）；ROI 多人时取所有框并集；证据里写 `face_vlm_agreement` 记录人脸门控与 VLM 结论是否一致，`gates.face.reference_photos.path` 只存文件名不暴露本机绝对路径。现场标定用 `scripts/calibrate_face_threshold.py`；**同一人的多角度照片必须放在同一个姓名目录下**（每人建议 3～5 张）。
 - **时间语义**：`Incident.ts`/`event_ts` 改由窗口首帧墙钟推算，`created_ts` 单独记落库时刻；证据新增 `analysis_delay_s`、`vlm_queue_wait_s`、`vlm_inference_s`、`evidence_frame.frame_wall_ts`。`vlm_inflight` 让在途请求可见（`vlm_calls` 仍只在完成后 +1）。
 - **并发结构**：`CameraStatus.rules` 是 per-rule 状态数组；全部规则在 VLM 时仍按 `CAMWATCH_VLM_KEEPALIVE_INTERVAL`（默认 1.0s）低频入环（不跑 YOLO/不计采样数）；VLM 期不再阻止流重建；证据选帧/存图移到单线程后台，完成后回填 `frame_path`。
 
@@ -547,16 +562,21 @@ python -m camwatch.cli --port 8080                    # 正式启动（默认只
 
 ### 6.7 新建/编辑规则
 
-事件规则页点"+ 新建规则"，界面表单字段（共 21 项，见 `RULE_FIELDS`）：
+事件规则页点"+ 新建规则"或某条规则的「编辑」，表单分两组（共 30 项，见 `RULE_FIELDS`）：
 
 ```text
-名称、说明、触发方式(object/schedule)、关联物(逗号分隔)、关联物最低置信度、
+通用配置（直接展开，10 项）
+名称、说明、触发方式(object/schedule/motion)、关联物(逗号分隔)、级别、冷却(s)、
+启用人脸初筛、家人库空时见到人即陌生人、以人脸比对为准（不调用 VLM）、保存证据图
+
+高级配置（默认收起，需点击「高级配置」展开，20 项）
 巡检周期(s)、触发后周期(s)、触发前缓冲(s)、窗口时长(s)、送 VLM 帧数、
-VLM 置信阈值、冷却(s)、级别(info/low/medium/high/critical)、
-启用姿态初筛、倒地分阈值、持续确认(s)、
-启用人脸初筛、人脸相似度阈值、
-判定字段、保存证据图、VLM 提示词
+VLM 置信阈值、关联物最低置信度、启用姿态初筛、倒地分阈值、持续确认(s)、人脸相似度阈值、
+运动保持(s)·C1、运动帧差阈值·C1、候选先行告警·C2、粗判立即发告警·C2增强、
+判定字段、判定命中值、置信字段、VLM 输出 Schema (JSON)、VLM 提示词
 ```
+
+**门控联动**：「启用人脸初筛」(`use_face`) 是通用配置里的总开关，勾上后才显示「家人库空时见到人即陌生人」「以人脸比对为准（不调用 VLM）」两项（同组）以及高级配置里的「人脸相似度阈值」；「启用姿态初筛」控制倒地分阈值/持续确认；`motion` 触发方式控制两个 C1 运动参数。隐藏只是不显示，保存时仍读写全部字段，切换开关不会丢失已填值。
 
 新建时会带入一组默认参数（如 object、person、5s/0.3s、窗口3s、6帧、阈值0.6、冷却10s），按需修改后保存即可。删除规则后，引用它的摄像头会失去对应事件。
 
@@ -636,7 +656,8 @@ curl -s localhost:8080/api/faces | python3 -m json.tool
 | `CAMWATCH_VLM_TIMEOUT` | `180` | VLM 超时秒数（7B 多图实测 10～113s，别设太小） |
 | `CAMWATCH_VLM_CONTEXT_TOKENS` | `8192` | 模型可用上下文；Ollama 超了直接 400 |
 | `CAMWATCH_VLM_TOKENS_PER_IMAGE` | `1100` | 每图估算 token（与分辨率无关），用于裁帧 |
-| `CAMWATCH_VLM_PROMPT_TOKENS` | `400` | prompt/schema 预留 token |
+| `CAMWATCH_VLM_PROMPT_TOKENS` | `800` | 指令/输出示例/帧标签的保守 token 预算；运行期按实际 prompt 长度取 max 动态估算，长 prompt 自动少送帧 |
+| `CAMWATCH_VLM_MISS_BACKOFF_S` | `0`（现场 20） | object 规则 VLM 未命中后的短退避，压住常驻画面重复调用；人脸不确定带仲裁未命中至少按 `cooldown_s` 退避 |
 | `CAMWATCH_VLM_ERROR_RETRY_S` | `2.0` | VLM 请求失败后的短重试间隔（秒），不进入规则长冷却 |
 | `CAMWATCH_VLM_ERROR_CLASSIFY` | `1` | 块①：按错误类型分类重试（瞬态重试、确定性不重试） |
 | `CAMWATCH_VLM_MAX_RETRIES` | `2` | 块①：瞬态错误最多重试次数（不含首次） |
@@ -646,9 +667,12 @@ curl -s localhost:8080/api/faces | python3 -m json.tool
 | `CAMWATCH_VLM_QUEUE_WAIT_TIMEOUT` | `240` | 排队等待超时秒数（0=不限）；超时返回 `queue_timeout` |
 | `CAMWATCH_VLM_BACKLOG_STREAK` | `4` | 连续 N 次队列深度上升判积压告警 |
 | `CAMWATCH_VLM_KEEPALIVE_INTERVAL` | `1.0` | 全部规则在 VLM 时的低频续帧间隔（0=关闭） |
+| `CAMWATCH_SCHEDULE_CHANGE_THRESHOLD` | `0.01` | schedule 无变化门控的缩略灰度帧差阈值（0=关闭） |
+| `CAMWATCH_SCHEDULE_GATE_MIN_INTERVAL_S` | `60` | 只对 `idle_interval_s` 不小于此值的长周期规则启用门控 |
+| `CAMWATCH_SCHEDULE_MAX_INTERVAL_S` | `600` | 画面长期不变时强制复核的最大间隔（防渐变漏水漏掉） |
 | `CAMWATCH_COOLDOWN_PERSIST` | `0` | 冷却持久化开关：无论开关命中冷却都会写入 SQLite（记录完整），本开关只决定启动时是否**使用**库记录。默认 `0` 时 worker 重建（配置热更新）按 rule_id 迁移、进程重启不使用库记录；设 `1` 时进程重启也从库恢复未到期冷却。故先用 `0` 记录、后改 `1` 重启，之前在途冷却也能恢复 |
-| `CAMWATCH_FACE_UNKNOWN_BAND` | `0.20` | 人脸不确定带宽度（相似度落在 `[阈值-带宽, 阈值)` 不放行） |
-| `CAMWATCH_FACE_VOTE_FRAMES` | `2` | 连续 N 帧明确陌生人票才放行（1=关闭） |
+| `CAMWATCH_FACE_UNKNOWN_BAND` | `0.24` | 人脸不确定带宽度（相似度落在 `[阈值-带宽, 阈值)` 不下结论；现场标定值） |
+| `CAMWATCH_FACE_VOTE_FRAMES` | `2` | 连续 N 帧明确陌生人票才最终裁决（1=关闭）；两条路线都生效 |
 | `CAMWATCH_FACE_VOTE_WINDOW_S` | `8.0` | 陌生人票有效窗口（秒） |
 | `CAMWATCH_FRAME_WIDTH` | `640` | 送 YOLO 的帧缩放宽度 |
 | `CAMWATCH_JPEG_QUALITY` | `80` | 证据图 JPEG 质量 |
@@ -753,10 +777,10 @@ CAMWATCH_STUB=1 python tests/test_api.py   # HTTP：CRUD / probe / 启停 / 落�
 | YOLO 首次很慢/报错 | 正在下载 `yolov8n.pt`；离线环境手动放权重；CPU 推理慢 |
 | 一直 `idle`，YOLO 不命中 | 画面确实没目标；`trigger_classes` 与模型类别名不一致；`object_min_confidence` 太高；目标太小/画面太暗 |
 | 有人但没告警 | 看运行状态 `message`："未检出人脸""家人库为空""姿态未倒地"都会写明，比翻日志快 |
-| VLM 调用超时（400 "exceeds the available context size"） | Ollama 按每图固定 ≈1050 tokens 估算，超 8192 上下文直接 400；客户端会自动裁到 `max_frames`，也可减小规则的 `vlm_max_frames` 或提高 `CAMWATCH_VLM_CONTEXT_TOKENS` |
+| VLM 调用超时（400 "exceeds the available context size"） | Ollama 按每图固定 ≈1050 tokens 估算，超 8192 上下文直接 400；客户端按动态预算（实际 prompt 长度 + 参考照数量）在提交前主动抽帧，不再"选 8 帧裁 7 帧"每次刷 WARNING；仍超限时减小 `vlm_max_frames`、调大 `CAMWATCH_VLM_PROMPT_TOKENS` 或提高 `CAMWATCH_VLM_CONTEXT_TOKENS` |
 | VLM 调用超时（读超时） | 模型太大/内存不足；`CAMWATCH_VLM_TIMEOUT` 调到 180 以上；换小模型；减少 `vlm_max_frames` |
 | VLM 返回非 JSON | 确认模型支持 `response_format=json_object`；检查 prompt；换更遵循指令的模型 |
-| 家人被判成陌生人 | 调低 `CAMWATCH_FACE_THRESHOLD`（如 0.38），补侧脸/不同光线照片；`/api/faces/reload` 重建索引 |
+| 家人被判成陌生人 | 优先补 3~5 张侧脸/远景/不同光线照片（`/api/faces` 支持一次多张）、改善机位让脸更大；`CAMWATCH_FACE_VOTE_FRAMES≥2` 让单帧远景误判被投票挡下；按 `calibrate_face_threshold.py` 结果调 `CAMWATCH_FACE_UNKNOWN_BAND`，最后才考虑调低阈值（如 0.38）；`/api/faces/reload` 重建索引 |
 | 姿态模型太慢 | `CAMWATCH_POSE_ENABLED=0` 退回 P0；或换 `yolov8n-pose.pt` + `CAMWATCH_FRAME_WIDTH=480` |
 | 改了 `.env` 没效果 | 需重启应用；检查是否有同名 shell 环境变量覆盖（`.env` 只在变量未设置时生效）；相对路径是否基于正确工作目录 |
 | 修改配置后管道没更新 | 保存时应自动同步；点"同步管道配置"或 `/api/pipeline/sync`；仍不行就重启 |

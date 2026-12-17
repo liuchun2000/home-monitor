@@ -219,6 +219,8 @@ def delete_camera(camera_id: str) -> dict[str, bool]:
     st = get_state()
     if not st.db.delete_camera(camera_id):
         raise HTTPException(404, "摄像头不存在")
+    # 清掉该路遗留的冷却记录，避免重建同 id 摄像头/重启进程后恢复出幽灵冷却。
+    st.db.delete_camera_cooldowns(camera_id)
     st.supervisor.sync()
     return {"ok": True}
 
@@ -413,6 +415,12 @@ def incident_frame(incident_id: str) -> FileResponse:
 
 
 # --------------------------------------------------------------------------- faces (P1)
+# 批量录入上限：一次请求里所有图片都是 base64 放在同一个 JSON 里，没有上限会
+# 让几十张照片同步阻塞 HTTP 线程并占用大内存（实测家人库补库只需 3~5 张/人）。
+MAX_FACE_UPLOAD_IMAGES = 10
+MAX_FACE_UPLOAD_TOTAL_CHARS = 12_000_000  # base64 总字符数 ≈ 9MB 原始图片
+
+
 class FaceAddIn(BaseModel):
     """用 base64 传图，避免为了 multipart 再装 python-multipart。
 
@@ -572,6 +580,17 @@ def add_face(payload: FaceAddIn) -> dict[str, Any]:
     images = payload.all_images()
     if not images:
         raise HTTPException(400, "未提供图片：请传 image_b64（单张）或 images_b64（多张）")
+    if len(images) > MAX_FACE_UPLOAD_IMAGES:
+        raise HTTPException(
+            400, f"一次最多上传 {MAX_FACE_UPLOAD_IMAGES} 张，请分批提交（本次 {len(images)} 张）"
+        )
+    total_chars = sum(len(one) for one in images)
+    if total_chars > MAX_FACE_UPLOAD_TOTAL_CHARS:
+        raise HTTPException(
+            400,
+            f"图片总大小超限（base64 约 {total_chars / 1_000_000:.1f}M 字符 > "
+            f"{MAX_FACE_UPLOAD_TOTAL_CHARS / 1_000_000:.1f}M），请压缩后分批上传",
+        )
 
     import base64
     import binascii

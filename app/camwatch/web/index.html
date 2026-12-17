@@ -664,6 +664,9 @@ const RULE_FIELDS = [
   ['trigger_classes', '关联物(逗号分隔)', 'csv', 'common'],
   ['severity', '级别', 'select:info,low,medium,high,critical', 'common'],
   ['cooldown_s', '冷却(s)', 'number', 'common'],
+  /* 人脸路线开关放在通用配置，且必须排在它的三个门控子项之前：
+     use_face 若在默认收起的高级配置里，用户找不到开关就会看不到下面两项。 */
+  ['use_face', '启用人脸初筛', 'bool', 'common'],
   ['face_empty_as_stranger', '家人库空时见到人即陌生人', 'bool', 'common'],
   ['face_authoritative', '以人脸比对为准（不调用 VLM）', 'bool', 'common'],
   ['save_evidence', '保存证据图', 'bool', 'common'],
@@ -674,7 +677,7 @@ const RULE_FIELDS = [
   ['confidence_threshold', 'VLM 置信阈值', 'number', 'advanced'],
   ['object_min_confidence', '关联物最低置信度', 'number', 'advanced'],
   ['use_pose', '启用姿态初筛', 'bool', 'advanced'], ['pose_fall_threshold', '倒地分阈值', 'number', 'advanced'], ['pose_confirm_s', '持续确认(s)', 'number', 'advanced'],
-  ['use_face', '启用人脸初筛', 'bool', 'advanced'], ['face_threshold', '人脸相似度阈值', 'number', 'advanced'],
+  ['face_threshold', '人脸相似度阈值', 'number', 'advanced'],
   ['motion_hold_s', '运动保持(s)·C1', 'number', 'advanced'], ['motion_threshold', '运动帧差阈值·C1', 'number', 'advanced'],
   ['candidate_first', '候选先行告警·C2', 'bool', 'advanced'],
   ['candidate_notify', '粗判立即发告警·C2增强', 'bool', 'advanced'],

@@ -104,6 +104,22 @@ class GlobalVlmExecutor:
             self._dispatcher.start()
 
     # ---------------------------------------------------------------- public
+    def frame_limit(self, prompt: str = "", references: int = 0) -> int:
+        """透传真实客户端的动态帧预算，供 worker 在提交前主动抽帧。
+
+        inner 是 StubVlm 等不带预算的实现时返回 0，调用方按"不限"处理。
+        """
+        fn = getattr(self.inner, "frame_limit", None)
+        if not callable(fn):
+            return 0
+        try:
+            return max(1, int(fn(prompt, references)))
+        except (TypeError, ValueError):  # 兼容只接受 keyword 的旧实现
+            try:
+                return max(1, int(fn(prompt=prompt, references=references)))
+            except Exception:  # noqa: BLE001
+                return 0
+
     def analyze(
         self,
         frames: list[Any],
@@ -140,7 +156,11 @@ class GlobalVlmExecutor:
                 if victim_i is not None and self._queue[victim_i][0] < priority:
                     victim = self._queue.pop(victim_i)
                     self._displaced += 1
-                    victim[-1].set_result(_queue_full_verdict("被高优先级任务挤占"))
+                    # 被挤占的任务可能已被调用方 cancel（排队超时）或已完成，
+                    # 此时 set_result 会抛 InvalidStateError 并打死提交线程。
+                    victim_fut = victim[-1]
+                    if not victim_fut.done() and not victim_fut.cancelled():
+                        victim_fut.set_result(_queue_full_verdict("被高优先级任务挤占"))
                     self._record_depth_locked()
                 else:
                     self._dropped += 1
@@ -176,9 +196,13 @@ class GlobalVlmExecutor:
     def stats(self) -> dict[str, Any]:
         with self._cv:
             now = time.monotonic()
-            self._record_depth_locked(now=now)
+            # stats() 是每 2s 一次的只读轮询，绝不能写 _depth_history：同深度
+            # 采样点会把连续上升段冲断，backlog_alert 因此几乎永远不触发。
+            # 只在必要时追加一个"当前观测点"用于计算趋势，不落到历史里。
             history = list(self._depth_history)
             depth = len(self._queue)
+            if not history or history[-1][1] != depth:
+                history.append((now, depth))
             oldest_wait_s = round(now - self._queue[0][2], 2) if self._queue else 0.0
             # 连续上升次数：从最后一个采样点往前，深度严格递增的段长
             rising = 0
@@ -305,7 +329,8 @@ class GlobalVlmExecutor:
         result.queue_wait_s = round(max(0.0, started - enqueued), 3)
         result.inference_s = round(max(0.0, result.elapsed_s), 3)
         result.elapsed_s = round(max(0.0, time.monotonic() - enqueued), 3)
-        fut.set_result(result)
+        if not fut.done():
+            fut.set_result(result)
 
 
 def _queue_full_verdict(reason: str) -> VlmVerdict:

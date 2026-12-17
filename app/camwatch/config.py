@@ -89,9 +89,11 @@ class Settings(BaseModel):
     )
     # P3：人脸不确定带与跨帧投票。现场实测本人远景 sim=0.13~0.30、阈值 0.45，
     # 单帧一次判定直接把本人当陌生人。低于阈值但差距在 UNKNOWN_BAND 内视为
-    # "不确定"（不放行、不计数），需要连续 VOTE_FRAMES 帧都明确低于
-    # (阈值 - 不确定带) 才确认陌生人。默认 0.24：把 sim=0.24 纳入 [0.21,0.45)
-    # 不确定带，避免远景本人被直接放行 VLM（2026-12-16 现场复现）。
+    # "不确定"，需要连续 VOTE_FRAMES 帧都明确低于 (阈值 - 不确定带) 才确认陌生人。
+    # 默认 0.24（2026-12-16 现场标定）：确认线 0.21，把 sim=0.24 纳入 [0.21,0.45)
+    # 不确定带。两条路线分层：face_authoritative=True 时不确定带不告警也不调 VLM，
+    # 靠多帧投票 + 补库/机位在人脸侧治理；False 时不确定带才交 VLM 参考照仲裁，
+    # 且仲裁未命中会进入冷却，避免同一张脸反复占用全局 VLM 单并发队列。
     # 本人远景 sim(0.13~0.30) 与真陌生人 sim(0.18~0.30) 区间重叠，band 是折中，
     # 再大会漏判真陌生人；治本靠补库多角度照片/改善机位让脸更大。
     face_unknown_band: float = Field(
@@ -168,8 +170,17 @@ class Settings(BaseModel):
     vlm_tokens_per_image: int = Field(
         default_factory=lambda: int(os.getenv("CAMWATCH_VLM_TOKENS_PER_IMAGE", "1100"))
     )
+    # 指令/输出示例/帧标签的保守 token 预算（中文约 1 token/字）。运行期还会按
+    # 实际 prompt 长度动态取 max（见 VlmClient.frame_limit），长 prompt 自动少送一帧，
+    # 不再让 7×1100+400=8100 贴着 8192 上限被 400 拒掉。
     vlm_prompt_tokens: int = Field(
-        default_factory=lambda: int(os.getenv("CAMWATCH_VLM_PROMPT_TOKENS", "400"))
+        default_factory=lambda: int(os.getenv("CAMWATCH_VLM_PROMPT_TOKENS", "800"))
+    )
+    # 未命中退避（秒）：OBJECT 规则 VLM 判未命中后短暂冷却，压住"人持续躺地 /
+    # 宠物常驻 / YOLO 误检"造成的周期性重复调用。0=关闭（旧行为，立即回巡检）。
+    # 人脸不确定带仲裁未命中不受此值限制（至少按规则 cooldown_s 退避）。
+    vlm_miss_backoff_s: float = Field(
+        default_factory=lambda: float(os.getenv("CAMWATCH_VLM_MISS_BACKOFF_S", "0"))
     )
 
     # 冷却持久化开关：默认关闭。无论开关，命中冷却都会写入 SQLite（记录完整）；
@@ -180,6 +191,19 @@ class Settings(BaseModel):
     cooldown_persist: bool = Field(
         default_factory=lambda: os.getenv("CAMWATCH_COOLDOWN_PERSIST", "0") == "1"
     )
+
+    # schedule 规则（窗户/漏水）无变化门控：长周期定时快照在画面完全静止时
+    # 仍会每 idle_interval_s 调一次 VLM，属于纯空跑。只对长间隔规则生效，
+    # 短间隔快照（< SCHEDULE_GATE_MIN_INTERVAL_S）保持原语义。
+    schedule_change_threshold: float = Field(
+        default_factory=lambda: float(os.getenv("CAMWATCH_SCHEDULE_CHANGE_THRESHOLD", "0.01"))
+    )  # 缩略灰度帧差占比低于此值视为无变化；0=关闭门控
+    schedule_gate_min_interval_s: float = Field(
+        default_factory=lambda: float(os.getenv("CAMWATCH_SCHEDULE_GATE_MIN_INTERVAL_S", "60"))
+    )
+    schedule_max_interval_s: float = Field(
+        default_factory=lambda: float(os.getenv("CAMWATCH_SCHEDULE_MAX_INTERVAL_S", "600"))
+    )  # 即使画面一直不变，也最多隔这么久强制复核一次（防渐变漏水被长期漏掉）
 
     # 采样与帧处理
     frame_width: int = Field(default_factory=lambda: int(os.getenv("CAMWATCH_FRAME_WIDTH", "640")))

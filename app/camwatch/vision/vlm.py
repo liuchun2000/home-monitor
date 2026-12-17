@@ -14,6 +14,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import math
 import re
 import time
 from dataclasses import dataclass
@@ -193,6 +194,10 @@ def _trim_frames(frames: list[Any], limit: int) -> list[Any]:
     return [frames[i] for i in idxs]
 
 
+# 供 sampler 在提交前按同一预算主动抽帧（测试仍可用旧私有名）
+trim_frames = _trim_frames
+
+
 def _find_verdict_object(raw: dict[str, Any], verdict_key: str) -> dict[str, Any]:
     """兼容模型把判定值填回 Schema 后返回的嵌套/数组结构，并归一字段名。
 
@@ -297,6 +302,27 @@ def _coerce_bool(value: Any) -> Any:
     return value
 
 
+def _is_numeric_value(value: Any) -> bool:
+    """契约校验用：该值能否被归一成数值（数值 / 数值字符串 / 百分数字符串）。
+
+    与 _coerce_float 的区别：后者对无法解析的字符串静默返回 0.0，若契约层
+    只检查 isinstance(value, (int,float,str)) 就会把"模型输出退化成中文描述"
+    伪装成"正常未命中"，永远查不出来。
+    """
+    value = _unwrap_typed_value(value)
+    if isinstance(value, bool):
+        return True
+    if isinstance(value, (int, float)):
+        return True
+    if isinstance(value, str):
+        try:
+            float(value.strip().rstrip("%").strip())
+        except ValueError:
+            return False
+        return True
+    return False
+
+
 def _coerce_float(value: Any) -> float:
     """置信度归一：数值、数值字符串、百分号字符串都可读。"""
     value = _unwrap_typed_value(value)
@@ -354,8 +380,8 @@ def validate_response_contract(
             value = obj[key]
             if typ == "boolean" and not isinstance(_coerce_bool(value), bool):
                 problems.append(f"{key} 应为 boolean，实际 {value!r}")
-            elif typ in ("number", "integer") and not isinstance(value, (int, float, str)):
-                problems.append(f"{key} 应为 number，实际 {value!r}")
+            elif typ in ("number", "integer") and not _is_numeric_value(value):
+                problems.append(f"{key} 应为 number（可归一为数值），实际 {value!r}")
             elif typ == "string" and not isinstance(value, (str, int, float)):
                 problems.append(f"{key} 应为 string，实际 {value!r}")
         if verdict_key not in props:
@@ -436,7 +462,7 @@ class VlmClient:
         jpeg_quality: int = 80,
         context_tokens: int = 8192,
         tokens_per_image: int = 1100,
-        prompt_tokens: int = 400,
+        prompt_tokens: int = 800,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
@@ -451,8 +477,31 @@ class VlmClient:
 
     @property
     def max_frames(self) -> int:
-        """按上下文预算能送的最大帧数（至少 1 帧）。"""
+        """按配置的静态 prompt 预算能送的最大帧数（至少 1 帧）。"""
         return max(1, (self.context_tokens - self.prompt_tokens) // self.tokens_per_image)
+
+    def _prompt_budget_tokens(self, prompt: str) -> int:
+        """本次请求的 prompt token 预算：配置下限与实际内容估算取大者。
+
+        客户端还要拼格式指令、扁平输出示例、每张图的 [帧 n/N] 标签，中文约
+        1 token/字。按 0.8 系数保守估算文本长度，另计固定开销，避免长 prompt
+        （不确定带注入的比对指令 + 参考照说明）把帧预算顶到 8192 边界而返回 400。
+        """
+        fixed_overhead = 400
+        estimated = math.ceil((len(prompt or "") + fixed_overhead) * 0.8)
+        return max(self.prompt_tokens, estimated)
+
+    def frame_limit(self, prompt: str = "", references: int = 0) -> int:
+        """本次实际可送的监控帧数（已扣除参考照占用的图片预算）。
+
+        sampler 用它在提交前主动抽帧，VlmClient 内部再用同一结果兜底一次，
+        避免"选 8 帧再被裁成 7 帧"每次刷 WARNING、且真实 token 超估算时 400。
+        """
+        budget = max(
+            1,
+            (self.context_tokens - self._prompt_budget_tokens(prompt)) // self.tokens_per_image,
+        )
+        return max(1, budget - max(0, int(references)))
 
     def _http(self) -> Any:
         if self._client is None:
@@ -494,8 +543,10 @@ class VlmClient:
         # 不确定带辅助：家人参考照随监控帧一起送 VLM（与帧共用上下文预算，最多 2 张）。
         refs = list(reference_frames or [])[:2]
         # 上下文预算裁剪：宁可少送几帧，也不要让整次请求被 400 拒掉（D15）。
+        # 预算同时计入实际 prompt 长度与参考照，sampler 已按 frame_limit 主动抽帧，
+        # 这里只作最后防线（正常情况下不会再裁、不再刷 WARNING）。
         # 必须保留首尾：摔倒判定依赖"变化前"和"持续不起"的两端证据，不能简单截掉尾部。
-        limit = max(1, self.max_frames - len(refs))
+        limit = self.frame_limit(prompt, len(refs))
         used = _trim_frames(frames, limit)
         dropped = max(0, len(frames) - len(used))
         if dropped:

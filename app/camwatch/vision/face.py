@@ -252,17 +252,23 @@ class InsightFaceRecognizer:
         det_score = float(getattr(best, "det_score", 0.0))
 
         saved_path = ""
-        if save:
-            folder = self.known_dir / name
-            folder.mkdir(parents=True, exist_ok=True)
-            path = folder / f"{len(list(folder.iterdir())) + 1}.jpg"
-            try:
-                if cv2.imwrite(str(path), image):
-                    saved_path = str(path)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("家人照片保存失败: %s", exc)
-
         with self._lock:
+            # 文件编号与 gallery 更新放在同一把锁内：旧实现在锁外用
+            # len(folder.iterdir())+1 取号，并发/批量上传时两次调用会算出同一个
+            # 编号并互相覆盖照片。这里取"第一个未占用的序号"，写盘失败也保持
+            # 索引与磁盘一致（saved_path="" 时不往 photos 里记路径）。
+            if save:
+                folder = self.known_dir / name
+                try:
+                    folder.mkdir(parents=True, exist_ok=True)
+                    n = 1
+                    while (folder / f"{n}.jpg").exists():
+                        n += 1
+                    path = folder / f"{n}.jpg"
+                    if cv2.imwrite(str(path), image):
+                        saved_path = str(path)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("家人照片保存失败: %s", exc)
             entry = self._gallery.get(name)
             if entry is None:
                 mean = emb

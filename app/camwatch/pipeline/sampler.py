@@ -32,7 +32,7 @@ from ..rule_specs import (
 )
 from ..vision.detector import Detector
 from ..timeutil import mono_to_local_iso
-from ..vision.vlm import VlmAnalyzer, VlmVerdict, classify_vlm_error
+from ..vision.vlm import VlmAnalyzer, VlmVerdict, classify_vlm_error, trim_frames
 from ..vision.vlm_executor import priority_for_severity
 from .ring import FrameItem, FrameRing
 
@@ -48,6 +48,23 @@ class _EvidenceSnapshot:
     rule: Any
     window: list[FrameItem]
     trigger_ts: float
+
+
+def _strip_local_paths(value: Any) -> Any:
+    """事件证据里不写本机绝对路径：家人参考照的 path 只保留文件名。
+
+    evidence 会经 /api/incidents 暴露给前端/调用方，写全路径既泄露目录结构，
+    换机器后也完全无意义；门控内部仍用完整 path 读图，互不影响。
+    """
+    if isinstance(value, dict):
+        return {
+            k: (Path(str(v)).name if k == "path" and isinstance(v, str) and v
+                else _strip_local_paths(v))
+            for k, v in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_strip_local_paths(v) for v in value]
+    return value
 
 
 def _pick_frames(items: list[FrameItem], max_frames: int) -> list[Any]:
@@ -115,6 +132,10 @@ class RuleRuntime:
         self.vlm_elapsed_s = 0.0      # 最近一次 VLM 端到端耗时（写进证据，便于延迟分解）
         self.vlm_queue_wait_s = 0.0   # P4：其中排队等待部分
         self.vlm_inference_s = 0.0    # P4：其中模型推理部分
+        self.vlm_frames_sent = 0      # 本轮实际提交给 VLM 的帧数（预算裁剪后）
+        # schedule 无变化门控：上一轮送检帧的缩略灰度 + 上次真正送检时刻
+        self.last_schedule_thumb: Any = None
+        self.last_schedule_check_ts = 0.0
         self.vlm_errors = 0           # 连续 VLM 失败次数（失败升级用）
         self.vlm_skip_logged = False  # 调试跳过提示只打印一次，避免持续采样刷屏
         self.yolo_hits = 0
@@ -362,6 +383,10 @@ class CameraWorker:
                 s.state = state
             if rule is not None:
                 s.active_rule = rule
+                # P0 修复（2026-12-17）：IDLE 巡检走的是 _update_status，过去只有
+                # _set_rule_state 会写 rules[]，导致状态数组永远停在
+                # "connecting / 等待启动"。凡是带 rule 的状态更新都同步 per-rule 条目。
+                self._sync_rule_entry_locked(rule, state, message)
             if message is not None:
                 s.message = message
             if error is not None:
@@ -385,25 +410,43 @@ class CameraWorker:
         if state is not None:
             self.db.set_camera_status(self.camera.id, state.value)
 
+    def _sync_rule_entry_locked(
+        self, rule_id: str, state: PipelineState | None, message: str | None
+    ) -> None:
+        """在 _status_lock 内同步 per-rule 状态条目（_update_status / _set_rule_state 共用）。
+
+        cooldown_until_wall 从 runtime 读取：调用方都是先 _set_cooldown/_clear_cooldown
+        再更新状态，因此这里拿到的就是前端倒计时该用的最新墙上截止。
+        """
+        rt = self.runtimes.get(rule_id)
+        entry = next(
+            (x for x in self._status.rules if x.get("rule_id") == rule_id), None
+        )
+        if entry is None:
+            entry = {
+                "rule_id": rule_id,
+                "rule_name": rt.rule.name if rt is not None else rule_id,
+                "state": PipelineState.CONNECTING.value,
+                "message": "等待启动",
+                "vlm_inflight": 0,
+                "cooldown_until_wall": 0.0,
+            }
+            self._status.rules.append(entry)
+        if state is not None:
+            entry["state"] = state.value
+            entry["vlm_inflight"] = 1 if state == PipelineState.VLM else 0
+        if message is not None:
+            entry["message"] = message
+        if rt is not None:
+            # 前端按此墙上截止时间自行倒计时，不再依赖后端周期性刷新文案。
+            entry["cooldown_until_wall"] = rt.cooldown_until_wall
+        entry["updated_at"] = time.time()
+
     def _set_rule_state(self, rt: RuleRuntime, state: PipelineState, message: str) -> None:
         rt.state = state
         text = f"[{rt.rule.name}] {message}"
+        # per-rule 状态数组由 _update_status 统一同步（见 _sync_rule_entry_locked）
         self._update_status(state=state, rule=rt.rule.id, message=text, error="")
-        # P5：同步 per-rule 状态数组，多规则并发时不再互相覆盖单值
-        with self._status_lock:
-            entry = next(
-                (x for x in self._status.rules if x.get("rule_id") == rt.rule.id), None
-            )
-            if entry is None:
-                entry = {"rule_id": rt.rule.id, "rule_name": rt.rule.name}
-                self._status.rules.append(entry)
-            entry.update(
-                state=state.value, message=text,
-                vlm_inflight=1 if state == PipelineState.VLM else 0,
-                # 前端按此墙上截止时间自行倒计时，不再依赖后端周期性刷新文案。
-                cooldown_until_wall=rt.cooldown_until_wall,
-                updated_at=time.time(),
-            )
 
     # ---------------------------------------------------------------- cooldown
     # 冷却用两种时钟表示，各司其职：
@@ -473,8 +516,12 @@ class CameraWorker:
             }
         with self._cooldown_lock:
             was_cooling = rt.state == PipelineState.COOLDOWN
-            rt.retry_pending = False
-            rt.retry_frames = []
+            # VLM 在途时清 retry_frames 会让随后那次瞬态失败无法"重试同一帧窗口"
+            # （只能重走门控、重新取帧）。此时只清冷却记录，保留重试帧缓存。
+            inflight = rt.state == PipelineState.VLM or rt.vlm_future is not None
+            if not inflight:
+                rt.retry_pending = False
+                rt.retry_frames = []
             self._clear_cooldown(rt)
             if was_cooling:
                 self._set_rule_state(rt, PipelineState.IDLE, "手动重置冷却")
@@ -676,6 +723,60 @@ class CameraWorker:
                 dues.append(now + 0.25)
         return min(dues) if dues else None
 
+    @staticmethod
+    def _schedule_thumb(frame: Any, width: int = 160) -> Any:
+        """把帧降成小灰度图，用于 schedule 规则的廉价帧差（无 cv2 时返回 None）。"""
+        try:
+            import cv2
+            import numpy as np
+
+            if not hasattr(frame, "shape"):
+                return None
+            h, w = frame.shape[:2]
+            if w <= 0 or h <= 0:
+                return None
+            small = cv2.resize(frame, (width, max(1, int(h * width / w))))
+            gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY) if small.ndim == 3 else small
+            return np.asarray(gray, dtype=np.uint8)
+        except Exception:  # noqa: BLE001 - 假帧/依赖缺失时退回"每轮都送检"的旧行为
+            return None
+
+    def _schedule_unchanged(self, rt: RuleRuntime, frame: Any, now: float) -> bool:
+        """schedule 长周期规则：画面无变化则跳过本轮 VLM（保留最大复核间隔兜底）。
+
+        只对 idle_interval_s >= schedule_gate_min_interval_s 的规则生效，
+        短间隔快照类规则（含测试桩）行为完全不变。静止画面下状态不可能翻转，
+        跳过 VLM 不会漏掉状态变化；渐变类事件由 schedule_max_interval_s 强制复核。
+        """
+        rule = rt.rule
+        if rule.idle_interval_s < float(getattr(self.settings, "schedule_gate_min_interval_s", 60)):
+            return False
+        threshold = float(getattr(self.settings, "schedule_change_threshold", 0.0))
+        if threshold <= 0:
+            return False
+        thumb = self._schedule_thumb(frame)
+        if thumb is None:
+            return False
+        last = rt.last_schedule_thumb
+        changed = True
+        if last is not None and last.shape == thumb.shape:
+            try:
+                import cv2
+
+                diff = float(cv2.absdiff(thumb, last).mean()) / 255.0
+                changed = diff >= threshold
+            except Exception:  # noqa: BLE001
+                changed = True
+        rt.last_schedule_thumb = thumb
+        if changed:
+            rt.last_schedule_check_ts = now
+            return False
+        max_interval = float(getattr(self.settings, "schedule_max_interval_s", 600.0))
+        if max_interval > 0 and now - rt.last_schedule_check_ts >= max_interval:
+            rt.last_schedule_check_ts = now
+            return False
+        return True
+
     # ---------------------------------------------------------------- rule stepping
     def _step_rule(
         self,
@@ -731,7 +832,14 @@ class CameraWorker:
         rt.samples += 1
 
         if rule.trigger_mode == TriggerMode.SCHEDULE:
-            # 无关联物事件：巡检到点直接取当前帧送 VLM（状态翻转才告警）
+            # 无关联物事件：巡检到点取当前帧送 VLM（状态翻转才告警）。
+            # 长周期规则先做无变化门控，静止画面不再无条件周期调用 VLM。
+            if self._schedule_unchanged(rt, frame, now):
+                self._update_status(
+                    state=PipelineState.IDLE, rule=rule.id,
+                    message=f"定时巡检 {rule.idle_interval_s:.0f}s/帧，画面无变化，跳过本轮 VLM 判定",
+                )
+                return
             rt.window = [FrameItem(ts, frame, detections)]
             rt.trigger_ts = ts
             self._submit_vlm(rt)
@@ -774,23 +882,19 @@ class CameraWorker:
             passed, note = self._face_gate(rt, ts, frame, hits)
             # P3：不确定带 + 跨帧投票在门控外层生效；_face_gate 保持单次判定语义。
             # 组件不可用（D3 退回 P0 纯 VLM）时不参与投票，避免把整条链卡死。
-            voted, vote_note = (True, "") if self.face is None else self._face_vote_step(rt, ts, passed)
+            # 两条路线明确分层（2026-12-17）：
+            #   - face_authoritative=True（现场）：人脸是最终裁决，三档都不调 VLM；
+            #     跨帧投票照样生效（人脸侧的多帧确认，压住远景单帧误判）；
+            #     不确定带由 _face_vote_step 直接拦截，不产生"放行 VLM"的误导日志。
+            #   - face_authoritative=False：不确定带才交 VLM 参考照仲裁（_finish_vlm
+            #     对未命中加冷却，避免同一张脸反复占用全局单并发队列）。
+            voted, vote_note = (True, "") if self.face is None else self._face_vote_step(
+                rt, ts, passed, vlm_arbitration=self._face_vlm_arbitration(rt)
+            )
             if not passed or not voted:
                 self._update_status(
                     state=PipelineState.IDLE, rule=rule.id,
                     message=note if not passed else vote_note,
-                )
-                return
-            # 以人脸为准（face_authoritative）：三档都以人脸模型结论为准，不再调用 VLM。
-            # 不确定带=人脸自己也没判陌生人 → 不告警（保守，留给人工/补库解决）。
-            if (
-                bool(getattr(rule, "face_authoritative", False))
-                and self.face is not None
-                and rt.face_decision == "uncertain"
-            ):
-                self._update_status(
-                    state=PipelineState.IDLE, rule=rule.id,
-                    message="人脸相似度处于不确定带：规则以人脸为准，不告警、不调用 VLM",
                 )
                 return
 
@@ -986,6 +1090,19 @@ class CameraWorker:
         rt.pose_hits = 0
         return True, ""
 
+    def _face_vlm_arbitration(self, rt: RuleRuntime) -> bool:
+        """本轮人脸结论是否还要交 VLM 仲裁（只有非 authoritative 且组件可用时为 True）。
+
+        现场 face_authoritative=True 时这条恒为 False：日志、投票说明、状态文案
+        都不该再出现"放行 VLM / 待确认后才送 VLM"这类与实际流程相反的描述。
+        """
+        rule = rt.rule
+        return (
+            bool(rule.use_face)
+            and self.face is not None
+            and not bool(getattr(rule, "face_authoritative", False))
+        )
+
     def _recognize_face(self, frame: Any, boxes: list[Any], threshold: float) -> Any:
         """调用人脸识别器，并索取 top-2 最接近的家人参考照片（不确定带用）。
 
@@ -1021,6 +1138,7 @@ class CameraWorker:
         rt.face_decision = "skip"
         if self.face is None:
             return True, ""
+        arbitration = self._face_vlm_arbitration(rt)
         # P3：三档分区——明确陌生人区 < ceiling；不确定带 [ceiling, thr)；家人区 >= thr。
         # 现场本人远景 sim=0.30 / 阈值 0.45 / band 0.20 正落在不确定带。
         band = max(0.0, float(getattr(self.settings, "face_unknown_band", 0.0)))
@@ -1062,7 +1180,7 @@ class CameraWorker:
                     "empty_policy": "stranger",
                     "_decision": "stranger",
                 }
-                logger.info("摄像头 %s 规则 %s：识别到人脸但家人库为空，按陌生人处理 → 进入 VLM 判定并告警（face_empty_as_stranger=1）",
+                logger.info("摄像头 %s 规则 %s：识别到人脸但家人库为空，按陌生人处理 → 进入裁决流程（face_empty_as_stranger=1）",
                             self.camera.name, rule.name)
                 return True, ""
             logger.info("摄像头 %s 规则 %s：家人库为空，无法确认身份，跳过（face_empty_as_stranger=0）：%s",
@@ -1087,16 +1205,17 @@ class CameraWorker:
                     "_decision": "stranger",
                 }
                 # 识别到人、判为陌生人 → 这里只是单帧门控判定，还要过跨帧投票关
-                # （_face_vote_step）确认后才真正送 VLM；把每张贴脸比对结果也打到日志。
+                # （_face_vote_step）确认后才最终裁决；把每张贴脸比对结果也打到日志。
                 stranger_detail = "、".join(
                     f"最像家人={p.get('best_name') or '未知'}(sim={float(p.get('similarity', 0.0)):.2f})"
                     for p in strangers
                 )
                 logger.info(
                     "摄像头 %s 规则 %s：人脸门控单帧判为陌生人（共 %d 张脸，%d 张陌生人：%s，阈值 %.2f），"
-                    "待跨帧投票确认后才送 VLM",
+                    "待跨帧投票确认（%s）",
                     self.camera.name, rule.name, len(per_face), len(strangers),
                     stranger_detail, rule.face_threshold,
+                    "确认后送 VLM 复核" if arbitration else "确认后直接告警，不调用 VLM",
                 )
                 return True, ""
             if uncertain:
@@ -1117,9 +1236,9 @@ class CameraWorker:
                 }
                 refs = len(rt.gate_notes["face"].get("reference_photos") or [])
                 logger.info(
-                    "摄像头 %s 规则 %s：人脸相似度处于不确定带 [%.2f, %.2f)，"
-                    "放行 VLM 结合参考照仲裁（%d 张脸：%s；参考照 %d 张）",
+                    "摄像头 %s 规则 %s：人脸相似度处于不确定带 [%.2f, %.2f)，%s（%d 张脸：%s；参考照 %d 张）",
                     self.camera.name, rule.name, ceiling, rule.face_threshold,
+                    "交 VLM 结合参考照仲裁" if arbitration else "以人脸为准不告警、不调用 VLM",
                     len(uncertain), detail, refs,
                 )
                 return True, ""
@@ -1168,9 +1287,10 @@ class CameraWorker:
             }
             refs = len(rt.gate_notes["face"].get("reference_photos") or [])
             logger.info(
-                "摄像头 %s 规则 %s：人脸相似度 %.2f 落在不确定带 [%.2f, %.2f)，"
-                "放行 VLM 结合参考照仲裁（参考照 %d 张）",
-                self.camera.name, rule.name, similarity, ceiling, rule.face_threshold, refs,
+                "摄像头 %s 规则 %s：人脸相似度 %.2f 落在不确定带 [%.2f, %.2f)，%s（参考照 %d 张）",
+                self.camera.name, rule.name, similarity, ceiling, rule.face_threshold,
+                "交 VLM 结合参考照仲裁" if arbitration else "以人脸为准不告警、不调用 VLM",
+                refs,
             )
             return True, ""
         rt.face_decision = "stranger"
@@ -1181,19 +1301,24 @@ class CameraWorker:
         }
         logger.info(
             "摄像头 %s 规则 %s：人脸门控单帧判为陌生人（最像家人 %s，sim=%.2f < 阈值 %.2f），"
-            "待跨帧投票确认后才送 VLM",
+            "待跨帧投票确认（%s）",
             self.camera.name, rule.name, fa.best_name or "未知", similarity, rule.face_threshold,
+            "确认后送 VLM 复核" if arbitration else "确认后直接告警，不调用 VLM",
         )
         return True, ""
 
-    def _face_vote_step(self, rt: RuleRuntime, ts: float, passed: bool) -> tuple[bool, str]:
-        """P3：跨帧投票——只有连续 N 帧都明确判陌生人，才放行 VLM。
+    def _face_vote_step(
+        self, rt: RuleRuntime, ts: float, passed: bool, *, vlm_arbitration: bool = True
+    ) -> tuple[bool, str]:
+        """P3：跨帧投票——只有连续 N 帧都明确判陌生人，才放行最终裁决。
 
         - stranger 票：追加时间戳（窗口外的旧票作废）；
         - known / skip：清空票（家人出现或没检出脸，本轮确认作废）；
-        - uncertain：保持现有票不变；本身不靠投票，直接放行交 VLM 带参考照仲裁
-          （人脸自己拿不准，投票也投不出结论）。
+        - uncertain：保持现有票不变、不靠投票。vlm_arbitration=True 时放行交
+          VLM 带参考照仲裁；False（face_authoritative）时直接拦截，不告警也不调 VLM。
+
         返回 (是否放行, 说明)。face_vote_frames=1 时等价于旧的单帧行为。
+        vlm_arbitration 默认 True 兼容现有调用方（测试桩直接调本方法）。
         """
         need = max(1, int(getattr(self.settings, "face_vote_frames", 1)))
         window = max(0.1, float(getattr(self.settings, "face_vote_window_s", 8.0)))
@@ -1204,6 +1329,12 @@ class CameraWorker:
             rt.face_votes = [t for t in rt.face_votes if ts - t <= window]
             rt.face_votes.append(ts)
         if passed and decision == "uncertain":
+            if not vlm_arbitration:
+                logger.info(
+                    "摄像头 %s 规则 %s：人脸处于不确定带 → 以人脸为准，不告警、不调用 VLM",
+                    self.camera.name, rt.rule.name,
+                )
+                return False, "人脸相似度处于不确定带：规则以人脸为准，不告警、不调用 VLM"
             logger.info(
                 "摄像头 %s 规则 %s：人脸处于不确定带 → 放行 VLM（附参考照仲裁，不走陌生人投票）",
                 self.camera.name, rt.rule.name,
@@ -1213,11 +1344,11 @@ class CameraWorker:
         if not passed or decision != "stranger":
             return False, ""
         if votes < need:
-            # 投票未达标不送 VLM：此前只更新内存状态、日志无任何痕迹，
+            # 投票未达标不做最终裁决：此前只更新内存状态、日志无任何痕迹，
             # 导致"门控判了陌生人却看不到后续"的误诊。留一条 debug 便于追溯。
             logger.debug(
                 "摄像头 %s 规则 %s：人脸门控单帧判为陌生人，但跨帧投票 %d/%d 未达标，"
-                "本帧不送 VLM（窗口 %.1f%s）",
+                "本帧不提交最终裁决（窗口 %.1f%s）",
                 self.camera.name, rt.rule.name, votes, need, window, "s",
             )
             return False, (
@@ -1225,8 +1356,9 @@ class CameraWorker:
                 f"窗口 {window:.1f}s），继续观察"
             )
         logger.info(
-            "摄像头 %s 规则 %s：人脸跨帧确认 %d/%d 帧明确陌生人 → 放行 VLM",
+            "摄像头 %s 规则 %s：人脸跨帧确认 %d/%d 帧明确陌生人 → %s",
             self.camera.name, rt.rule.name, votes, need,
+            "放行 VLM 复核" if vlm_arbitration else "直接告警（不调用 VLM）",
         )
         rt.face_votes.clear()
         # 把投票证据写进门控依据，事后可回看"为什么这轮被放行"
@@ -1257,7 +1389,7 @@ class CameraWorker:
             is_event=True,
             confidence=1.0,
             reason=reason,
-            raw={"mode": "face_authoritative", "face": note, "vlm_called": False},
+            raw={"mode": "face_authoritative", "face": _strip_local_paths(note), "vlm_called": False},
         )
         logger.info(
             "人脸为准直接告警 camera=%s rule=%s: 最像家人=%s sim=%.2f < 确认线 %.2f，"
@@ -1304,8 +1436,8 @@ class CameraWorker:
             frames = _pick_frames(rt.window, rule.vlm_max_frames)
         # 块①：缓存首次帧，瞬态错误重试时复用同一帧窗口，不重走门控、不重发候选。
         rt.retry_frames = frames
-        self._set_rule_state(rt, PipelineState.VLM, f"送 VLM 判定（{len(frames)} 帧）")
-        self._launch_vlm(rt, frames)
+        # 状态文案由 _launch_vlm 按"实际送检帧数"设置（预算裁剪后才是真值）
+        self._launch_vlm(rt, frames, update_status=True)
 
     def _load_reference_photos(
         self, face_note: dict[str, Any], limit: int = 2
@@ -1400,8 +1532,15 @@ class CameraWorker:
         )
         return prompt, [img for img, _ in refs]
 
-    def _launch_vlm(self, rt: RuleRuntime, frames: list[Any]) -> None:
-        """把一批帧提交给 VLM（首次与重试共用）。"""
+    def _launch_vlm(
+        self, rt: RuleRuntime, frames: list[Any], *, update_status: bool = False
+    ) -> None:
+        """把一批帧提交给 VLM（首次与重试共用）。
+
+        提交前按真实客户端的动态上下文预算主动抽帧：把 prompt 长度与参考照
+        都算进去，且保留首尾帧。这样不再出现"选 8 帧 → 客户端裁 7 帧 → 每次
+        WARNING"，也不会让真实 token 略超估算时整次请求被 400 拒掉。
+        """
         rule = rt.rule
         rt.vlm_started_ts = time.monotonic()
         rt.vlm_elapsed_s = 0.0
@@ -1409,6 +1548,26 @@ class CameraWorker:
         rt.vlm_inference_s = 0.0
         # 三档分区：明确陌生人区注入身份结论，不确定带附家人参考照（重试时同一窗口复用）
         prompt, reference_frames = self._vlm_inputs(rt)
+        fn = getattr(self.vlm, "frame_limit", None)
+        limit = 0
+        if callable(fn):
+            try:
+                limit = max(1, int(fn(prompt, len(reference_frames))))
+            except (TypeError, ValueError):
+                try:
+                    limit = max(1, int(fn(prompt=prompt, references=len(reference_frames))))
+                except Exception:  # noqa: BLE001
+                    limit = 0
+        if limit and len(frames) > limit:
+            logger.info(
+                "VLM 提交前按上下文预算抽帧 camera=%s rule=%s: %d -> %d 帧（参考照 %d 张，prompt %d 字）",
+                self.camera.name, rule.id, len(frames), limit,
+                len(reference_frames), len(prompt),
+            )
+            frames = trim_frames(frames, limit)
+        rt.vlm_frames_sent = len(frames)
+        if update_status:
+            self._set_rule_state(rt, PipelineState.VLM, f"送 VLM 判定（{len(frames)} 帧）")
         # C3：全局队列按 severity 定优先级（摔倒/漏水 > 陌生人 > 宠物）。
         # StubVlm/VlmClient 不接受 priority，统一由 _submit_vlm_kwargs 生成安全参数。
         submit_kwargs = dict(
@@ -1527,14 +1686,22 @@ class CameraWorker:
                 f"VLM 原判未命中（{vlm_reason}），明确陌生人区以人脸结论为准，判定为事件"
             )
             raw = dict(verdict.raw or {})
+            # 强制命中后置信度不能留着 VLM 的低分（0.1 之类），否则事件证据里
+            # "确认命中"却写着极低置信度，语义自相矛盾。抬到至少规则阈值，
+            # 同时在 raw.face_override 里保留 VLM 原分供审计。
+            forced_conf = max(float(verdict.confidence or 0.0), float(rule.confidence_threshold))
             raw["face_override"] = {
                 "vlm_is_event": False,
                 "vlm_confidence": verdict.confidence,
                 "vlm_reason": vlm_reason,
                 "face_similarity": sim_val,
                 "stranger_ceiling": ceiling,
+                "confidence_raised_to": forced_conf,
             }
-            verdict = replace(verdict, is_event=True, reason=override_reason, raw=raw)
+            verdict = replace(
+                verdict, is_event=True, confidence=forced_conf,
+                reason=override_reason, raw=raw,
+            )
             rt.gate_notes["_face_vlm_override"] = True
             logger.info(
                 "明确陌生人区 VLM 判未命中，按人脸结论兜底为命中 camera=%s rule=%s："
@@ -1601,12 +1768,33 @@ class CameraWorker:
                 + ("（候选已升级 confirmed）" if rule.candidate_first else ""),
             )
         else:
-            self._clear_cooldown(rt)
-            self._set_rule_state(
-                rt, PipelineState.IDLE,
-                f"判定未命中 conf={verdict.confidence:.2f}，回到巡检（不冷却）"
-                + ("（候选标记 false_positive）" if rule.candidate_first else ""),
+            # 未命中冷却/退避（2026-12-17）："未命中不冷却"会让常驻画面反复叫 VLM。
+            #  - 人脸不确定带由 VLM 仲裁判未命中：同一张脸还在带内时不加冷却会
+            #    每 ~30~60s 重复提交，近似占满全局单并发队列 → 至少按规则冷却退避；
+            #  - 其它 OBJECT 规则：按 CAMWATCH_VLM_MISS_BACKOFF_S 短退避（0=旧行为），
+            #    压住"人持续躺地 / 宠物常驻 / YOLO 误检"造成的调用放大器。
+            uncertain_miss = face_note.get("_decision") == "uncertain"
+            backoff = (
+                float(getattr(self.settings, "vlm_miss_backoff_s", 0.0))
+                if rule.trigger_mode != TriggerMode.SCHEDULE else 0.0
             )
+            if uncertain_miss:
+                backoff = max(backoff, float(rule.cooldown_s))
+            if backoff > 0:
+                self._set_cooldown(rt, backoff, now=now)
+                self._set_rule_state(
+                    rt, PipelineState.COOLDOWN,
+                    f"判定未命中 conf={verdict.confidence:.2f}，退避 {backoff:.0f}s 后再巡检"
+                    + ("（人脸不确定带仲裁未命中）" if uncertain_miss else "")
+                    + ("（候选标记 false_positive）" if rule.candidate_first else ""),
+                )
+            else:
+                self._clear_cooldown(rt)
+                self._set_rule_state(
+                    rt, PipelineState.IDLE,
+                    f"判定未命中 conf={verdict.confidence:.2f}，回到巡检（不冷却）"
+                    + ("（候选标记 false_positive）" if rule.candidate_first else ""),
+                )
 
     def _hard_fail_vlm(self, rt: RuleRuntime, verdict: VlmVerdict) -> None:
         """块①：确定性错误或重试耗尽——判失败并体面收尾，不再重试。
@@ -1763,7 +1951,7 @@ class CameraWorker:
                 "active_interval_s": rule.active_interval_s,
                 "window_s": rule.window_s,
                 "window_frames": len(rt.window),
-                "vlm_frames": min(rule.vlm_max_frames, len(rt.window)),
+                "vlm_frames": rt.vlm_frames_sent or min(rule.vlm_max_frames, len(rt.window)),
                 # D6：按帧来源标记统计，不再用 "ts <= trigger_ts" 猜来源
                 # （那样会把主 ring 的触发帧误算成预取帧，使验收指标假阳性满足）
                 "window_prefetch_frames": sum(1 for it in rt.window if it.source == "prefetch"),
@@ -1779,11 +1967,11 @@ class CameraWorker:
                 # P3：人脸门控与 VLM 结论是否一致
                 "face_vlm_agreement": rt.gate_notes.get("_face_vlm_agreement", ""),
                 # D15：上下文预算裁剪后的实际输入帧数，便于回看"VLM 到底看了几帧"
-                "vlm_frames_used": verdict.frames_used,
+                "vlm_frames_used": verdict.frames_used or rt.vlm_frames_sent,
                 "vlm_frames_dropped": verdict.frames_dropped,
                 "yolo_hits": rt.yolo_hits,
                 # P1：姿态/人脸的初筛依据，便于事后回看"为什么这条被判为事件"
-                "gates": dict(rt.gate_notes),
+                "gates": _strip_local_paths(dict(rt.gate_notes)),
                 # 截图选帧依据：摔倒优先选主环里姿态评分最高且已确认倒地的一帧，
                 # 避免把触发前站立/正在倒下的窗口中间帧当成事件证据。
                 "evidence_frame": evidence_frame,

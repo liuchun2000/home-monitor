@@ -15,7 +15,8 @@
     # 3) 连定义里已删除的规则一起删掉（需 --apply 同时给出）
     .venv/bin/python scripts/sync_rules.py --apply --delete
 
-    # 4) 全字段覆盖（把线上规则重置为出厂定义，会丢掉你在界面调过的阈值/间隔）
+    # 4) 全字段覆盖（把线上规则重置为出厂定义，会丢掉你在界面调过的阈值/间隔；
+    #    但 face_authoritative 等现场运行策略开关不覆盖）
     .venv/bin/python scripts/sync_rules.py --apply --full
 
 策略（对应默认行为，均可在命令行覆盖）：
@@ -50,6 +51,10 @@ from camwatch.rule_specs import DEFAULT_VLM_SCHEMA, PRESET_RULES  # noqa: E402
 
 # 只同步这两项（默认策略）：提示词 + VLM 输出契约。
 SYNC_FIELDS = ("vlm_prompt", "vlm_schema")
+
+# --full 也不覆盖的字段：属于现场运行策略开关，由用户在界面/摄像头 overrides
+# 上决定，不该被"重置为出厂定义"悄悄改掉（现场 stranger.face_authoritative=1）。
+FULL_SYNC_EXCLUDE = frozenset({"face_authoritative"})
 
 
 # --------------------------------------------------------------------------- config
@@ -103,7 +108,15 @@ class ApiClient:
 def backup_db() -> str:
     """在线一致性备份（服务在跑 + WAL 模式，不用直接拷文件）。"""
     env = load_env()
-    db_path = APP_DIR / env.get("CAMWATCH_DB_PATH", "data/camwatch.db")
+    # 实际配置键是 CAMWATCH_DB（见 Settings.db_path）；旧脚本误读 CAMWATCH_DB_PATH，
+    # 导致改过 DB 路径时备份的是默认文件而不是服务真正在用的库。保留旧键兜底。
+    raw = (
+        os.getenv("CAMWATCH_DB")
+        or env.get("CAMWATCH_DB")
+        or env.get("CAMWATCH_DB_PATH")
+        or "data/camwatch.db"
+    )
+    db_path = Path(raw)
     if not db_path.is_absolute():
         db_path = APP_DIR / db_path
     if not db_path.exists():
@@ -137,7 +150,10 @@ def build_plan(online: list[dict[str, Any]], full: bool) -> dict[str, Any]:
             adds.append(target)
             continue
         cur = by_id[rid]
-        fields = list(target.keys()) if full else [f for f in SYNC_FIELDS if f in target]
+        fields = (
+            [k for k in target if k not in FULL_SYNC_EXCLUDE]
+            if full else [f for f in SYNC_FIELDS if f in target]
+        )
         diff = {
             k: {"old": cur.get(k), "new": target[k]}
             for k in fields
