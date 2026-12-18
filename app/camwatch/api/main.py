@@ -20,6 +20,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
 
 from ..config import Settings
+from ..logrotate import SizeTotalRotatingFileHandler
 from .deps import get_state, set_state
 from .routes import router as api_router
 
@@ -34,6 +35,10 @@ def configure_logging(settings: Settings) -> None:
 
     - 终端 StreamHandler 与文件 FileHandler 用同一格式；
     - ``settings.log_file`` 留空则只输出到终端；
+    - 文件日志按大小轮转（rotate）：单文件超过 ``log_max_bytes`` 切分为
+      ``.1/.2/...``，备份数超过 ``log_backup_count`` 或总大小超过
+      ``log_total_max_bytes`` 时删除最老备份；``log_max_bytes<=0`` 关闭轮转，
+      退回普通 FileHandler（行为与旧版一致）；
     - 幂等：同一路径的文件 handler 已挂载时不重复添加（--reload 场景）；
     - 文件日志初始化失败（权限/磁盘）只告警，不阻止应用启动。
     """
@@ -63,7 +68,18 @@ def configure_logging(settings: Settings) -> None:
         return
     try:
         Path(log_file).parent.mkdir(parents=True, exist_ok=True)
-        file_handler = logging.FileHandler(log_file, encoding="utf-8")
+        max_bytes = max(0, int(getattr(settings, "log_max_bytes", 0)))
+        if max_bytes > 0:
+            file_handler = SizeTotalRotatingFileHandler(
+                log_file,
+                maxBytes=max_bytes,
+                backupCount=max(0, int(getattr(settings, "log_backup_count", 0))),
+                total_max_bytes=max(0, int(getattr(settings, "log_total_max_bytes", 0))),
+                encoding="utf-8",
+            )
+        else:
+            # log_max_bytes<=0：不轮转，保持旧版行为（单文件无限增长）。
+            file_handler = logging.FileHandler(log_file, encoding="utf-8")
         file_handler.setFormatter(fmt)
         file_handler.setLevel(level)
         root.addHandler(file_handler)

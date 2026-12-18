@@ -190,6 +190,7 @@ app/
 ├── tests/                test_pipeline（P0）/ test_pose_face（初筛）/ test_prefetch_roi（预取+ROI）/ test_stream_health（拉流重连）/ test_api（HTTP）
 └── camwatch/
     ├── config.py         配置读取（含 P1-3/P1-4 开关）
+    ├── logrotate.py      日志轮转：单文件按大小切分 + 总大小/总数上限清理最老备份
     ├── models.py         空间/摄像头/规则/事件/运行时状态模型
     ├── db.py             SQLite 存储 + 5 类预置规则
     ├── streaming/        VideoStream(OpenCV 拉流/重连)、SyntheticStream(演示)
@@ -211,6 +212,7 @@ CAMWATCH_STUB=1 python tests/test_api.py   # HTTP：CRUD / probe / 启停 / 落�
 python tests/test_mqtt_notify.py          # MQTT：payload / topic / Noop（加 --live 测真实 broker）
 python tests/test_stream_health.py       # 拉流健康：连续失败/灰块/卡帧/寿命到期 -> 自动重连，坏帧不喂模型
 python tests/test_regressions.py         # 缺陷回归：D1/D2/D3-D8/D9-D12（见 ASSESSMENT_2026-12-13 §11）
+python tests/test_log_rotate.py          # 日志 rotate：单文件大小切分 / 备份数上限 / 总大小上限清理
 ```
 
 六个脚本都只用 stub 与临时目录，不需要摄像头、不需要模型权重、不需要 Ollama。
@@ -225,6 +227,7 @@ python tests/test_regressions.py         # 缺陷回归：D1/D2/D3-D8/D9-D12（�
 - **有人但没告警**：先看运行状态里的消息——"未检出人脸""家人库为空""姿态未倒地"都会写在那里，比翻日志快。
 - **姿态模型太慢**：`CAMWATCH_POSE_ENABLED=0` 暂时退回 P0；或换 `yolov8n-pose.pt` + `CAMWATCH_FRAME_WIDTH=480`。
 - **隐私 / 访问控制**：默认只监听 `127.0.0.1`，证据图不再静态挂载，只经 `/api/incidents/{id}/frame` 读取。需要局域网访问时显式设置 `CAMWATCH_HOST`，**并务必设置 `CAMWATCH_API_TOKEN`**（管理页首次会提示输入令牌，全部 `/api` 请求带 `Authorization: Bearer`）。卫生间建议只保留摔倒/漏水规则；VLM 指向本地 Ollama 即可数据不出户。
+- **日志文件太大 / 怕撑爆磁盘**：文件日志默认带 rotate——单文件超过 `CAMWATCH_LOG_MAX_BYTES`（默认 10MB）就切分为 `camwatch.log.1/.2/...`，备份数超过 `CAMWATCH_LOG_BACKUP_COUNT`（默认 5，即最多 6 个文件）或所有日志文件总大小超过 `CAMWATCH_LOG_TOTAL_MAX_BYTES`（默认 50MB）时自动删最老的。`CAMWATCH_LOG_MAX_BYTES=0` 可关闭轮转（退回单文件无限增长）。清理在轮转/启动时执行，始终保留当前 `camwatch.log`。
 - **误删数据**：SQLite 在 `CAMWATCH_DB` 指定的路径，备份该文件即可。
 
 ## REST API 速查

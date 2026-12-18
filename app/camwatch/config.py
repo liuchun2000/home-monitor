@@ -358,6 +358,22 @@ class Settings(BaseModel):
     # 日志文件：非空时除终端外也写入该文件；留空则只打印到终端。
     # 默认 data/camwatch.log，可用 CAMWATCH_LOG_FILE 覆盖（相对路径基于工作目录）。
     log_file: str = Field(default_factory=lambda: os.getenv("CAMWATCH_LOG_FILE", "data/camwatch.log"))
+    # 日志 rotate（轮转）：
+    #   log_max_bytes      单个日志文件超过该字节数就切分为 .1/.2/...；<=0 关闭轮转。
+    #   log_backup_count   最多保留的备份个数（不含当前活动文件）；0=不保留备份。
+    #   log_total_max_bytes 所有日志文件（活动+备份）总大小上限，超过就删除最老备份；
+    #                       <=0 不按总大小清理。轮转/启动时检查，始终保留当前文件。
+    log_max_bytes: int = Field(
+        default_factory=lambda: int(os.getenv("CAMWATCH_LOG_MAX_BYTES", str(10 * 1024 * 1024)))
+    )
+    log_backup_count: int = Field(
+        default_factory=lambda: int(os.getenv("CAMWATCH_LOG_BACKUP_COUNT", "5"))
+    )
+    log_total_max_bytes: int = Field(
+        default_factory=lambda: int(
+            os.getenv("CAMWATCH_LOG_TOTAL_MAX_BYTES", str(50 * 1024 * 1024))
+        )
+    )
 
     def model_post_init(self, __context: Any) -> None:
         """Settings 一构造就固化全局时区，避免 only-load 路径遗漏（测试直接实例化也要生效）。"""
