@@ -31,6 +31,7 @@ from ..rule_specs import (
     stranger_confirmed_prompt, stranger_uncertain_prompt, strip_stranger_misleading,
 )
 from ..vision.detector import Detector
+from ..vision.identity import IdentityDecision, IdentityTracker
 from ..timeutil import mono_to_local_iso
 from ..vision.vlm import VlmAnalyzer, VlmVerdict, classify_vlm_error, trim_frames
 from ..vision.vlm_executor import priority_for_severity
@@ -112,6 +113,21 @@ def _pick_pose_frames(
         if picked is not None:
             chosen.add(picked)
     return [items[i].frame for i in sorted(chosen)]
+
+
+def resolve_track_enabled(camera: Any, settings: Any) -> bool:
+    """跨帧身份跟踪开关的最终取值：单路覆盖优先，全局默认兜底。
+
+    三态与默认不开：
+      - camera.track_enabled is None → 沿用全局（Web UI 默认选项）；
+      - camera.track_enabled is True / False → 本路强制开 / 关，忽略全局。
+    默认不开由两层默认共同保证：Camera.track_enabled 默认 None，
+    且 Settings.track_enabled 默认 False（CAMWATCH_TRACK_ENABLED=0）。
+    例：全局=0、大门=None → 关；全局=0、大门=True → 开；全局=1、客厅=False → 关。
+    这样 ``CAMWATCH_TRACK_ENABLED`` 仍是全局默认值，但可在单路「高级配置」里覆盖。
+    """
+    override = getattr(camera, "track_enabled", None)
+    return bool(getattr(settings, "track_enabled", False) if override is None else override)
 
 
 class RuleRuntime:
@@ -219,6 +235,33 @@ class CameraWorker:
             motion_threshold=max((r.motion_threshold for r in motion_rules), default=0.02),
             motion_hold_s=max((r.motion_hold_s for r in motion_rules), default=8.0),
         )
+        # 阶段1：每摄像头一个身份跟踪器（跨本摄像头规则共享，按 track_id 隔离，绝不跨摄像头）。
+        # track_enabled=0 时构造出来但不会被门控调用，零开销、行为完全等同旧版。
+        self.identity = IdentityTracker(
+            min_px=getattr(settings, "track_anchor_min_px", 96.0),
+            min_det=getattr(settings, "track_anchor_min_det", 0.6),
+            top_k=int(getattr(settings, "track_anchor_top_k", 3)),
+            max_age_s=float(getattr(settings, "track_max_age_s", 3.0)),
+            grace_s=float(getattr(settings, "track_grace_s", 2.0)),
+        )
+        self.track_enabled = resolve_track_enabled(self.camera, settings)
+        # 阶段1：跟踪检测器必须每路独立——ByteTrack 的 persist 状态在模型实例内，
+        # 全局共享会导致 camera 间 track_id 串号。注入的 detector 若自带 track()（如
+        # StubDetector）则复用；否则用相同模型参数另建一个独立实例（仅开启时创建）。
+        self._track_detector: Any = None
+        if self.track_enabled:
+            if detector is not None and hasattr(detector, "track"):
+                self._track_detector = detector
+            else:
+                try:
+                    from ..vision.detector import YoloDetector
+                    self._track_detector = YoloDetector(
+                        settings.yolo_model, settings.yolo_conf, settings.yolo_iou, settings.yolo_device,
+                    )
+                except Exception as exc:  # noqa: BLE001 - 建跟踪实例失败则退回普通 detect()
+                    logger.warning("摄像头 %s 跟踪检测器创建失败，退回 detect(): %s",
+                                   camera.name, exc)
+                    self._track_detector = None
         self._status_lock = threading.Lock()
         # 冷却字段同时被主循环与 API（手动重置）访问，用可重入锁保证组合操作原子性。
         self._cooldown_lock = threading.RLock()
@@ -619,11 +662,21 @@ class CameraWorker:
                     continue
 
                 ts = snapshot.capture_ts
+                # 阶段1：跟踪开启时走独立实例的 track() 拿 track_id；失败回退 detect()。
+                # 每帧 prune 过期锚点（内部是轻量字典扫描，仅 track_enabled 时执行）。
                 try:
-                    detections = self.detector.detect(frame) if self.detector else []
+                    if self.track_enabled and self._track_detector is not None:
+                        detections = self._track_detector.track(frame)
+                        self.identity.prune(ts)
+                    else:
+                        detections = self.detector.detect(frame) if self.detector else []
                 except Exception as exc:  # noqa: BLE001
                     self._update_status(error=f"YOLO 推理失败: {exc}")
-                    detections = []
+                    # 跟踪失败回退普通检测，避免整条链因 track 异常停摆
+                    try:
+                        detections = self.detector.detect(frame) if self.detector else []
+                    except Exception:  # noqa: BLE001
+                        detections = []
                 self.ring.add(ts, frame, detections)
 
                 with self._status_lock:
@@ -1122,6 +1175,109 @@ class CameraWorker:
                 last_exc = exc
         raise last_exc or TypeError("face.recognize 签名不兼容")
 
+    @staticmethod
+    def _assign_face_to_person(face_bbox: Any, hits: list[Any]) -> int:
+        """把一张脸归属到某个 person 检测框：脸框中心落在 person 框内、取面积最小者。
+
+        返回命中的 hits 下标；无命中返回 -1。用于"同框多人一人一锚"，避免身份污染。
+        """
+        try:
+            fx1, fy1, fx2, fy2 = (float(v) for v in face_bbox)
+            cx, cy = (fx1 + fx2) / 2.0, (fy1 + fy2) / 2.0
+        except (TypeError, ValueError):
+            return -1
+        best, best_area = -1, float("inf")
+        for i, d in enumerate(hits):
+            try:
+                x1, y1, x2, y2 = (float(v) for v in getattr(d, "bbox", ()))
+            except (TypeError, ValueError):
+                continue
+            if x1 <= cx <= x2 and y1 <= cy <= y2:
+                area = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+                if area < best_area:
+                    best, best_area = i, area
+        return best
+
+    def _identity_gate(
+        self, rt: RuleRuntime, ts: float, fa: Any, hits: list[Any]
+    ) -> IdentityDecision | None:
+        """阶段1：把逐帧人脸结果喂给轨迹身份跟踪器，返回已确定的身份决策。
+
+        - 关闭开关(track_enabled=0) → None，调用方完全走旧逻辑；
+        - 对每个带 track_id 的 person，用 bbox 归属一张脸，调 identity.observe；
+        - 多张脸时"陌生人优先、家人次之"，任一人已建锚/继承即可给出决策；
+        - 仍在候选期（未达 top_k）或无有效 track_id → None，落回原逐帧门控。
+
+        注意：本方法只做"身份判定"，不改 fa 本身；门控依据(gate_notes)由调用方补写。
+        """
+        if not self.track_enabled or self.face is None:
+            return None
+        per_face = getattr(fa, "per_face", None) or []
+        embeddings = getattr(fa, "embeddings", None) or []
+        cam = self.camera.id
+        # 三档对齐：只有明确区才建锚（家人 sim>=threshold / 陌生人 sim<ceiling）；
+        # 不确定带 [ceiling, threshold) 不喂 identity，落回原逻辑由 VLM/以人脸为准处理。
+        rule = rt.rule
+        thr = float(rule.face_threshold)
+        ceiling = thr - max(0.0, float(getattr(self.settings, "face_unknown_band", 0.0)))
+
+        # 收集每个 person track 的观测结果
+        stranger_dec: IdentityDecision | None = None
+        known_dec: IdentityDecision | None = None
+        saw_track = False
+        for pidx, pf in enumerate(per_face):
+            sim = float(pf.get("similarity", 0.0))
+            known = bool(pf.get("known"))
+            # 不确定带：交给原门控，不建锚、不继承（避免把"本人远景"锁定成陌生人）
+            if not known and sim >= ceiling:
+                continue
+            hit_i = self._assign_face_to_person(pf.get("bbox"), hits)
+            if hit_i < 0:
+                continue
+            d = hits[hit_i]
+            tid = int(getattr(d, "track_id", -1))
+            if tid < 0:
+                continue  # 无 track_id（detect() 路径）不参与身份跟踪
+            saw_track = True
+            # 身份标签：家人取姓名；陌生人用统一展示名
+            label = str(pf.get("best_name") or "") if known else "陌生人"
+            kind = "family" if known else "stranger"
+            emb = embeddings[pidx] if pidx < len(embeddings) else None
+            dec = self.identity.observe(
+                cam, tid, ts=ts, label=label, kind=kind, sim=sim, embedding=emb,
+                face_px=float(pf.get("face_px", 0.0)),
+                det_score=float(pf.get("det_score", 0.0)),
+            )
+            if dec.kind == "stranger" and dec.decided:
+                stranger_dec = stranger_dec or dec
+            elif dec.kind == "known" and dec.decided:
+                known_dec = known_dec or dec
+
+        # 背对/侧脸帧：脸没检出，但若这些 person 已有锚，续命并按锚身份继承
+        if not per_face and hits:
+            for d in hits:
+                tid = int(getattr(d, "track_id", -1))
+                if tid < 0:
+                    continue
+                anchor = self.identity.resolve_anchor(cam, tid)
+                if anchor is not None:
+                    saw_track = True
+                    self.identity.touch(cam, tid, ts)
+                    dec = IdentityDecision(
+                        kind=("known" if anchor.kind == "family" else "stranger"),
+                        label=anchor.label, source="inherit",
+                        reason=f"无脸帧继承轨迹锚点 {anchor.label}", anchor=anchor,
+                    )
+                    if dec.kind == "stranger":
+                        stranger_dec = stranger_dec or dec
+                    else:
+                        known_dec = known_dec or dec
+
+        if not saw_track:
+            return None
+        # 陌生人优先于家人（同框出现陌生人时不能因家人锚而漏报）
+        return stranger_dec or known_dec
+
     def _face_gate(
         self, rt: RuleRuntime, ts: float, frame: Any, hits: list[Any]
     ) -> tuple[bool, str]:
@@ -1157,9 +1313,30 @@ class CameraWorker:
             # YOLO 未检出 person + 人脸 0 张 = 画面无人：默认完全静默，别把日志刷满；
             # YOLO 检出 person 却没有可用脸 = 背对/低头/过远：保留一条诊断 INFO。
             if hits:
+                # 阶段1：无脸帧若命中已建轨迹锚点，直接继承身份（本方案核心收益）。
+                # 家人锚 → 跳过不告警；陌生人锚 → 放行裁决。未建锚则维持原"跳过"行为。
+                id_dec = self._identity_gate(rt, ts, fa, hits)
+                if id_dec is not None and id_dec.decided and id_dec.anchor is not None:
+                    a = id_dec.anchor
+                    rt.face_decision = "stranger" if id_dec.kind == "stranger" else "known"
+                    rt.gate_notes["face"] = {
+                        "inherited": True,
+                        "best_name": a.label,
+                        "similarity": round(a.similarity, 3),
+                        "face_px": round(a.face_px, 1),
+                        "identity": a.as_dict(),
+                        "reason": id_dec.reason,
+                        "_decision": rt.face_decision,
+                    }
+                    logger.info(
+                        "摄像头 %s 规则 %s：无脸帧（背对/低头/过远）继承轨迹锚点 %s(%s) → %s",
+                        self.camera.name, rule.name, a.label, a.kind,
+                        "放行裁决" if rt.face_decision == "stranger" else "不告警",
+                    )
+                    return rt.face_decision == "stranger", ""
                 logger.info(
                     "摄像头 %s 规则 %s：YOLO 检出 person 但未检出可用人脸，"
-                    "跳过人脸比对（背对/低头/过远）：%s",
+                    "跳过人脸比对（背对/低头/过远，无轨迹锚点可继承）：%s",
                     self.camera.name, rule.name, fa.reason,
                 )
                 return False, "检出 person，但未检出人脸，跳过（背对/低头时不误报）"
@@ -1188,6 +1365,34 @@ class CameraWorker:
             return False, f"家人库为空，无法确认身份，跳过：{fa.reason}"
 
         per_face = getattr(fa, "per_face", None) or []
+        # 阶段1：有脸帧先问轨迹身份跟踪器。已建锚/继承到确定身份时直接采用，
+        # 跳过逐帧漂移判定；候选期(None)则落回下面的原三档逻辑继续投票/仲裁。
+        id_dec = self._identity_gate(rt, ts, fa, hits)
+        if id_dec is not None and id_dec.decided and id_dec.anchor is not None:
+            a = id_dec.anchor
+            rt.face_decision = "stranger" if id_dec.kind == "stranger" else "known"
+            pick = {
+                "similarity": round(a.similarity, 3), "face_px": round(a.face_px, 1),
+                "det_score": round(a.det_score, 3), "best_name": a.label,
+            }
+            rt.gate_notes["face"] = {
+                **fa.as_dict(),
+                "threshold": rule.face_threshold,
+                "unknown_band": round(band, 3),
+                "stranger_ceiling": round(ceiling, 3),
+                "inherited": id_dec.source == "inherit",
+                "identity": a.as_dict(),
+                "stranger": pick,
+                "_decision": rt.face_decision,
+            }
+            logger.info(
+                "摄像头 %s 规则 %s：轨迹身份跟踪(%s) → %s(%s, sim=%.2f, hits=%d)%s",
+                self.camera.name, rule.name, id_dec.source, a.label, a.kind,
+                a.similarity, a.hits,
+                "，放行裁决" if rt.face_decision == "stranger" else "，不告警",
+            )
+            return rt.face_decision == "stranger", ""
+
         if per_face:
             unmatched = [p for p in per_face if not p.get("known")]
             strangers = [p for p in unmatched if float(p.get("similarity", 0.0)) < ceiling]

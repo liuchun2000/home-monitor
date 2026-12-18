@@ -75,6 +75,15 @@ class FaceAssessment:
     # 不确定带辅助：与"最像家人的那张脸"相似度最高的 top-K 家人原始照片（含姓名/相似度/路径），
     # 供不确定带把参考照一起送 VLM 做外貌比对；仅在 recognize(reference_top_k>0) 时填充。
     reference_photos: list[dict[str, Any]] = field(default_factory=list)
+    # 阶段1：最像家人那张脸的质量信号，供"高置信帧建锚"用。语义与 similarity/best_name 对齐
+    # （都指同一张 best face）。face_px=短边像素（原帧尺度），det_score=检测置信度，
+    # boosted=是否经过二次放大才达到可比像素。默认值保证既有构造/测试桩不受影响。
+    face_px: float = 0.0
+    det_score: float = 0.0
+    boosted: bool = False
+    # 阶段1：逐脸 embedding（512 维归一化向量），与 per_face 一一对应，供 identity 建锚/EMA。
+    # 不落盘、不进 as_dict（向量太大且含隐私）；仅内存态给门控/身份跟踪用。
+    embeddings: list[Any] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -86,6 +95,13 @@ class FaceAssessment:
             "reason": self.reason,
             "gallery_size": self.gallery_size,
         }
+        # 质量信号仅在有值时落盘，避免给旧证据增加一堆 0 字段
+        if self.face_px or self.det_score or self.boosted:
+            out["quality"] = {
+                "face_px": round(self.face_px, 1),
+                "det_score": round(self.det_score, 3),
+                "boosted": bool(self.boosted),
+            }
         if self.per_face:
             out["per_face"] = self.per_face[:10]
         if self.reference_photos:
@@ -392,6 +408,8 @@ class InsightFaceRecognizer:
 
         # 每张可用脸带一条坐标映射链 [(offset, scale), ...]，按序调用 map_box_scaled
         # 可从"检测所在图"的坐标一路映射回原帧。第一层来自人框 ROI；二次放大再追加一层。
+        # 阶段1：usable 第 4 项为该脸在"检测所在图"上的质量（短边/det_score/是否二次放大），
+        # 供建锚判定；语义与 insightface 实际提 embedding 的那张脸一致。
         base_transforms: list[tuple[tuple[int, int], float]] = []
         if roi_info is not None:
             base_transforms.append((offset, scale))
@@ -403,16 +421,19 @@ class InsightFaceRecognizer:
         def _score(face: Any) -> float:
             return float(getattr(face, "det_score", 1.0))
 
+        def _quality(face: Any, boosted: bool) -> dict[str, Any]:
+            return {"face_px": _side(face), "det_score": _score(face), "boosted": boosted}
+
         # 过滤太小/太模糊的脸，避免远处路人也参与比对。
         # 开启二次增强时，偏小（< trigger_px）的脸不在这一层用，交给下面的紧裁放大重新检测。
         usable: list[tuple[Any, tuple[float, float, float, float],
-                           list[tuple[tuple[int, int], float]]]] = []
+                           list[tuple[tuple[int, int], float]], dict[str, Any]]] = []
         for f in faces:
             if _side(f) >= self.min_face_px and _score(f) >= self.det_threshold:
                 if self.roi_face_boost and _side(f) < self.roi_face_boost_trigger_px:
                     continue
                 x1, y1, x2, y2 = (float(v) for v in f.bbox)
-                usable.append((f, (x1, y1, x2, y2), list(base_transforms)))
+                usable.append((f, (x1, y1, x2, y2), list(base_transforms), _quality(f, False)))
 
         # 二次增强：对检出的小脸（含 < min_face_px 被上层丢掉的）紧裁 ROI 再放大检测，
         # 让远处人脸的像素达到 min_face_px。放大只发生在 ROI 内，不改送 VLM 的全幅窗口。
@@ -441,7 +462,8 @@ class InsightFaceRecognizer:
                     boost_after_side = max(boost_after_side, _side(f2))
                     if _side(f2) >= self.min_face_px and _score(f2) >= self.det_threshold:
                         a, b, c, d = (float(v) for v in f2.bbox)
-                        usable.append((f2, (a, b, c, d), [(off2, sc2)] + list(base_transforms)))
+                        usable.append((f2, (a, b, c, d),
+                                       [(off2, sc2)] + list(base_transforms), _quality(f2, True)))
 
         if not usable:
             max_side = max((_side(f) for f in faces), default=0.0)
@@ -473,11 +495,13 @@ class InsightFaceRecognizer:
         # D5：逐张脸比对，per_face 保留每张脸的相似度/最相似家人/是否家人。
         # 聚合字段仍取"最像家人"的那张，保持 FaceAssessment 既有语义。
         per_face: list[dict[str, Any]] = []
+        embeddings: list[Any] = []  # 阶段1：与 per_face 一一对应，供 identity 建锚/EMA
         best_name, best_sim = "", -1.0
         best_emb: Any = None
-        best_bbox, best_transforms = usable[0][1], usable[0][2]
-        for face, bbox, transforms in usable:
+        best_bbox, best_transforms, best_quality = usable[0][1], usable[0][2], usable[0][3]
+        for face, bbox, transforms, quality in usable:
             emb = np.asarray(face.normed_embedding, dtype="float32")
+            embeddings.append(emb)
             face_name, face_sim = "", -1.0
             for name, ref in gallery.items():
                 mean = ref["mean"] if isinstance(ref, dict) else ref
@@ -487,16 +511,23 @@ class InsightFaceRecognizer:
             if face_sim > best_sim:
                 best_name, best_sim = face_name, face_sim
                 best_emb = emb
-                best_bbox, best_transforms = bbox, transforms
+                best_bbox, best_transforms, best_quality = bbox, transforms, quality
             mapped = _map_bbox(bbox, transforms)
             per_face.append({
                 "similarity": round(max(0.0, face_sim), 3),
                 "best_name": face_name,
                 "known": bool(gallery) and face_sim >= thr,
                 "bbox": [round(float(v), 1) for v in mapped],
+                # 阶段1：逐脸质量（检测图尺度），供门控"逐脸建锚"用
+                "face_px": round(float(quality["face_px"]), 1),
+                "det_score": round(float(quality["det_score"]), 3),
+                "boosted": bool(quality["boosted"]),
             })
 
         best_bbox = _map_bbox(best_bbox, best_transforms)
+        # 聚合质量：face_px 取 best face 映射回原帧后的短边（与证据图/基线同一尺度），
+        # det_score / boosted 取实际提 embedding 那张脸（best_quality）的检测信号。
+        best_face_px = min(best_bbox[2] - best_bbox[0], best_bbox[3] - best_bbox[1])
 
         if not gallery:
             return FaceAssessment(
@@ -508,6 +539,10 @@ class InsightFaceRecognizer:
                 roi=roi_info,
                 per_face=per_face,
                 gallery_size=0,
+                face_px=best_face_px,
+                det_score=float(best_quality["det_score"]),
+                boosted=bool(best_quality["boosted"]),
+                embeddings=embeddings,
             )
 
         # 不确定带辅助：用"最像家人的那张脸"的向量，与家人库逐张原始 photo 向量比对，
@@ -547,6 +582,10 @@ class InsightFaceRecognizer:
             per_face=per_face,
             reference_photos=reference_photos,
             gallery_size=len(gallery),
+            face_px=best_face_px,
+            det_score=float(best_quality["det_score"]),
+            boosted=bool(best_quality["boosted"]),
+            embeddings=embeddings,
         )
 
 
@@ -596,6 +635,8 @@ class StubFaceRecognizer:
             raw_refs = data.get("reference_photos") or []
             refs = [dict(r) for r in raw_refs[:reference_top_k]]
         known = bool(gallery_size) and sim >= thr
+        # 阶段1：脚本可选 face_px/det_score/boosted，透传给聚合层供建锚测试用；
+        # 默认值 0/0/False 与旧脚本完全一致（既有测试不受影响）。
         return FaceAssessment(
             known=known,
             unknown=bool(gallery_size) and faces > 0 and any(not p["known"] for p in per_face),
@@ -606,6 +647,10 @@ class StubFaceRecognizer:
             per_face=per_face,
             reference_photos=refs,
             gallery_size=gallery_size,
+            face_px=float(data.get("face_px", 0.0) or 0.0),
+            det_score=float(data.get("det_score", 0.0) or 0.0),
+            boosted=bool(data.get("boosted", False)),
+            embeddings=list(data.get("embeddings") or []),
         )
 
 

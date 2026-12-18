@@ -16,11 +16,21 @@ class Detection:
     class_name: str
     confidence: float
     bbox: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)  # x1,y1,x2,y2
+    # 阶段1：ByteTrack 分配的轨迹 id；-1 表示未跟踪（旧 detect() 路径或不参与跟踪的类别）。
+    # 默认 -1 保证既有 Detection(name, conf, bbox) 三参构造完全兼容。
+    track_id: int = -1
 
 
 @runtime_checkable
 class Detector(Protocol):
     def detect(self, frame: Any) -> list[Detection]:
+        ...
+
+
+class TrackableDetector(Protocol):
+    """可选协议：支持跨帧跟踪的检测器（如 YoloDetector.track）。"""
+
+    def track(self, frame: Any, *, persist: bool = True) -> list[Detection]:
         ...
 
 
@@ -63,10 +73,12 @@ class YoloDetector:
                     pass
             return self._model
 
-    def detect(self, frame: Any) -> list[Detection]:
-        model = self._ensure_model()
-        with self._lock:
-            results = model(frame, conf=self.conf, iou=self.iou, verbose=False)
+    def _parse_results(self, results: Any, *, with_track_id: bool) -> list[Detection]:
+        """解析 ultralytics results；with_track_id 时读取 box.track_id（阶段1）。
+
+        与 detect() 共用同一套坐标/类别解析，避免两条路径漂移。track_id 读取失败
+        （老版本 ultralytics、非跟踪结果）时回退 -1，不抛异常。
+        """
         if not results:
             return []
         result = results[0]
@@ -83,8 +95,44 @@ class YoloDetector:
             except Exception:  # noqa: BLE001
                 continue
             name = names.get(cls_id, str(cls_id))
-            out.append(Detection(name, conf, xyxy))  # type: ignore[arg-type]
+            tid = -1
+            if with_track_id:
+                try:
+                    raw_tid = getattr(box, "track_id", None)
+                    if raw_tid is not None:
+                        tid = int(raw_tid.item() if hasattr(raw_tid, "item") else raw_tid)
+                except Exception:  # noqa: BLE001
+                    tid = -1
+            out.append(Detection(name, conf, xyxy, tid))  # type: ignore[arg-type]
         return out
+
+    def detect(self, frame: Any) -> list[Detection]:
+        model = self._ensure_model()
+        with self._lock:
+            results = model(frame, conf=self.conf, iou=self.iou, verbose=False)
+        return self._parse_results(results, with_track_id=False)
+
+    def track(
+        self, frame: Any, *, persist: bool = True, tracker: str = "bytetrack.yaml"
+    ) -> list[Detection]:
+        """ByteTrack 跟踪：返回带 track_id 的检测框（阶段1）。
+
+        - persist=True 跨帧保持 ID；tracker 默认用 ultralytics 内置 bytetrack.yaml。
+        - ByteTrack 是跟踪算法而非独立模型，不增加模型加载；但要求连续高频调用
+          （见方案 §2.4），5s 一帧的巡检节奏会让轨迹必断。调用方决定是否启用。
+        - 失败时抛 RuntimeError，由调用方按 CAMWATCH_TRACK_ENABLED 决定是否回退 detect()。
+        """
+        model = self._ensure_model()
+        with self._lock:
+            results = model.track(
+                frame,
+                conf=self.conf,
+                iou=self.iou,
+                persist=persist,
+                tracker=tracker,
+                verbose=False,
+            )
+        return self._parse_results(results, with_track_id=True)
 
     def has_class(self, frame: Any, classes: list[str], min_confidence: float = 0.35) -> list[Detection]:
         """返回命中的关联物（class 名在 classes 且置信度达标）。无命中返回空列表。"""
@@ -117,3 +165,7 @@ class StubDetector:
         if isinstance(item[0], str):
             return [Detection(str(c), 0.9) for c in item]  # type: ignore[union-attr]
         return list(item)  # type: ignore[arg-type]
+
+    def track(self, frame: Any, *, persist: bool = True, tracker: str = "bytetrack.yaml") -> list[Detection]:
+        """测试桩：与 detect() 同脚本返回；脚本里带 track_id 的 Detection 原样透传。"""
+        return self.detect(frame)

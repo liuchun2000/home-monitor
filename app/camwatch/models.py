@@ -283,6 +283,15 @@ class CameraBase(_TimeLocalized):
     stream_max_age_s: float = Field(
         default=STREAM_MAX_AGE_DEFAULT_S, ge=STREAM_MAX_AGE_MIN_S, le=STREAM_MAX_AGE_MAX_S
     )
+    # 阶段1：跨帧身份跟踪开关的按摄像头覆盖（三态）。
+    #   None  = 沿用全局 settings.track_enabled（Web UI 默认选项）；
+    #   True  = 本路强制开启，忽略全局；
+    #   False = 本路强制关闭，忽略全局。
+    # 默认不开由两层默认共同保证：本字段默认 None + 全局 Settings.track_enabled 默认 0。
+    # 因此新增/未配置的摄像头不会建锚、不走 ByteTrack，行为与改造前逐帧判定一致；
+    # 只有显式把本字段设为 True，或全局开启且本字段为 None 时才会启用。
+    # 配置入口在 Web UI 摄像头编辑弹窗的「高级配置」（默认收起）。
+    track_enabled: bool | None = None
     rules: list[CameraRule] = Field(default_factory=list)
 
 

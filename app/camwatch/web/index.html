@@ -224,6 +224,21 @@
   <div class="box">
     <h3 id="cameraModalTitle">编辑摄像头</h3>
     <div class="formgrid" id="cameraForm"></div>
+    <details class="adv-group">
+      <summary>高级配置 <span class="muted">跨帧身份跟踪等（需 IT / 大模型知识，点击展开）</span></summary>
+      <div class="formgrid">
+        <!-- 跨帧身份跟踪（三态，默认不开）：''=沿用全局(None)，'1'=强制开，'0'=强制关。
+             默认选 '' 且全局 CAMWATCH_TRACK_ENABLED 默认 0，所以未配置时不开；
+             只有显式选强制开，或全局开启且本路沿用全局时才启用。 -->
+        <div class="field"><label>跨帧身份跟踪 <span class="muted" style="font-weight:400"> · 默认沿用全局</span></label>
+          <select id="ceTrack">
+            <option value="">沿用全局（CAMWATCH_TRACK_ENABLED，默认关）</option>
+            <option value="1">本路强制开启</option>
+            <option value="0">本路强制关闭</option>
+          </select>
+        </div>
+      </div>
+    </details>
     <div class="adv">事件规则绑定：勾选即绑定到该摄像头，取消勾选则解除绑定（保留该摄像头已有的参数覆盖）。改完保存即热更新管道。</div>
     <div id="cameraRuleList" class="row" style="gap:14px"></div>
     <div class="row" style="margin-top:16px;justify-content:flex-end">
@@ -553,7 +568,9 @@ async function createCamera() {
     pull_url: $('camUrl').value.trim(),
     ingest_path: $('camIngest').value.trim(),
     stream_max_age_s: parseMaxAge($('camMaxAge').value),
-    enabled: true, rules,
+    // 新增默认 None=沿用全局；全局 CAMWATCH_TRACK_ENABLED 默认 0，因此默认不开。
+    // 需要时再到编辑弹窗的「高级配置」里改为强制开/关。
+    enabled: true, track_enabled: null, rules,
   };
   try {
     await api('/api/cameras', { method: 'POST', body: JSON.stringify(payload) });
@@ -580,11 +597,20 @@ function editCam(id) {
     <div class="field"><label>推流路径 ingest_path</label><input id="ceIngest" value="${esc(c.ingest_path || '')}" placeholder="cam_front_door（mediamtx 用）" /></div>
     <div class="field"><label>连接最大寿命（秒）<span class="muted" style="font-weight:400"> · 0=不周期重建</span></label><input id="ceMaxAge" type="number" min="0" max="86400" step="1" value="${esc(String(c.stream_max_age_s ?? 180))}" title="每路独立配置；到期在巡检期重建连接以清除累积解码错误。0=一直沿用同一条连接，不按寿命主动重建。" /></div>
     <div class="field"><label>启用状态</label><label class="chk"><input id="ceEnabled" type="checkbox" ${c.enabled ? 'checked' : ''}/> 启用该摄像头</label></div>`;
+  /* 高级配置：三态还原。null=沿用全局；true=强制开；false=强制关。 */
+  $('ceTrack').value = c.track_enabled === true ? '1' : (c.track_enabled === false ? '0' : '');
   const bound = Object.fromEntries((c.rules || []).map(r => [r.rule_id, r]));
   $('cameraRuleList').innerHTML = S.rules.length
     ? S.rules.map(r => `<label class="chk"><input type="checkbox" data-rule="${r.id}" ${bound[r.id] ? 'checked' : ''}/> ${esc(r.name)}</label>`).join('')
     : '<span class="muted">暂无规则，请先到「事件规则」页创建</span>';
   $('cameraModal').classList.add('on');
+}
+
+/* 三态下拉 → None/true/false：
+   ''=沿用全局(None，默认项) | '1'=强制开 | '0'=强制关。
+   默认项配合全局 CAMWATCH_TRACK_ENABLED=0，保证未配置时不开。 */
+function parseTrackEnabled(v) {
+  return v === '1' ? true : (v === '0' ? false : null);
 }
 
 function closeCameraModal() { $('cameraModal').classList.remove('on'); S.editingCamera = null; }
@@ -608,6 +634,7 @@ async function saveCamera() {
     ingest_path: $('ceIngest').value.trim(),
     stream_max_age_s: parseMaxAge($('ceMaxAge').value),
     enabled: $('ceEnabled').checked,
+    track_enabled: parseTrackEnabled($('ceTrack').value),
     rules,
   };
   try {

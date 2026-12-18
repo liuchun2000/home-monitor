@@ -11,6 +11,7 @@ tzdata==2024.2               # zoneinfo 时区数据兜底（精简 Linux 镜像
 opencv-python-headless==4.10.0.84  # 拉流/取帧/JPEG 编码，headless 版无 GUI 依赖，适合服务器
 numpy==1.26.4                # 帧数组运算（opencv 与 ultralytics 的公共依赖）
 ultralytics==8.3.70          # YOLO  detector（会额外拉 torch / torchvision，见 README）
+lapx==0.13.1                 # ByteTrack 跟踪依赖（CAMWATCH_TRACK_ENABLED=1 时用 model.track()）；提供 import lap 的 drop-in 替换，预编译 wheel 免源码编译。勿与 lap 同时安装
 
 # --- VLM 客户端 ---
 httpx==0.28.1                # 调用 OpenAI 兼容 /chat/completions

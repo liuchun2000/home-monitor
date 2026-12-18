@@ -119,6 +119,36 @@ class Settings(BaseModel):
         default_factory=lambda: os.getenv("CAMWATCH_FACE_NO_FACE_LOG", "0") == "1"
     )
 
+    # 阶段1：锚点式跨帧身份跟踪（方案 PERSON_RECOGNITION_PLAN）。
+    # 默认 0=完全关闭，行为与逐帧判定一致（一键回退）；开启后由 identity.IdentityTracker
+    # 按 (camera_id, track_id) 建锚/继承，低质量帧不再各自误判。需要 detector 走 track()
+    # 拿到 track_id；高频跟踪建议复用 prefetch 节拍（见方案 §2.4）。
+    # 单路可在 Camera.track_enabled 覆盖：None=沿用本全局值，True/False=强制开/关。
+    # 未配置单路覆盖时沿用本默认值，因此系统默认不开。
+    track_enabled: bool = Field(
+        default_factory=lambda: os.getenv("CAMWATCH_TRACK_ENABLED", "0") == "1"
+    )
+    # 建锚质量门槛：人脸短边 >= min_px 且 det_score >= min_det 才算高质量帧。
+    # 基线实测（face_baseline_report）现场证据帧人脸仅 21~30px，故默认 96px 意味着
+    # 远景单帧无法建锚，必须靠走近的清晰帧——这正是方案要的行为，现场可再标定。
+    track_anchor_min_px: float = Field(
+        default_factory=lambda: float(os.getenv("CAMWATCH_TRACK_ANCHOR_MIN_PX", "96"))
+    )
+    track_anchor_min_det: float = Field(
+        default_factory=lambda: float(os.getenv("CAMWATCH_TRACK_ANCHOR_MIN_DET", "0.6"))
+    )
+    # 连续 top_k 个高质量帧给出一致身份才建锚（防首帧误锁）。
+    track_anchor_top_k: int = Field(
+        default_factory=lambda: int(os.getenv("CAMWATCH_TRACK_ANCHOR_TOPK", "3"))
+    )
+    # 轨迹多久未见则归档（秒）；宽限期内锚点保留用于扛短时遮挡。
+    track_max_age_s: float = Field(
+        default_factory=lambda: float(os.getenv("CAMWATCH_TRACK_MAX_AGE_S", "3.0"))
+    )
+    track_grace_s: float = Field(
+        default_factory=lambda: float(os.getenv("CAMWATCH_TRACK_GRACE_S", "2.0"))
+    )
+
     # VLM (OpenAI 兼容)
     # 调试开关：默认不跳过 VLM；设为 0 时保留采样和 P1 门控，仅跳过 VLM 与事件判定。
     vlm_enabled: bool = Field(default_factory=lambda: os.getenv("CAMWATCH_VLM_ENABLED", "1") == "1")
