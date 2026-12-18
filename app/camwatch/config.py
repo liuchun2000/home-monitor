@@ -213,6 +213,19 @@ class Settings(BaseModel):
         default_factory=lambda: float(os.getenv("CAMWATCH_VLM_MISS_BACKOFF_S", "0"))
     )
 
+    # VLM 失败降级到姿态判定（仅 use_pose 的规则，当前=摔倒）：
+    # 默认关闭，保持"VLM 不可用则不出事件"的保守行为。开启后：确定性错误
+    # （403/401/404/契约不匹配/解析失败）立即降级、瞬态错误重试耗尽才降级，
+    # 用姿态门控快照直接发一条带 POSE_FALLBACK 标记的摔倒告警，不等 VLM。
+    vlm_fallback_to_pose: bool = Field(
+        default_factory=lambda: os.getenv("CAMWATCH_VLM_FALLBACK_TO_POSE", "0") == "1"
+    )
+    # 降级态下探测 VLM 是否恢复的间隔（秒）：全局节流，多个规则/摄像头共享一个节拍，
+    # 避免 VLM 持续不可用时被 N 个规则各探一次放大调用量。探测成功即清降级标志。
+    vlm_probe_interval_s: float = Field(
+        default_factory=lambda: float(os.getenv("CAMWATCH_VLM_PROBE_INTERVAL_S", "30"))
+    )
+
     # 冷却持久化开关：默认关闭。无论开关，命中冷却都会写入 SQLite（记录完整）；
     # 本开关只决定"启动时是否使用库里的冷却记录"，不影响写入。
     #   0（默认）：worker 重建（配置热更新）时按 rule_id 内存迁移冷却；进程重启不使用库记录。

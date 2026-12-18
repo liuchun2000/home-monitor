@@ -169,6 +169,12 @@ class RuleRuntime:
         # 块①：重试对同一帧窗口重提交，不重走门控/不重发候选。
         self.retry_frames: list[Any] = []      # 首次送 VLM 的帧，重试复用
         self.retry_pending: bool = False       # 冷却到期后是否要重试同一帧窗口
+        # VLM 失败降级（仅 use_pose）：本规则是否处于"以姿态判定代替 VLM"状态。
+        # per-rule 存在，全局 degraded 只是前端展示标志，不能拿它做降级判定。
+        self.vlm_degraded: bool = False
+        self.probe_pending: bool = False    # 冷却到期后是否要探测 VLM 是否恢复
+        self.probe_inflight: bool = False   # 当前在途的 VLM 调用是不是一次降级探测
+        self.fallback_incident_id: str = "" # 降级告警事件 id，探测成功后复核它而非重复告警
 
 
 class CameraWorker:
@@ -265,6 +271,10 @@ class CameraWorker:
         self._status_lock = threading.Lock()
         # 冷却字段同时被主循环与 API（手动重置）访问，用可重入锁保证组合操作原子性。
         self._cooldown_lock = threading.RLock()
+        # VLM 降级探测的全局节流：一个摄像头下多个规则共享一个探测节拍，
+        # 避免 VLM 持续不可用时 N 个规则各探一次把失败调用放大 N 倍。
+        self._last_probe_ts = 0.0
+        self._probe_lock = threading.Lock()
         self._status = CameraStatus(
             camera_id=camera.id,
             camera_name=camera.name,
@@ -843,7 +853,10 @@ class CameraWorker:
 
         if rt.state == PipelineState.COOLDOWN:
             if now >= rt.cooldown_until:
-                if rt.retry_pending and rt.retry_frames:
+                if rt.probe_pending and rt.vlm_degraded:
+                    # 降级态恢复探测：全局节流，避免多规则同时把失败的 VLM 调用放大 N 倍。
+                    self._start_probe(rt, now)
+                elif rt.retry_pending and rt.retry_frames:
                     # 块①：瞬态错误重试——复用同一帧窗口，不重走门控、不重发候选。
                     rt.retry_pending = False
                     self._set_rule_state(rt, PipelineState.VLM, "瞬态失败后重试同一帧窗口")
@@ -1828,6 +1841,11 @@ class CameraWorker:
         """
         rule = rt.rule
         now = time.monotonic()
+        # 降级态的恢复探测：结果只用于判断 VLM 是否恢复，不走命中/候选/冷却逻辑。
+        if rt.probe_inflight:
+            rt.probe_inflight = False
+            self._finish_probe(rt, verdict)
+            return
         if verdict.error:
             rt.vlm_errors += 1
             retry_s = float(self.settings.vlm_error_retry_s)
@@ -2004,8 +2022,9 @@ class CameraWorker:
     def _hard_fail_vlm(self, rt: RuleRuntime, verdict: VlmVerdict) -> None:
         """块①：确定性错误或重试耗尽——判失败并体面收尾，不再重试。
 
-        - 候选事件（若已发）标记 failed，杜绝 pending 永久悬挂；
-        - 清掉重试状态，回巡检；下一次事件仍可正常触发（不永久静默）。
+        若开启 VLM 失败降级且本规则有姿态兜底能力，则进入降级态：用姿态门控
+        快照直接发一条摔倒告警，并排一次探测等 VLM 恢复；否则维持旧行为
+        （候选标 failed、清重试、回巡检）。
         """
         rule = rt.rule
         now = time.monotonic()
@@ -2013,6 +2032,18 @@ class CameraWorker:
         rt.retry_frames = []
         with self._status_lock:
             self._status.vlm_hard_failures += 1
+
+        # VLM 失败降级：仅 use_pose 规则 + 开关开 + 有姿态门控快照。
+        # 到这个函数即"确定性错误或瞬态重试耗尽"，两类都该降级。
+        if (
+            bool(getattr(self.settings, "vlm_fallback_to_pose", False))
+            and rule.use_pose
+            and self.pose is not None
+            and rt.gate_notes.get("pose")
+        ):
+            self._enter_fallback(rt, verdict, now)
+            return
+
         # 候选先行时：已发的候选无法被复核，标记 failed（通知不撤回，但库里如实记录）。
         if rt.candidate_incident_id:
             self.db.update_incident_review(
@@ -2025,6 +2056,140 @@ class CameraWorker:
         self._set_rule_state(
             rt, PipelineState.IDLE,
             f"VLM 失败且不可重试（{verdict.error_class or 'unknown'}）：{verdict.error[:80]}，回巡检",
+        )
+
+    def _enter_fallback(self, rt: RuleRuntime, verdict: VlmVerdict, now: float) -> None:
+        """进入姿态降级态：发一条降级告警，并安排一次 VLM 恢复探测。"""
+        rule = rt.rule
+        first_time = not rt.vlm_degraded
+        rt.vlm_degraded = True
+        pose_note = dict(rt.gate_notes.get("pose") or {})
+        if first_time:
+            with self._status_lock:
+                self._status.pose_fallback_events += 1
+                self._status.pose_fallback_active = any(
+                    r.vlm_degraded for r in self.runtimes.values()
+                )
+            self._emit_pose_fallback(rt, verdict, pose_note)
+
+        # 探测帧：优先复用本轮缓存窗口，至少留一帧，保证探测能真正调用 VLM。
+        rt.probe_frames = list(rt.window[-2:]) if rt.window else []
+        rt.probe_pending = True
+        interval = max(1.0, float(getattr(self.settings, "vlm_probe_interval_s", 30.0)))
+        self._set_cooldown(rt, interval, now=now, persist=False)
+        self._set_rule_state(
+            rt, PipelineState.COOLDOWN,
+            f"VLM 不可用（{verdict.error_class or 'unknown'}），摔倒已降级为姿态判定"
+            f"（score={pose_note.get('score')}）；{interval:.0f}s 后探测 VLM 是否恢复",
+        )
+        logger.warning(
+            "摔倒降级为姿态判定 camera=%s rule=%s: score=%s，躯干=%s°，持续=%ss，"
+            "VLM 错误=[%s] %s，%ss 后探测恢复",
+            self.camera.name, rule.name, pose_note.get("score"), pose_note.get("angle_deg"),
+            pose_note.get("held_s"), verdict.error_class or "unknown", verdict.error[:100], interval,
+        )
+
+    def _emit_pose_fallback(
+        self, rt: RuleRuntime, verdict: VlmVerdict, pose_note: dict[str, Any]
+    ) -> None:
+        """用姿态门控快照发一条带 fallback 标记的摔倒告警，处理 candidate 三场景。
+
+        - candidate_first=False（摔倒默认）：直接发一条正式告警；
+        - candidate_first=True + 已发候选：候选改标 POSE_FALLBACK，
+          其中 coarse_only（未告警）补发正式告警、pending（已告警）不重复通知。
+        """
+        rule = rt.rule
+        raw = {
+            "pose_fallback": True,
+            "vlm_error": verdict.error,
+            "vlm_error_class": verdict.error_class,
+            "pose": pose_note,
+        }
+        angle = pose_note.get("angle_deg")
+        angle_text = "N/A" if angle is None else f"{float(angle):.0f}"
+        reason = (
+            f"VLM 不可用（{verdict.error_class or 'unknown'}），以姿态几何判定摔倒："
+            f"score={pose_note.get('score')}，躯干={angle_text}°，"
+            f"髋高={pose_note.get('hip_rel')}，持续={pose_note.get('held_s')}s；请人工复核"
+        )
+        fb_verdict = VlmVerdict(
+            is_event=True,
+            confidence=float(pose_note.get("score", 0.0)),
+            reason=reason,
+            raw=raw,
+        )
+        title = f"[姿态降级] {rule.name}：{reason}"
+        if rule.candidate_first and rt.candidate_incident_id:
+            self.db.update_incident_review(
+                rt.candidate_incident_id, ReviewStatus.POSE_FALLBACK.value,
+                verdict={"pose_fallback": True, "vlm_error": verdict.error},
+            )
+            # coarse_only 候选当初没告警，降级是正式判定，必须补发；pending 已告警不重复。
+            if rt.candidate_is_cached:
+                self._emit(rt, fb_verdict, rule.id, rule.severity, title, notify=True)
+            rt.candidate_incident_id = ""
+            rt.candidate_is_cached = False
+        else:
+            self._emit(rt, fb_verdict, rule.id, rule.severity, title, notify=True)
+        with self._status_lock:
+            self._status.reviews_done += 1
+
+    def _probe_due(self, now: float, interval: float) -> tuple[bool, float]:
+        """全局探测节流：同一摄像头下多个规则共享一个探测节拍，避免 N 倍放大。
+
+        返回 (是否可以探测, 还需等待秒数)。通过时立即占用时戳，保证同刻只有一个规则通过。
+        """
+        with self._probe_lock:
+            elapsed = now - self._last_probe_ts
+            if elapsed + 1e-9 >= interval:
+                self._last_probe_ts = now
+                return True, 0.0
+            return False, max(0.0, interval - elapsed)
+
+    def _start_probe(self, rt: RuleRuntime, now: float) -> None:
+        """发起一次降级恢复探测：复用缓存帧调一次 VLM，结果走 _finish_vlm 的探测分支。"""
+        rule = rt.rule
+        interval = max(1.0, float(getattr(self.settings, "vlm_probe_interval_s", 30.0)))
+        allowed, _ = self._probe_due(now, interval)
+        if not allowed:
+            # 本轮让给别的规则，短顺延后重试，不占用 VLM 调用。
+            self._set_cooldown(rt, 0.5, now=now, persist=False)
+            return
+        rt.probe_pending = False
+        rt.probe_inflight = True
+        with self._status_lock:
+            self._status.vlm_probes += 1
+        self._set_rule_state(rt, PipelineState.VLM, "降级态：探测 VLM 是否恢复")
+        frames = list(rt.probe_frames or rt.retry_frames or rt.window[-2:])
+        self._launch_vlm(rt, frames)
+
+    def _finish_probe(self, rt: RuleRuntime, verdict: VlmVerdict) -> None:
+        """探测结果处理：成功则退出降级、下一次事件回到 VLM 原路径；失败保持降级。"""
+        rule = rt.rule
+        now = time.monotonic()
+        if verdict.ok:
+            logger.info(
+                "VLM 恢复（探测成功），退出姿态降级 camera=%s rule=%s: reason=%s",
+                self.camera.name, rule.name, verdict.reason or "(空)",
+            )
+            rt.vlm_degraded = False
+            rt.probe_frames = []
+            with self._status_lock:
+                self._status.pose_fallback_active = any(
+                    r.vlm_degraded for r in self.runtimes.values()
+                )
+            self._clear_cooldown(rt)
+            self._set_rule_state(rt, PipelineState.IDLE, "VLM 已恢复，回到正常复核路径")
+            return
+        # 探测失败：保持降级，安静地再约一次，不重复发降级告警。
+        rt.probe_pending = True
+        interval = max(1.0, float(getattr(self.settings, "vlm_probe_interval_s", 30.0)))
+        self._set_cooldown(rt, interval, now=now, persist=False)
+        self._update_status(error=f"降级探测仍失败: {verdict.error}", vlm_failure=True)
+        self._set_rule_state(
+            rt, PipelineState.COOLDOWN,
+            f"VLM 仍不可用（{verdict.error_class or 'unknown'}），保持姿态降级；"
+            f"{interval:.0f}s 后重试探测",
         )
 
     def _reconcile_candidate(self, rt: RuleRuntime, verdict: VlmVerdict) -> bool:

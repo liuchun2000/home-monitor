@@ -84,6 +84,7 @@ class ReviewStatus(str, Enum):
     COARSE_ONLY = "coarse_only"      # 粗判本地记录、不告警，待 VLM 复核后才决定是否升级
     FAILED = "failed"                # VLM 确定性失败/重试耗尽，未能复核
     SUPERSEDED = "superseded"        # 被新一轮候选取代（竞态修复：旧候选不再悬挂）
+    POSE_FALLBACK = "pose_fallback"  # VLM 不可用，摔倒退化为姿态几何判定（告警照发，人工复核）
 
 
 # 运动检测边界
@@ -350,6 +351,9 @@ class CameraStatus(BaseModel):
     false_positives: int = 0   # C2：复核判定为误报的候选事件数
     vlm_retries: int = 0       # 块①：瞬态错误的有限重试次数
     vlm_hard_failures: int = 0 # 块①：确定性错误/重试耗尽，未复核即失败的次数
+    pose_fallback_events: int = 0  # VLM 失败降级为姿态判定的告警次数
+    pose_fallback_active: bool = False  # 是否有规则正处于姿态降级态
+    vlm_probes: int = 0        # 降级态下探测 VLM 是否恢复的次数
     last_sample_ts: float = 0.0
     last_error: str = ""
     # 长跑稳定性观察：连接重建次数/原因/当前连接寿命，便于判断"是不是靠重连在续命"
