@@ -30,6 +30,10 @@ def _load(value: str | None, default: Any) -> Any:
         return default
 
 
+# 综合监控看板最多同时播放的摄像头路数（九宫格）。
+DASHBOARD_MAX_CAMERAS = 9
+
+
 class Database:
     def __init__(self, db_path: str):
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
@@ -82,6 +86,11 @@ class Database:
                     rule_id TEXT NOT NULL,
                     until_wall REAL NOT NULL,
                     PRIMARY KEY (camera_id, rule_id)
+                );
+                CREATE TABLE IF NOT EXISTS dashboard (
+                    camera_id TEXT PRIMARY KEY,
+                    position INTEGER NOT NULL,
+                    added_at TEXT
                 );
                 """
             )
@@ -154,6 +163,9 @@ class Database:
     def delete_camera(self, camera_id: str) -> bool:
         with self._lock, self._conn:
             cur = self._conn.execute("DELETE FROM cameras WHERE id=?", (camera_id,))
+            if cur.rowcount > 0:
+                # 摄像头删除后看板不应留下幽灵条目（下一路会顶上位置）。
+                self._conn.execute("DELETE FROM dashboard WHERE camera_id=?", (camera_id,))
             return cur.rowcount > 0
 
     def set_camera_status(self, camera_id: str, status: str) -> None:
@@ -162,6 +174,35 @@ class Database:
                 "UPDATE cameras SET status=?, updated_at=? WHERE id=?",
                 (status, now_iso(), camera_id),
             )
+
+    # ---------------------------------------------------------------- dashboard
+    def list_dashboard(self) -> list[str]:
+        """综合监控看板的摄像头 id，按展示顺序（position 升序）。"""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT camera_id FROM dashboard ORDER BY position ASC, added_at ASC"
+            ).fetchall()
+        return [r["camera_id"] for r in rows]
+
+    def set_dashboard(self, camera_ids: list[str]) -> list[str]:
+        """整体替换看板：去重保序、截断到上限，返回最终落库的 id 列表。"""
+        seen: set[str] = set()
+        ordered: list[str] = []
+        for cid in camera_ids:
+            if cid in seen:
+                continue
+            seen.add(cid)
+            ordered.append(cid)
+        ordered = ordered[:DASHBOARD_MAX_CAMERAS]
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM dashboard")
+            ts = now_iso()
+            for pos, cid in enumerate(ordered):
+                self._conn.execute(
+                    "INSERT INTO dashboard(camera_id, position, added_at) VALUES (?,?,?)",
+                    (cid, pos, ts),
+                )
+        return ordered
 
     # ---------------------------------------------------------------- rules
     def list_rules(self) -> list[EventRule]:

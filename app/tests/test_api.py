@@ -290,6 +290,38 @@ def main() -> None:
     r = client.delete("/api/faces/person/爸爸")
     assert r.status_code == 400, "演示模式不允许删除家人"
 
+    # --- 综合监控看板：空初始 / 去重保序 / 上限 9 / 删除摄像头与幽灵条目清理
+    assert client.get("/api/dashboard").json() == [], "看板初始应为空"
+    db_cam_ids: list[str] = []
+    for i in range(10):
+        c = client.post("/api/cameras", json={
+            "space_id": space["id"], "name": f"看板{i}",
+            "source_type": "direct", "pull_url": f"rtsp://dash/{i}",
+            "enabled": False, "rules": [],   # 停用且无规则，不启动 worker
+        }).json()
+        db_cam_ids.append(c["id"])
+    # 不存在的摄像头 -> 400
+    assert client.put("/api/dashboard", json={"camera_ids": ["no-such"]}).status_code == 400, "看板应校验摄像头存在"
+    # 去重保序
+    r = client.put("/api/dashboard", json={"camera_ids": [db_cam_ids[0], db_cam_ids[1], db_cam_ids[0]]})
+    assert r.status_code == 200 and r.json() == [db_cam_ids[0], db_cam_ids[1]], "看板应去重保序"
+    assert client.get("/api/dashboard").json() == [db_cam_ids[0], db_cam_ids[1]]
+    # 超过 9 路 -> 400；正好 9 路 -> 200
+    assert client.put("/api/dashboard", json={"camera_ids": db_cam_ids[:10]}).status_code == 400, "看板最多 9 路"
+    r = client.put("/api/dashboard", json={"camera_ids": db_cam_ids[:9]})
+    assert r.status_code == 200 and len(r.json()) == 9, "9 路应放行"
+    # 删除看板上的摄像头 -> 自动从看板移除
+    assert client.delete(f"/api/cameras/{db_cam_ids[0]}").status_code == 200
+    assert db_cam_ids[0] not in client.get("/api/dashboard").json(), "删除摄像头应清理看板引用"
+    # GET 应剔除库里已不存在的幽灵 id 并回写
+    state.db.set_dashboard([db_cam_ids[1], "ghost-id"])
+    assert client.get("/api/dashboard").json() == [db_cam_ids[1]], "GET 应过滤幽灵 id"
+    # 清理本段创建的摄像头，保持后面 cameras==[] 的断言成立
+    for cid in db_cam_ids[1:]:
+        assert client.delete(f"/api/cameras/{cid}").status_code == 200
+    assert client.get("/api/dashboard").json() == [], "摄像头删完后看板应为空"
+    passed.append("综合监控看板：空初始/去重/上限9/删除与幽灵清理")
+
     # --- 更新与删除
     r = client.put(f"/api/rules/fall", json={"confidence_threshold": 0.75})
     assert r.status_code == 200 and r.json()["confidence_threshold"] == 0.75, "规则应可局部更新"

@@ -17,6 +17,7 @@ from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
+from ..db import DASHBOARD_MAX_CAMERAS
 from ..models import (
     Camera,
     CameraBase,
@@ -315,6 +316,42 @@ def reset_cooldown(camera_id: str, rule_id: str) -> dict[str, Any]:
         raise HTTPException(400, "该规则未启用或未绑定到此摄像头")
     result = st.supervisor.reset_cooldown(camera_id, rule_id)
     return {"ok": True, **result}
+
+
+# --------------------------------------------------------------------------- dashboard
+class DashboardIn(BaseModel):
+    """看板上的摄像头 id（按展示顺序）。整体替换语义。"""
+
+    camera_ids: list[str] = Field(default_factory=list)
+
+
+@router.get("/dashboard", response_model=list[str])
+def get_dashboard() -> list[str]:
+    """返回看板摄像头 id 列表。
+
+    摄像头可能已被删除，读取时顺手剔除失效条目并回写，避免前端拿到幽灵 id。
+    """
+    st = get_state()
+    ids = st.db.list_dashboard()
+    existing = {c.id for c in st.db.list_cameras()}
+    valid = [cid for cid in ids if cid in existing]
+    if len(valid) != len(ids):
+        st.db.set_dashboard(valid)
+    return valid
+
+
+@router.put("/dashboard", response_model=list[str])
+def set_dashboard(payload: DashboardIn) -> list[str]:
+    """整体设置看板：摄像头须存在、去重保序、最多 9 路。"""
+    st = get_state()
+    existing = {c.id for c in st.db.list_cameras()}
+    for cid in payload.camera_ids:
+        if cid not in existing:
+            raise HTTPException(400, f"摄像头不存在: {cid}")
+    unique = list(dict.fromkeys(payload.camera_ids))  # 去重保序
+    if len(unique) > DASHBOARD_MAX_CAMERAS:
+        raise HTTPException(400, f"看板最多 {DASHBOARD_MAX_CAMERAS} 路摄像头")
+    return st.db.set_dashboard(unique)
 
 
 # --------------------------------------------------------------------------- meta
