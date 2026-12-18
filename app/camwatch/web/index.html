@@ -49,6 +49,8 @@
   .tag.warn{color:var(--warn);border-color:#fed7aa;background:#fffbeb}
   .tag.info{color:var(--info);border-color:#a5f3fc;background:#ecfeff}
   .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
+  .cam-link{color:var(--accent);cursor:pointer;text-decoration:none;border-bottom:1px dashed var(--accent)}
+  .cam-link:hover{color:#1d4ed8}
   .muted{color:var(--muted)}
   .grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px}
   .empty{color:var(--muted);padding:14px 0;font-size:13px}
@@ -71,6 +73,11 @@
   .face-item-time{font-size:11px;color:var(--muted);margin-top:2px}
   #evidenceModal .box{width:min(1200px,100%)}
   #evidencePreview{display:block;max-width:100%;max-height:78vh;margin:0 auto;object-fit:contain;border-radius:8px;background:#f3f4f6}
+  /* 实时监控弹窗 */
+  #liveModal .box{width:min(1000px,100%)}
+  #liveStage{position:relative;background:#0b0f17;border-radius:8px;min-height:300px;display:flex;align-items:center;justify-content:center;overflow:hidden}
+  #liveImg{display:block;width:100%;height:auto;max-height:74vh;object-fit:contain}
+  #liveMsg{position:absolute;color:#94a3b8;font-size:13px;text-align:center;padding:16px;line-height:1.8}
   .toast{position:fixed;right:18px;bottom:18px;background:#111827;color:#fff;padding:9px 14px;border-radius:8px;font-size:13px;opacity:0;transform:translateY(8px);transition:.2s;z-index:80}
   .toast.on{opacity:1;transform:none}
   .stat{display:flex;gap:18px;flex-wrap:wrap;font-size:12px;color:var(--muted)}
@@ -272,10 +279,28 @@
   </div>
 </div>
 
+<!-- 实时监控弹窗：轮询 snapshot 接口拼出近似实时的画面，复用识别管道帧源 -->
+<div class="modal" id="liveModal" onclick="if(event.target===this) closeLiveModal()">
+  <div class="box">
+    <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:12px">
+      <h3 id="liveTitle" style="margin:0">实时监控</h3>
+      <div class="row" style="gap:8px;align-items:center">
+        <span class="tag muted" id="liveStatus">连接中…</span>
+        <button class="btn" onclick="closeLiveModal()">关闭</button>
+      </div>
+    </div>
+    <div id="liveStage">
+      <img id="liveImg" alt="实时监控画面" style="display:none"/>
+      <div id="liveMsg">正在连接实时画面…</div>
+    </div>
+    <div class="muted" style="margin-top:8px;font-size:12px">约 5 帧/秒，复用识别管道的帧源（不额外拉流）；关闭弹窗即停止取流。点击弹窗外区域或按 Esc 关闭</div>
+  </div>
+</div>
+
 <div class="toast" id="toast"></div>
 
 <script>
-const S = { spaces: [], cameras: [], rules: [], status: [], incidents: [], selectedIds: new Set(), faces: null, view: 'status', editing: null, editingCamera: null, editingNoteId: null, timer: null, cooldownTimer: null, stub: false };
+const S = { spaces: [], cameras: [], rules: [], status: [], incidents: [], selectedIds: new Set(), faces: null, view: 'status', editing: null, editingCamera: null, editingNoteId: null, timer: null, cooldownTimer: null, stub: false, liveTimer: null, liveCameraId: null, liveObjectUrl: null, liveBusy: false };
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -348,9 +373,88 @@ function closeEvidenceModal() {
   if (img._objectUrl) { URL.revokeObjectURL(img._objectUrl); img._objectUrl = null; }
 }
 
+/* ---------------- 实时监控（轮询 snapshot） ----------------
+   不直接把令牌拼进图片 URL（会泄漏到日志），用 fetch + blob 逐帧取回再交给 <img>。
+   后端复用运行中 worker 的共享帧源，不新建 RTSP 连接。 */
+const LIVE_INTERVAL_MS = 200;
+
+function liveStatus(text, bad) {
+  const el = $('liveStatus');
+  if (!el) return;
+  el.textContent = text;
+  el.className = 'tag ' + (bad ? 'bad' : 'ok');
+}
+
+async function pollLiveFrame() {
+  if (!S.liveCameraId || S.liveBusy) return;
+  S.liveBusy = true;
+  const cid = S.liveCameraId;
+  try {
+    const res = await fetch(`/api/cameras/${encodeURIComponent(cid)}/snapshot`, {
+      headers: authHeaders(), cache: 'no-store',
+    });
+    if (cid !== S.liveCameraId) return;   // 弹窗已关闭或切到别的摄像头，丢弃过期响应
+    if (res.ok) {
+      const blob = await res.blob();
+      if (cid !== S.liveCameraId) return;
+      if (S.liveObjectUrl) URL.revokeObjectURL(S.liveObjectUrl);
+      S.liveObjectUrl = URL.createObjectURL(blob);
+      const img = $('liveImg');
+      img.src = S.liveObjectUrl;
+      img.style.display = 'block';
+      $('liveMsg').style.display = 'none';
+      liveStatus('● 实时 ' + new Date().toLocaleTimeString('zh-CN', { hour12: false }), false);
+    } else if (res.status === 503) {
+      liveStatus('等待画面（摄像头可能未启动）', true);
+      $('liveImg').style.display = 'none';
+      $('liveMsg').style.display = 'block';
+      $('liveMsg').textContent = '等待实时画面…\n摄像头未启动或视频流未连接，启动后可在此观看。';
+    } else if (res.status === 401) {
+      const t = window.prompt('需要 API 令牌（CAMWATCH_API_TOKEN），请输入：', token());
+      if (t && t.trim()) localStorage.setItem('camwatch_token', t.trim());
+      liveStatus('需要令牌', true);
+    } else {
+      liveStatus('取帧失败 ' + res.status, true);
+    }
+  } catch (e) {
+    if (cid === S.liveCameraId) liveStatus('连接失败：' + e.message, true);
+  } finally {
+    S.liveBusy = false;
+  }
+}
+
+function openLiveStream(cameraId) {
+  const cam = S.cameras.find(c => c.id === cameraId);
+  $('liveTitle').textContent = '实时监控 · ' + (cam ? cam.name : cameraId);
+  const img = $('liveImg');
+  img.removeAttribute('src');
+  img.style.display = 'none';
+  $('liveMsg').style.display = 'block';
+  $('liveMsg').textContent = '正在连接实时画面…';
+  liveStatus('连接中…', false);
+  S.liveCameraId = cameraId;
+  $('liveModal').classList.add('on');
+  clearInterval(S.liveTimer);
+  pollLiveFrame();
+  S.liveTimer = setInterval(pollLiveFrame, LIVE_INTERVAL_MS);
+}
+
+function closeLiveModal() {
+  clearInterval(S.liveTimer);
+  S.liveTimer = null;
+  S.liveCameraId = null;
+  $('liveModal').classList.remove('on');
+  const img = $('liveImg');
+  img.removeAttribute('src');
+  img.style.display = 'none';
+  if (S.liveObjectUrl) { URL.revokeObjectURL(S.liveObjectUrl); S.liveObjectUrl = null; }
+  $('liveMsg').style.display = 'block';
+}
+
 document.addEventListener('keydown', e => {
   if (e.key !== 'Escape') return;
   if ($('evidenceModal').classList.contains('on')) closeEvidenceModal();
+  if ($('liveModal').classList.contains('on')) closeLiveModal();
   if ($('cameraModal').classList.contains('on')) closeCameraModal();
 });
 
@@ -379,6 +483,7 @@ document.querySelectorAll('#nav button').forEach(btn => {
 function loadView() {
   clearInterval(S.timer);
   clearInterval(S.cooldownTimer);
+  if ($('liveModal') && $('liveModal').classList.contains('on')) closeLiveModal();
   if (S.view === 'status') {
     loadStatus();
     S.timer = setInterval(loadStatus, 2000);
@@ -535,7 +640,8 @@ async function loadCameras() {
       <td class="mono">${fmtMaxAge(c.stream_max_age_s)}</td>
       <td>${(c.rules || []).map(r => `<span class="tag">${esc(ruleName[r.rule_id] || r.rule_id)}</span>`).join(' ') || '<span class="muted">无</span>'}</td>
       <td style="white-space:nowrap">
-        <button class="btn sm primary" onclick="editCam('${c.id}')">编辑</button>
+        <button class="btn sm primary" onclick="openLiveStream('${c.id}')">实时监控</button>
+        <button class="btn sm" onclick="editCam('${c.id}')">编辑</button>
         <button class="btn sm" onclick="probeCam('${c.id}')">测试流</button>
         <button class="btn sm" onclick="toggleCam('${c.id}', ${!c.enabled})">${c.enabled ? '停用' : '启用'}</button>
         <button class="btn sm danger" onclick="delCam('${c.id}')">删除</button>
@@ -959,14 +1065,14 @@ async function loadIncidents() {
         <td><input type="checkbox" class="inc-sel" value="${i.id}" ${S.selectedIds.has(i.id) ? 'checked' : ''} onchange="toggleIncSel('${i.id}', this.checked)"/></td>
         <td class="mono">${esc((i.ts || '').slice(0, 19).replace('T', ' '))}
           ${i.created_ts && i.event_ts ? `<div class="muted" style="font-size:11px" title="事发 ${esc(i.event_ts)} · 落库 ${esc(i.created_ts)} · VLM 排队 ${Number((i.evidence||{}).vlm_queue_wait_s || 0).toFixed(1)}s / 推理 ${Number((i.evidence||{}).vlm_inference_s || 0).toFixed(1)}s">落库 ${esc(i.created_ts.slice(11, 19))} · 延迟 ${Number((i.evidence || {}).analysis_delay_s || 0).toFixed(1)}s</div>` : ''}</td>
-        <td>${esc(camName[i.camera_id] || i.camera_id)}</td>
+        <td><a href="javascript:void(0)" class="cam-link" title="查看该摄像头实时监控" onclick="openLiveStream('${i.camera_id}')">${esc(camName[i.camera_id] || i.camera_id)}</a></td>
         <td><span class="tag ${i.severity === 'critical' ? 'bad' : i.severity === 'high' ? 'warn' : ''}">${esc(i.incident_type)}</span>${i.is_candidate ? `<div style="margin-top:4px"><span class="tag ${i.review_status === 'false_positive' ? 'bad' : i.review_status === 'confirmed' ? '' : 'warn'}" title="候选粗判复核状态">${i.review_status === 'confirmed' ? '已确认' : i.review_status === 'false_positive' ? '误报' : i.review_status === 'coarse_only' ? '粗判·本地' : i.review_status === 'failed' ? '复核失败' : i.review_status === 'superseded' ? '已被取代' : '复核中'}</span></div>` : ''}${gates ? `<div class="muted" style="font-size:11px">初筛: ${esc(gates)}</div>` : ''}</td>
         <td><b>${esc(i.title)}</b><div class="muted" style="font-size:12px">${esc(i.detail || '')}</div></td>
         <td class="mono">${i.evidence && i.evidence.confidence != null ? Number(i.evidence.confidence).toFixed(2) : '—'}</td>
         <td>${i.frame_path ? `<img class="thumb" data-frame="/api/incidents/${i.id}/frame" alt="证据，点击放大" title="${esc((frameTip ? frameTip + ' · ' : '') + '点击放大')}" onclick="showEvidenceModal('${i.id}')" onerror="this.style.display='none'"/>` : '<span class="muted">—</span>'}</td>
         <td style="min-width:220px">${i.note ? `<div style="white-space:pre-wrap;margin-bottom:6px">${esc(i.note)}</div>` : '<span class="muted">—</span>'}
           <button class="btn sm" onclick="editIncidentNote('${i.id}')">${i.note ? '修改备注' : '添加备注'}</button></td>
-        <td style="white-space:nowrap"><button class="btn sm danger" onclick="delIncident('${i.id}')">删除</button></td>
+        <td style="white-space:nowrap"><button class="btn sm" onclick="openLiveStream('${i.camera_id}')">实时监控</button> <button class="btn sm danger" onclick="delIncident('${i.id}')">删除</button></td>
       </tr>`;
     }).join('')}</tbody></table>`;
   fillEvidenceImages();

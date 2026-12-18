@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
 from ..models import (
@@ -255,6 +255,37 @@ def probe_camera(camera_id: str) -> ProbeInfo:
         height=probe.height,
         fps=probe.fps,
         elapsed_s=probe.elapsed_s,
+    )
+
+
+@router.get("/cameras/{camera_id}/snapshot")
+def camera_snapshot(camera_id: str) -> Response:
+    """实时监控取帧：返回该摄像头当前最新一帧的 JPEG。
+
+    复用运行中 worker 的共享帧源（唯一 RTSP 连接发布的帧），前端按固定节拍
+    轮询本接口拼出近似实时的画面，不额外建立拉流连接、不影响识别管道。
+    走 /api 前缀，因此与其他接口一样受可选 Bearer 令牌保护。
+    """
+    st = get_state()
+    if st.db.get_camera(camera_id) is None:
+        raise HTTPException(404, "摄像头不存在")
+    frame = st.supervisor.latest_frame(camera_id)
+    if frame is None:
+        # 摄像头未启动 / 流未连上 / 帧已过期：前端据此显示"等待画面"。
+        raise HTTPException(503, "该摄像头当前没有实时画面（可能未启动或流未连接）")
+    try:
+        import cv2  # type: ignore
+
+        quality = max(1, min(100, int(getattr(st.settings, "jpeg_quality", 80))))
+        ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+        if not ok:
+            raise RuntimeError("JPEG 编码失败")
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(500, f"实时帧编码失败: {exc}") from exc
+    return Response(
+        content=buf.tobytes(),
+        media_type="image/jpeg",
+        headers={"Cache-Control": "no-store, max-age=0"},
     )
 
 

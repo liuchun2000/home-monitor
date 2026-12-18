@@ -245,6 +245,14 @@ class Supervisor:
         w = self.workers.get(camera_id)
         return w.get_status() if w else None
 
+    def latest_frame(self, camera_id: str) -> Any | None:
+        """实时监控取帧：复用运行中 worker 的共享帧源，不额外拉流。
+
+        worker 不存在（未启动/已停用）或还没出帧时返回 None。
+        """
+        w = self.workers.get(camera_id)
+        return w.latest_frame() if w is not None else None
+
     def all_status(self) -> list[CameraStatus]:
         """运行中的 worker 用实时状态；未启动的摄像头补一条 stopped。"""
         out: list[CameraStatus] = []

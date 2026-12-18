@@ -96,6 +96,15 @@ def main() -> None:
     assert first["incident_type"] == "fall", f"应为摔倒事件，实际 {first['incident_type']}"
     assert first["evidence"].get("gates", {}).get("pose"), "事件证据应包含姿态判断"
 
+    # --- 实时监控快照：复用运行中管道的帧源，返回 JPEG，不额外拉流
+    snap = client.get(f"/api/cameras/{cam['id']}/snapshot")
+    assert snap.status_code == 200, f"实时监控应能出帧: {snap.status_code} {snap.text[:200]}"
+    assert snap.headers["content-type"].startswith("image/jpeg"), "快照应为 JPEG"
+    assert snap.content[:2] == b"\xff\xd8", "快照内容应是合法 JPEG（SOI 头）"
+    assert "no-store" in snap.headers.get("cache-control", ""), "快照不应被浏览器缓存"
+    assert client.get("/api/cameras/no-such/snapshot").status_code == 404
+    passed.append("实时监控快照接口（运行中出帧 + 不存在报 404）")
+
     # --- 冷却倒计时字段 + 手动重置 API
     w = state.supervisor.workers.get(cam["id"])
     rt = w.runtimes["fall"]
@@ -112,6 +121,8 @@ def main() -> None:
     passed.append("冷却倒计时字段 + 手动重置 API")
 
     client.post(f"/api/cameras/{cam['id']}/stop")
+    # 停止后无实时画面：快照应明确 503，前端据此显示"等待画面"
+    assert client.get(f"/api/cameras/{cam['id']}/snapshot").status_code == 503
 
     # --- 摄像头全字段编辑（含事件规则绑定与参数覆盖）
     r = client.put(

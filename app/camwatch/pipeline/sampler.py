@@ -416,6 +416,21 @@ class CameraWorker:
         with self._status_lock:
             return self._status.model_copy(deep=True)
 
+    def latest_frame(self) -> Any | None:
+        """返回共享帧源当前的最新帧（numpy BGR 数组），用于实时监控。
+
+        直接复用唯一取帧线程发布的帧，不新建 RTSP 连接。摄像头未启动、
+        流尚未出帧或帧已过期时返回 None（调用方据此提示"等待画面"）。
+        """
+        src = getattr(self, "_frame_source", None)
+        if src is None:
+            return None
+        try:
+            snap = src.latest()
+        except Exception:  # noqa: BLE001 - 监控取帧不应影响管道
+            return None
+        return snap.frame if snap is not None else None
+
     # ---------------------------------------------------------------- status helpers
     def _update_status(
         self,
