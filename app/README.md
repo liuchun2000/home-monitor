@@ -102,7 +102,7 @@ python -m camwatch.cli --port 8080        # 默认只监听 127.0.0.1（见下�
 | 页面 | 操作 |
 |---|---|
 | **空间管理** | 新增客厅大门、楼梯、走廊、卧室1、卧室2、卫生间等逻辑区域 |
-| **摄像头管理** | 绑定空间、选来源类型、填拉流地址、测试流、勾选启用的事件规则 |
+| **摄像头管理** | 绑定空间、选来源类型、填拉流地址、测试流、勾选启用的事件规则；或用「ONVIF 发现」扫网段自动找设备、填账号后自动拿流地址 |
 | **事件规则** | 编辑两阶段采样周期、关联物、VLM prompt 与判定阈值 |
 | **运行状态** | 看每个管道当前状态（巡检/触发中/送 VLM/冷却）、采样统计；启动/停止 |
 | **事件记录** | VLM 判定命中的事件、置信度、证据图 |
@@ -110,6 +110,13 @@ python -m camwatch.cli --port 8080        # 默认只监听 127.0.0.1（见下�
 典型流程：先建空间 → 建摄像头（填 `pull_url`，测试流按钮验证）→ 编辑规则参数 → 保存后系统自动同步管道。修改摄像头或规则保存时会热更新对应 worker。
 
 **新增事件类型**：事件规则页点"+ 新建规则"，填好关联物、采样周期和 VLM prompt 即可；预置的 5 类规则（摔倒、陌生人、宠物出现、窗户未关、漏水）参数也都能改。
+
+**ONVIF 自动发现摄像头**：不想手填厂商特定的 RTSP 路径时，用摄像头管理页的「ONVIF 发现」：
+1. 填网段（如 `192.168.50.0/24`）→ 匿名扫描，列出网段内所有支持 ONVIF 的设备（**不需要账号密码**）。已添加的设备照样列出，只把「选择」按钮置灰，不会隐藏。
+2. 选一台 → 填该设备的用户名/密码 → 通过 WS-Security 鉴权调 `GetProfiles`/`GetStreamUri`，问出主码流/子码流的 RTSP 地址。
+3. 点「填入表单」→ 自动填好来源类型(`direct`)、拉流地址、名称，补选所属空间即可保存。
+
+凭据只在弹窗输入、随请求发出，不落库、不写日志、不进发现结果。网段/端口/超时/并发可在 `.env` 用 `CAMWATCH_ONVIF_*` 配默认值（见 `.env.example`）。**注意**：ONVIF 只负责"问出流地址"，视频仍走 RTSP 拉流；设备必须支持并开启 ONVIF（主流品牌基本支持，低端/老设备可能没有），且与管理端在同一二层网络、时间同步。发现功能用 mock 自测：`python tests/test_onvif.py`。
 
 ## 采样参数怎么调（核心）
 
@@ -189,7 +196,8 @@ app/
 ├── docs/                 部署指南 / MediaMTX / 方案总结 / 容量评估 / P1 姿态与人脸
 ├── tests/                test_pipeline（P0）/ test_pose_face（初筛）/ test_prefetch_roi（预取+ROI）/ test_stream_health（拉流重连）/ test_api（HTTP）
 └── camwatch/
-    ├── config.py         配置读取（含 P1-3/P1-4 开关）
+    ├── config.py         配置读取（含 P1-3/P1-4 开关、ONVIF 发现默认值）
+    ├── discovery.py      ONVIF 发现：网段扫描(GetServices) + 鉴权拿流地址(GetStreamUri)
     ├── logrotate.py      日志轮转：单文件按大小切分 + 总大小/总数上限清理最老备份
     ├── models.py         空间/摄像头/规则/事件/运行时状态模型
     ├── db.py             SQLite 存储 + 5 类预置规则
@@ -213,6 +221,7 @@ python tests/test_mqtt_notify.py          # MQTT：payload / topic / Noop（加 
 python tests/test_stream_health.py       # 拉流健康：连续失败/灰块/卡帧/寿命到期 -> 自动重连，坏帧不喂模型
 python tests/test_regressions.py         # 缺陷回归：D1/D2/D3-D8/D9-D12（见 ASSESSMENT_2026-12-13 §11）
 python tests/test_log_rotate.py          # 日志 rotate：单文件大小切分 / 备份数上限 / 总大小上限清理
+python tests/test_onvif.py               # ONVIF 发现：CIDR / SOAP 构造 / WS-Security / 响应解析 / 并发去重 / 鉴权失败
 ```
 
 六个脚本都只用 stub 与临时目录，不需要摄像头、不需要模型权重、不需要 Ollama。
@@ -238,6 +247,8 @@ PUT/DELETE        /api/spaces/{id}
 GET/POST          /api/cameras          摄像头列表/创建
 PUT/DELETE        /api/cameras/{id}
 POST              /api/cameras/{id}/probe          测试拉流
+POST              /api/onvif/discover              匿名扫描网段内的 ONVIF 设备（带 already_added 标记）
+POST              /api/onvif/stream-uri            用凭据拿指定设备的 RTSP 流地址
 POST              /api/cameras/{id}/start|stop     启停管道
 GET/POST          /api/rules            规则列表/创建
 PUT/DELETE        /api/rules/{id}

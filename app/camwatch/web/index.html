@@ -192,7 +192,10 @@
           <div class="field"><label>连接最大寿命（秒）<span class="muted" style="font-weight:400"> · 0=不周期重建</span></label><input id="camMaxAge" type="number" min="0" max="86400" step="1" value="180" title="每路独立配置；到期在巡检期重建连接以清除累积解码错误。0=一直沿用同一条连接，不按寿命主动重建。" /></div>
           <div class="field full"><label>启用的事件规则</label><div id="camRules" class="row" style="gap:14px"></div></div>
         </div>
-        <div class="row" style="margin-top:12px"><button class="btn primary" onclick="createCamera()">新增摄像头</button></div>
+        <div class="row" style="margin-top:12px;gap:8px">
+          <button class="btn primary" onclick="createCamera()">新增摄像头</button>
+          <button class="btn" onclick="openOnvifDiscover()">ONVIF 发现</button>
+        </div>
       </div>
       <div class="card">
         <h3>摄像头列表</h3>
@@ -251,6 +254,39 @@
       </div>
     </section>
   </main>
+</div>
+
+<!-- ONVIF 发现弹窗 -->
+<div class="modal" id="onvifModal" onclick="if(event.target===this) closeOnvifDiscover()">
+  <div class="box">
+    <h3>ONVIF 发现摄像头</h3>
+    <div class="adv" style="margin:0 0 12px">先匿名扫描网段内支持 ONVIF 的设备（不需要账号密码）；再选中设备、填用户名密码，自动获取流地址并填充到新增表单。已添加的设备仍会列出，只是不能重复添加。</div>
+    <div class="formgrid">
+      <div class="field"><label>扫描网段（CIDR）</label><input id="onvifNetwork" placeholder="192.168.50.0/24" /></div>
+      <div class="field"><label>端口（逗号分隔）</label><input id="onvifPorts" value="80" placeholder="80" /></div>
+      <div class="field"><label>超时（秒）</label><input id="onvifTimeout" type="number" min="0.2" max="30" step="0.1" value="1.5" /></div>
+      <div class="field"><label>并发数</label><input id="onvifConc" type="number" min="1" max="128" step="1" value="32" /></div>
+    </div>
+    <div class="row" style="margin-top:12px;gap:8px">
+      <button class="btn primary" onclick="runOnvifScan()">开始扫描</button>
+      <span id="onvifScanInfo" class="muted" style="font-size:12px"></span>
+    </div>
+    <div id="onvifResults" style="margin-top:14px"></div>
+    <div id="onvifCredPanel" style="margin-top:14px;display:none;border-top:1px dashed var(--line);padding-top:12px">
+      <div class="formgrid">
+        <div class="field"><label>用户名</label><input id="onvifUser" value="admin" placeholder="admin" autocomplete="off" /></div>
+        <div class="field"><label>密码</label><input id="onvifPass" type="password" placeholder="摄像头密码" autocomplete="off" /></div>
+      </div>
+      <div class="row" style="margin-top:10px;gap:8px">
+        <button class="btn primary" onclick="runOnvifStreamUri()">获取流地址</button>
+        <span id="onvifCredInfo" class="muted" style="font-size:12px"></span>
+      </div>
+      <div id="onvifStreams" style="margin-top:12px"></div>
+    </div>
+    <div class="row" style="margin-top:16px;justify-content:flex-end">
+      <button class="btn" onclick="closeOnvifDiscover()">关闭</button>
+    </div>
+  </div>
 </div>
 
 <!-- 摄像头编辑弹窗 -->
@@ -680,16 +716,19 @@ const TITLES = {
   faces: ['家人库', '人脸比对是陌生人判定的确定性依据，VLM 只做辅助描述']
 };
 
+function setView(view) {
+  if (!TITLES[view]) return;
+  document.querySelectorAll('#nav button').forEach(b => b.classList.toggle('on', b.dataset.view === view));
+  S.view = view;
+  document.querySelectorAll('main section').forEach(s => s.hidden = (s.id !== 'view-' + view));
+  const [t, h] = TITLES[view];
+  $('viewTitle').textContent = t;
+  $('viewHint').textContent = h;
+  loadView();
+}
+
 document.querySelectorAll('#nav button').forEach(btn => {
-  btn.onclick = () => {
-    document.querySelectorAll('#nav button').forEach(b => b.classList.toggle('on', b === btn));
-    S.view = btn.dataset.view;
-    document.querySelectorAll('main section').forEach(s => s.hidden = (s.id !== 'view-' + S.view));
-    const [t, h] = TITLES[S.view];
-    $('viewTitle').textContent = t;
-    $('viewHint').textContent = h;
-    loadView();
-  };
+  btn.onclick = () => setView(btn.dataset.view);
 });
 
 function loadView() {
@@ -970,6 +1009,118 @@ async function probeCam(id) {
     const r = await api(`/api/cameras/${id}/probe`, { method: 'POST' });
     toast(r.ok ? `连接正常 ${r.width}×${r.height} @${r.fps.toFixed(1)}fps` : `失败：${r.message}`, !r.ok);
   } catch (e) { toast(e.message, true); }
+}
+
+/* ---------------- ONVIF 发现 ---------------- */
+/* 发现结果全部展示（含已添加的设备），已添加的只置灰按钮、不隐藏。
+   凭据只在弹窗里输入、随请求发出，不写 localStorage、不落库。 */
+const ONVIF = { devices: [], selected: null, streams: [] };
+
+function openOnvifDiscover() {
+  $('onvifNetwork').value = S.onvifNetwork || '';
+  $('onvifResults').innerHTML = '<span class="muted" style="font-size:12px">输入网段后点「开始扫描」，将匿名列出网段内所有 ONVIF 设备。</span>';
+  $('onvifCredPanel').style.display = 'none';
+  $('onvifScanInfo').textContent = '';
+  $('onvifCredInfo').textContent = '';
+  ONVIF.devices = []; ONVIF.selected = null; ONVIF.streams = [];
+  $('onvifModal').classList.add('on');
+}
+function closeOnvifDiscover() { $('onvifModal').classList.remove('on'); }
+
+async function runOnvifScan() {
+  const network = $('onvifNetwork').value.trim();
+  if (!network) return toast('请填写扫描网段，如 192.168.50.0/24', true);
+  const portsRaw = $('onvifPorts').value.trim();
+  const payload = { network };
+  if (portsRaw) payload.ports = portsRaw.split(',').map(x => parseInt(x, 10)).filter(n => n > 0 && n <= 65535);
+  const t = parseFloat($('onvifTimeout').value); if (t > 0) payload.timeout_s = t;
+  const c = parseInt($('onvifConc').value, 10); if (c > 0) payload.concurrency = c;
+
+  $('onvifScanInfo').textContent = '扫描中…';
+  $('onvifResults').innerHTML = '<span class="muted" style="font-size:12px">正在探测网段，请稍候…</span>';
+  $('onvifCredPanel').style.display = 'none';
+  try {
+    const r = await api('/api/onvif/discover', { method: 'POST', body: JSON.stringify(payload) });
+    ONVIF.devices = r.devices || [];
+    ONVIF.selected = null; ONVIF.streams = [];
+    $('onvifScanInfo').textContent = `扫描 ${r.scanned} 个地址，发现 ${ONVIF.devices.length} 台 ONVIF 设备（${(r.elapsed_s||0).toFixed(1)}s）`;
+    renderOnvifDevices();
+  } catch (e) { toast(e.message, true); $('onvifScanInfo').textContent = '扫描失败'; }
+}
+
+function renderOnvifDevices() {
+  const box = $('onvifResults');
+  if (!ONVIF.devices.length) {
+    box.innerHTML = '<span class="muted" style="font-size:12px">未发现 ONVIF 设备。确认网段正确、设备同网段且已开启 ONVIF；也可缩小网段重试。</span>';
+    return;
+  }
+  box.innerHTML = `<table><thead><tr><th>设备</th><th>地址</th><th>型号 / 厂商</th><th>序列号</th><th>状态</th><th></th></tr></thead><tbody>
+    ${ONVIF.devices.map((d, i) => `<tr>
+      <td><b>${esc(d.suggested_name || d.model || 'ONVIF 设备')}</b></td>
+      <td class="mono">${esc(d.address || (d.ip + ':' + d.port))}</td>
+      <td>${esc([d.manufacturer, d.model].filter(Boolean).join(' / ') || '—')}</td>
+      <td class="mono" style="font-size:11px">${esc(d.serial_number || '—')}</td>
+      <td>${d.already_added ? '<span class="tag ok">已添加</span>' : '<span class="tag">未添加</span>'}</td>
+      <td><button class="btn sm ${d.already_added ? '' : 'primary'}" ${d.already_added ? 'disabled title="该摄像头已添加"' : ''} onclick="selectOnvifDevice(${i})">${d.already_added ? '已添加' : '选择'}</button></td>
+    </tr>`).join('')}</tbody></table>`;
+}
+
+function selectOnvifDevice(idx) {
+  const d = ONVIF.devices[idx];
+  if (!d || d.already_added) return;
+  ONVIF.selected = d;
+  ONVIF.streams = [];
+  $('onvifCredPanel').style.display = '';
+  $('onvifCredInfo').textContent = `已选择 ${d.suggested_name || d.address} · 填入该设备用户名密码后获取流地址`;
+  $('onvifStreams').innerHTML = '';
+}
+
+async function runOnvifStreamUri() {
+  if (!ONVIF.selected) return toast('请先选择一台设备', true);
+  const username = $('onvifUser').value.trim();
+  const password = $('onvifPass').value;
+  if (!username || !password) return toast('请填写用户名和密码', true);
+  $('onvifCredInfo').textContent = '正在鉴权并获取流地址…';
+  $('onvifStreams').innerHTML = '';
+  try {
+    const r = await api('/api/onvif/stream-uri', {
+      method: 'POST',
+      body: JSON.stringify({ device: ONVIF.selected, username, password }),
+    });
+    if (!r.ok) { $('onvifCredInfo').textContent = r.message || '获取失败'; toast(r.message || '获取失败', true); return; }
+    ONVIF.streams = r.streams || [];
+    $('onvifCredInfo').textContent = r.message || `获取到 ${ONVIF.streams.length} 个流地址`;
+    renderOnvifStreams();
+  } catch (e) { toast(e.message, true); $('onvifCredInfo').textContent = '获取失败'; }
+}
+
+function renderOnvifStreams() {
+  if (!ONVIF.streams.length) {
+    $('onvifStreams').innerHTML = '<span class="muted" style="font-size:12px">未获取到流地址。</span>';
+    return;
+  }
+  $('onvifStreams').innerHTML = `<div class="adv" style="margin:6px 0">选择一条码流填入新增表单（主码流通常更清晰，子码流更省资源）：</div>
+    ${ONVIF.streams.map((s, i) => `<div class="row" style="gap:8px;align-items:center;margin:6px 0;padding:8px;border:1px solid var(--line);border-radius:8px">
+      <div style="flex:1;min-width:0">
+        <div style="font-size:12px"><b>${esc(s.profile_name || s.profile_token || '码流')}</b></div>
+        <div class="mono muted" style="font-size:11px;word-break:break-all">${esc(s.rtsp_url)}</div>
+      </div>
+      <button class="btn sm primary" onclick="applyOnvifStream(${i})">填入表单</button>
+    </div>`).join('')}`;
+}
+
+function applyOnvifStream(idx) {
+  const s = ONVIF.streams[idx];
+  if (!s) return;
+  // 切到摄像头视图并确保新增表单存在；把名称/来源/地址填好，用户补空间与规则即可保存。
+  const url = s.rtsp_url;
+  $('camUrl').value = url;
+  $('camType').value = 'direct';
+  const base = ONVIF.selected ? (ONVIF.selected.suggested_name || ONVIF.selected.model || 'ONVIF摄像头') : 'ONVIF摄像头';
+  if (!$('camName').value.trim()) $('camName').value = `${s.profile_name ? base + '-' + s.profile_name : base}`;
+  closeOnvifDiscover();
+  setView('cameras');
+  toast('已填充拉流地址，请选择所属空间并确认规则后保存');
 }
 
 async function toggleCam(id, enabled) {
@@ -1532,6 +1683,7 @@ async function reloadAll() {
   try {
     const h = await api('/api/health');
     S.stub = h.stub;
+    S.onvifNetwork = h.onvif_network || '';
     S.timezone = h.timezone || '';
     $('tzTag').textContent = '时区 ' + (h.timezone || '未知');
     $('modeTag').className = 'tag ' + (h.stub ? 'warn' : 'ok');

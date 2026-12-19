@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
+import socket
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +29,31 @@ def _load_dotenv(path: str | os.PathLike[str]) -> None:
             os.environ[key] = val
 
 
+def detect_local_network(prefix: int = 24) -> str:
+    """探测本机默认出口 IP，返回其所在网段 CIDR（默认 /24）。
+
+    用 UDP connect（不会真正发包）让内核按默认路由选出出口网卡的 IP，
+    这样多网卡时拿到的是通常连着摄像头的那块网卡地址，而不是 127.0.0.1。
+    探测失败返回空串，调用方再回退到手工填写。
+    """
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.settimeout(0.3)
+        try:
+            s.connect(("8.8.8.8", 80))
+            ip = s.getsockname()[0]
+        finally:
+            s.close()
+    except Exception:  # noqa: BLE001 - 探测失败不应阻断应用启动
+        return ""
+    if not ip or ip.startswith("127."):
+        return ""
+    try:
+        return str(ipaddress.ip_network(f"{ip}/{prefix}", strict=False))
+    except ValueError:
+        return ""
+
+
 class Settings(BaseModel):
     # 时区：所有墙上时间（事件发生时间、created_at/updated_at 等）按此时区显示，
     # 存储为带偏移的 ISO 8601。默认 Asia/Shanghai，可用 CAMWATCH_TIMEZONE 覆盖。
@@ -39,6 +66,25 @@ class Settings(BaseModel):
     # 媒体接入：应用只做拉流；摄像头推流目标(mediamtx)的地址，用于生成 pull_url 提示
     media_rtsp_base: str = Field(
         default_factory=lambda: os.getenv("CAMWATCH_MEDIA_RTSP_BASE", "rtsp://127.0.0.1:8554")
+    )
+
+    # ONVIF 摄像头发现：摄像头管理页「ONVIF 发现」用的默认值（前端可覆盖）。
+    # 发现分两步：匿名 GetServices 扫网段（不需凭据）→ 用户填账号后用 GetStreamUri 拿流地址。
+    # 默认网段自动取本机出口 IP 的 /24（如 192.168.50.0/24）；可用 CAMWATCH_ONVIF_NETWORK 显式覆盖。
+    onvif_network: str = Field(
+        default_factory=lambda: os.getenv("CAMWATCH_ONVIF_NETWORK") or detect_local_network()
+    )
+    onvif_ports: str = Field(
+        default_factory=lambda: os.getenv("CAMWATCH_ONVIF_PORTS", "80")
+    )  # 逗号分隔的端口，默认只扫 80
+    onvif_timeout_s: float = Field(
+        default_factory=lambda: float(os.getenv("CAMWATCH_ONVIF_TIMEOUT", "1.5"))
+    )
+    onvif_concurrency: int = Field(
+        default_factory=lambda: int(os.getenv("CAMWATCH_ONVIF_CONCURRENCY", "32"))
+    )
+    onvif_max_hosts: int = Field(
+        default_factory=lambda: int(os.getenv("CAMWATCH_ONVIF_MAX_HOSTS", "4096"))
     )
 
     # YOLO
