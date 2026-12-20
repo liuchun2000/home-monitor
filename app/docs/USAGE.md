@@ -513,7 +513,7 @@ cd /Users/chunliu/work/github/home-monitor-co/app
 | 家人被判陌生人 | 调低 `CAMWATCH_FACE_THRESHOLD`（如 0.38），补几张侧脸照片，`/api/faces/reload` 重建索引 |
 | MQTT 收不到告警 | ①`.env` 的 `CAMWATCH_MQTT_ENABLED=1` ②端口 60102 ③用第 6.2 节脚本先用命令行订阅验证 broker |
 | 推流脚本报 ffmpeg 错 | 确认视频文件存在、路径无中文空格问题；`--check` 体检 |
-| 跑一阵子画面出灰块/卡住 | 已内置自动重连：日志出现 `error while decoding MB` 后，健康判定会在巡检期重建连接。连接寿命按摄像头独立配置——管理页「摄像头 → 编辑 → 连接最大寿命（秒）」，默认 180s、设为 0 即关闭周期重建（一直用同一条连接）；每路视频质量不同可分别调。`/api/status` 看 `stream_reconnects` / `stream_reconnect_reason` / `stream_opened_age_s` 确认是否在重连 |
+| 跑一阵子画面出灰块/卡住 | 已内置自动重连：日志出现 `error while decoding MB` 后，健康判定会在巡检期重建连接。连接寿命按摄像头独立配置——管理页「摄像头 → 编辑 → 连接最大寿命（秒）」，默认 0（关闭周期重建，一直用同一条连接）、设为正数才按寿命周期重建；每路视频质量不同可分别调。`/api/status` 看 `stream_reconnects` / `stream_reconnect_reason` / `stream_opened_age_s` 确认是否在重连 |
 | 修改配置没生效 | 摄像头/规则保存会自动同步；若手动改了 `.env`，需重启应用 |
 
 ---

@@ -223,7 +223,7 @@ def test_s5_flush_on_first_read_after_reconnect() -> None:
 
 # --------------------------------------------------------------------------- worker 侧
 def test_s6_sampler_uses_camera_max_age_and_guards_trigger() -> None:
-    """连接寿命按摄像头配置优先于全局；老摄像头默认 180s；触发期不许重建。"""
+    """连接寿命按摄像头配置优先于全局；老摄像头默认 0；触发期不许重建。"""
     import tempfile
 
     from camwatch.db import Database
@@ -254,11 +254,11 @@ def test_s6_sampler_uses_camera_max_age_and_guards_trigger() -> None:
             stream_factory=lambda: SyntheticStream(fps=40),
         )
 
-    # 老摄像头（未设 stream_max_age_s）：模型默认 180s，行为与历史一致，不跟全局 123
+    # 老摄像头（未设 stream_max_age_s）：模型默认 0（关闭周期重建），不跟全局 123
     old_cam = Camera(name="old", space_id=space.id, rules=[CameraRule(rule_id=rule.id)])
-    assert old_cam.stream_max_age_s == 180.0, old_cam.stream_max_age_s
+    assert old_cam.stream_max_age_s == 0.0, old_cam.stream_max_age_s
     old_worker = make_worker(old_cam)
-    assert old_worker._stream.max_age_s == 180.0, old_worker._stream.max_age_s
+    assert old_worker._stream.max_age_s == 0.0, old_worker._stream.max_age_s
 
     # 摄像头显式设值：优先于全局 settings（77 覆盖 123）
     cam = Camera(
@@ -282,7 +282,7 @@ def test_s6_sampler_uses_camera_max_age_and_guards_trigger() -> None:
     assert worker._stream_is_safe_to_rebuild() is False, "触发期不允许断流"
     rt.state = PipelineState.IDLE
     assert worker._stream_is_safe_to_rebuild() is True
-    passed.append("S6 连接寿命按摄像头配置优先 + 默认180 + 0关闭 + 触发期禁止重建")
+    passed.append("S6 连接寿命按摄像头配置优先 + 默认0 + 显式覆盖 + 触发期禁止重建")
 
 
 def test_s7_single_source_latest_and_thumbnail():

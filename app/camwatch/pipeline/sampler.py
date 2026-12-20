@@ -299,7 +299,7 @@ class CameraWorker:
         """连接寿命按摄像头独立配置。
 
         老摄像头/假对象若没有 stream_max_age_s 字段，回退到全局 settings（兼容旧行为）；
-        真实 Camera 模型该字段默认 180s，所以库里没有此字段的摄像头读到的是 180s。
+        真实 Camera 模型该字段默认 0（关闭周期重建），所以库里没有此字段的摄像头读到的是 0。
         """
         value = getattr(self.camera, "stream_max_age_s", None)
         if value is None:

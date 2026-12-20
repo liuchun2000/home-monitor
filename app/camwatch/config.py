@@ -335,9 +335,9 @@ class Settings(BaseModel):
     # 这里控制"什么时候判定连接已坏并重建"，0 = 关闭对应检测。
     # 注意：连接寿命（主动周期重建）已下沉到每路摄像头的 Camera.stream_max_age_s，
     # 管理页可逐路修改；本项仅作为"摄像头对象缺该字段时的兜底默认值"（兼容老数据/假对象），
-    # 正常路径下不再起决定作用。要关掉某路的周期重建，请改该摄像头字段而非这里。
+    # 正常路径下不再起决定作用。要调整某路的周期重建（开启或关闭），请改该摄像头字段而非这里。
     stream_max_age_s: float = Field(
-        default_factory=lambda: float(os.getenv("CAMWATCH_STREAM_MAX_AGE_S", "180"))
+        default_factory=lambda: float(os.getenv("CAMWATCH_STREAM_MAX_AGE_S", "0"))
     )
     stream_max_consecutive_failures: int = Field(
         default_factory=lambda: int(os.getenv("CAMWATCH_STREAM_MAX_FAILURES", "3"))

@@ -73,7 +73,7 @@ def main() -> None:
         },
     ).json()
     assert cam["pull_url"].endswith("cam_front_door"), "mediamtx 应自动拼出拉流地址"
-    assert cam["stream_max_age_s"] == 180, "新建摄像头连接寿命应默认 180s（老摄像头行为不变）"
+    assert cam["stream_max_age_s"] == 0, "新建摄像头连接寿命应默认 0（关闭周期重建）"
 
     # 参数覆盖生效：摄像头级把巡检周期压到 0.1s
     st = client.get("/api/status").json()
