@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # 一键启动/停止视频推流（模拟监控摄像头），不影响 camwatch 应用与容器。
+# 独立于 start_all.sh：即使 start_all.sh 默认不推流，本脚本仍可随时 start/stop 推流。
 #
 # 用法：
 #   ./scripts/push_ctl.sh             # 无参数：toggle（在跑就停，没跑就启动）
@@ -19,7 +20,14 @@
 set -euo pipefail
 
 APP_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-VIDEO_DIR="/Users/chunliu/work/github/video"
+# 视频目录：CAMWATCH_VIDEO_DIR（环境变量/.env）优先，默认 app/data/test_videos
+if [ -z "${CAMWATCH_VIDEO_DIR:-}" ] && [ -f "$APP_DIR/.env" ]; then
+  _vdir="$(grep -E '^CAMWATCH_VIDEO_DIR=' "$APP_DIR/.env" | tail -1 | cut -d= -f2- || true)"
+  _vdir="${_vdir%\"}"; _vdir="${_vdir#\"}"; _vdir="${_vdir%\'}"; _vdir="${_vdir#\'}"
+  [ -n "$_vdir" ] && CAMWATCH_VIDEO_DIR="$_vdir"
+fi
+VIDEO_DIR="${CAMWATCH_VIDEO_DIR:-$APP_DIR/data/test_videos}"
+mkdir -p "$VIDEO_DIR" 2>/dev/null || true
 resolve_video() {
   case "$1" in
     */*) printf '%s' "$1" ;;

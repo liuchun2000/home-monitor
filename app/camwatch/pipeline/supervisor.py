@@ -68,6 +68,7 @@ class Supervisor:
         pose: Any = None,
         face: Any = None,
         on_incident: Callable[[Incident], None] | None = None,
+        recorder: Any = None,
     ) -> None:
         self.settings = settings
         self.db = db
@@ -77,6 +78,8 @@ class Supervisor:
         self.face = face
         self.stream_factory = stream_factory
         self.on_incident = on_incident
+        # D1：事件触发录像管理器（与 worker 共享；None=不录制）
+        self.recorder = recorder
 
         self.workers: dict[str, CameraWorker] = {}
         self._signatures: dict[str, str] = {}
@@ -118,6 +121,7 @@ class Supervisor:
                     pose=self.pose,
                     face=self.face,
                     on_incident=self.on_incident,
+                    recorder=self.recorder,
                 )
                 self.workers[cam.id] = worker
                 self._signatures[cam.id] = sig
@@ -201,6 +205,7 @@ class Supervisor:
                     pose=self.pose,
                     face=self.face,
                     on_incident=self.on_incident,
+                    recorder=self.recorder,
                 )
                 self.workers[camera_id] = worker
                 self._signatures[camera_id] = self._signature(cam, resolved)

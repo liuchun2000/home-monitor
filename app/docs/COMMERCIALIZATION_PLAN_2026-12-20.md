@@ -1,8 +1,9 @@
 # 商用化能力扩展：修改方案与改动评估
 
 > 日期：2026-12-20
-> 性质：**仅方案与评估，本轮未修改任何代码、配置或数据**
-> 依据：`camwatch/` 全部源码、`mediamtx.yml`、`scripts/start_all.sh`、22 项自测、既有评估报告
+> 性质：**仅方案与评估，未修改任何代码、配置或数据**（2026-12-20 19:52 已按当前版本复核，见 §0.1）
+> 依据：`camwatch/` 全部源码、`mediamtx.yml`、`scripts/start_all.sh`、24 项自测、既有评估报告
+> 三项产品取舍已确认：① 事件录像用现有 640px 主环帧（高清待需求触发再做）；② 静默期不补发；③ 撤防不停流
 
 ## 0. 范围
 
@@ -32,6 +33,35 @@
 2. **策略层与识别层解耦**：通知策略、布防、健康告警都做在 `on_incident` 回调/独立服务层，不侵入 `sampler.py` 的状态机；录像与评估复用已有窗口/证据数据。
 3. **每项都带回退开关**：新增能力默认关闭或可一键关掉，行为回到当前版本。
 4. **先复用现成组件**：`on_incident`、`CameraStatus`、`/api/health`、`FrameRing`、mediamtx 的 HLS/录制能力，能不写新链路就不写。
+
+### 0.1 与当前版本的一致性核对（2026-12-20 19:52 复核）
+
+方案初稿写于 10:19；此后仓库又合入 4 笔人脸识别相关提交（13:27 / 13:42 / 14:05 / 15:09），改动集中在 `sampler.py`、`models.py`、`config.py`。逐条复核结论：**方案可继续实施，无需返工，仅行号漂移 + 少量适配**。
+
+| 锚点 | 方案记录 | 当前版本 | 结论 |
+|---|---|---|---|
+| 通知装配 | `deps.py:164 on_incident=notifier.publish` | 同位置，实际为 `notifier.publish if notifier else None` | 语义一致 |
+| 通知实现 | `notify.py: MqttNotifier/NoopNotifier/build_notifier` | 未变 | 一致 |
+| 事件落库回调 | `sampler.py:2382` | `_emit` 在 2429，落库 2514、回调 2523 | 行号漂移，语义一致 |
+| 规则评估入口 | `sampler.py _step_rule` | 907 | 一致 |
+| worker 同步 | `supervisor.py:87 sync/_signature` | 未变 | 一致 |
+| 单帧证据 | `FrameRing` 300 帧 | 未变 | 一致 |
+| 模型字段 | `Incident.note` / `review_status` | 未变；另新增 `coarse_notified`/`candidate_first` 一等字段 | 一致（新字段利于评估） |
+| 分层证据 | `evidence.gates/vlm_*/window_*` | 全部保留 | 一致 |
+| 状态字段 | `CameraStatus` 离线/卡顿/VLM 字段 | 全部保留，另增 per-rule `rules[]`、`delay_queue` | 更丰富，E 组直接复用 |
+| 网关 | `record:no` / `hls:no` / `webrtc:no` | 未变 | 一致 |
+| 部署脚本 | `start_all.sh:27` 硬编码 `VIDEO_DIR` | 实际在 25 行，仍硬编码 | 一致 |
+| incidents API | 仅 `camera_id`+`limit` + note 端点 | `routes.py:591/608` 未变 | 一致 |
+| 验收基线 | 22 项自测 | 现为 24 项（新增 onvif/timezone/log_rotate/mqtt_notify） | 基线已更新 |
+
+**新增文件对方案的影响（均为利好或单点适配）：**
+- `timeutil.py` 统一 `Asia/Shanghai`：A 组静默时段、C 组日程直接复用其 `now_local()`，不再另写时区换算。
+- `rule_specs.py` 是预置规则的唯一事实来源，`sync_rules.py` 会覆盖线上规则 → **C 组把 `RuleArmPolicy` 放进 `EventRuleBase` 时，必须让 `sync_rules` 保留该字段**，否则一同步就丢布防矩阵。
+- `streaming/shared.py` 单 RTSP 连接共享帧源：D1 录像取帧从此处取最新帧 + `FrameRing` 前 5s，不新开连接。
+- `logrotate.py` 的"总量超限删最老"逻辑 → D4 `StorageManager` 可直接复用同一策略。
+- `discovery.py`（ONVIF）与方案无交叉。
+
+**结论**：A/B/D/F/G/H 不受影响可直接进入实施；C 组增加一条 sync_rules 适配要求；E 组因 `CameraStatus` 字段更全而更容易；D 组取帧路径按 shared 帧源微调。四波实施顺序维持不变。
 
 ---
 
@@ -64,7 +94,7 @@ class NotificationPolicy:
 - 实现同一 `Notifier` 协议，包裹真实 notifier；`deps.py` 里装配为 `on_incident = PolicyNotifier(MqttNotifier, db).publish`。
 - 决策顺序（对每条 incident）：
   1. 查摄像头策略（按 `incident.camera_id`）→ 无策略直接放行；
-  2. **静默时段**：按 `Asia/Shanghai`（已配置时区）判断当前时刻 + 星期，跨天窗口（如 22:00–07:00）用"起点 <= 现在 或 现在 <= 终点"判定；命中且 `allow_critical=True` 且 `severity=critical` → 放行；否则记为 `suppressed`（事件照常落库，不缓存补发，避免延迟误导）；
+  2. **静默时段**：复用 `timeutil.now_local()`（已统一 `Asia/Shanghai`）判断当前时刻 + 星期，跨天窗口（如 22:00–07:00）用"起点 <= 现在 或 现在 <= 终点"判定；命中且 `allow_critical=True` 且 `severity=critical` → 放行；否则记为 `suppressed`（事件照常落库，不缓存补发，避免延迟误导）——**已确认取舍：静默期不补发，时段结束不发历史消息，只落库 + 计数**；
   3. **去重/聚合**：`dedup_window_s > 0` 时以 `(camera, scope, type)` 为键在内存计数；窗口内首条放行并记 `aggregation_key`，后续只累计（`summary_notify=True` 时到窗口结束发一条摘要通知，主题 `camwatch/summary/...`）；
   4. 记录决策到事件 `evidence["notify_decision"] = {quiet, suppressed, dedup_skipped, group_count}` —— 这是评估"通知是否被策略吞掉"的唯一依据。
 - 策略状态（当前是否静默、抑制计数）暴露在 `/api/status` 的每路状态里，前端运行状态页显示"免打扰中 / 今日抑制 N 条"。
@@ -185,7 +215,7 @@ RuleArmPolicy: per rule_id → {home: bool, away: bool, night: bool, disarm: boo
 - 事件 `evidence` 增加 `arm_mode`（评估时按场景分层统计，如"在家模式的陌生人告警"要单独看）；
 - 静默时段（A）可以选择"按模式覆盖"（夜间模式自动启用该摄像头的 quiet window），但 A 的摄像头策略仍独立可配；
 - 标注（B）界面显示事发时的 `arm_mode`，帮助判断"家人回家被判陌生人"类误报；
-- 隐私边界：本次**不因撤防而停止拉流**（避免复杂化），只停规则评估；卧室/卫生间的画面采集最小化仍按现有建议由用户配置规则实现。
+- 隐私边界（**已确认取舍**）：**撤防不停流**——不因撤防而停止拉流，只停规则评估，保留实时预览；卧室/卫生间的画面采集最小化仍按现有建议由用户配置规则实现。
 
 **4) API / 前端**
 
@@ -219,7 +249,7 @@ RuleArmPolicy: per rule_id → {home: bool, away: bool, night: bool, disarm: boo
 
 **设计**：新增 `RecordingManager`（全局单例，每摄像头一个单线程执行器），在**门控通过/候选事件生成时**（`sampler.py` 中 `candidate` 落库或 `_submit_vlm` 之前）触发录制，不等 VLM 判定完成（事发到落库可达 15–120s，落库时才录已经晚了）：
 
-- 录制内容：从 `FrameRing` 取触发前 `pre_s=5s` 的帧（主环全尺寸帧；不足时用预取小图补，标记来源），加上触发后 `post_s=15s` 的实时帧；
+- 录制内容：从 `FrameRing` 取触发前 `pre_s=5s` 的帧（**已确认取舍：用现有 640px 主环帧编码，实现简单、时间对齐好；不额外开高清子码流——若要高清片段需再加一路 FFmpeg 录制，待需求触发再做**，文档已注明；不足时用预取小图补，标记来源），加上触发后 `post_s=15s` 的实时帧；
 - 编码：ffmpeg 子进程 + rawvideo pipe → `libx264`（`-preset ultrafast -crf 28`），固定 10fps；不足帧用上一帧补齐（`cv2.VideoWriter` 的 `mp4v` 兼容性差，不推荐）；ffmpeg 路径复用 `push_to_mediamtx.sh` 已依赖的二进制，配置 `CAMWATCH_FFMPEG`；
 - 停止条件：事件落库后 + `tail_s=2s` 停止；VLM 超时/失败时最多 `max_s=30s` 自动停，避免无限录制；候选事件被复核为误报仍保留片段（供评估）；
 - 输出：`data/clips/<camera_id>/<incident_id>.mp4`，回填 `Incident.clip_path` / `clip_meta {pre_s, post_s, fps, frames, codec, size_bytes}`；
@@ -460,17 +490,18 @@ flowchart LR
 
 ### 统一验收口径（沿用既有文档）
 
-- 功能验收：每组新增自测通过；现有 22 项测试全绿；`python -m camwatch.cli --check` 与 `bash -n` 通过；
+- 功能验收：每组新增自测通过；现有 24 项测试全绿；`python -m camwatch.cli --check` 与 `bash -n` 通过；
 - 行为验收：新开关全部关闭时，现有 API 返回与行为与本方案实施前一致（回归基线）；
 - 效果验收：H 组出第一版分层指标后，再按 `CAPACITY_ASSESSMENT §8` 的样本口径评估，不在没有数据时宣称任何准确率数字；
 - 明确边界：本方案不触及安全合规项，局域网/公网暴露面维持现状，部署文档须继续写明"不要裸奔 8080"。
 
 ---
 
-## 附：本次未采纳但记录备查的取舍
+## 附：已确认取舍与暂缓项
 
 1. **连续录像（7×24）不做**：用户明确只要事件触发；mediamtx 的 `record: yes` 保持注释状态。
-2. **通知不缓存补发**：静默期内只落库 + 计数，时段结束不补发历史告警，避免用户看到过期消息产生误判；若后续需要摘要，走 A 组的 `summary_notify`。
-3. **标注不直接训练模型**：家庭样本量不足以微调，定位为评估集/阈值标定/few-shot 素材；自动调阈值暂不做。
-4. **撤防不停流**：只停规则评估，保留实时预览；隐私场景仍靠"少开规则 + 隐私区"实现。
-5. **WebRTC 暂列可选**：先 HLS；WebRTC 的 UDP 端口映射与浏览器兼容成本高于收益。
+2. **静默期不补发（✅ 已确认）**：静默期内只落库 + 计数，时段结束不发历史消息，避免用户看到过期消息产生误判；若后续需要摘要，走 A 组的 `summary_notify`。
+3. **事件录像画质（✅ 已确认）**：用现有 640px 主环帧编码，不额外开高清子码流；若要高清片段需再加一路 FFmpeg 录制，待需求触发再做。
+4. **撤防不停流（✅ 已确认）**：只停规则评估，保留实时预览；隐私场景仍靠"少开规则 + 隐私区"实现。
+5. **标注不直接训练模型**：家庭样本量不足以微调，定位为评估集/阈值标定/few-shot 素材；自动调阈值暂不做。
+6. **WebRTC 暂列可选**：先 HLS；WebRTC 的 UDP 端口映射与浏览器兼容成本高于收益。

@@ -169,6 +169,8 @@ class RuleRuntime:
         # 块①：重试对同一帧窗口重提交，不重走门控/不重发候选。
         self.retry_frames: list[Any] = []      # 首次送 VLM 的帧，重试复用
         self.retry_pending: bool = False       # 冷却到期后是否要重试同一帧窗口
+        # D1：本轮触发对应的事件录像句柄（门控通过即开始录，事件落库后绑定 incident id）
+        self.recording: Any = None
         # 全局 VLM 队列繁忙属于跨摄像头资源竞争，不是本摄像头的事件冷却。
         # 单独记录等待截止，保留事件窗口重试，避免 A 的请求让 B 进入 COOLDOWN。
         self.resource_wait_until: float = 0.0
@@ -196,6 +198,7 @@ class CameraWorker:
         pose: Any = None,
         face: Any = None,
         on_incident: Callable[[Incident], None] | None = None,
+        recorder: Any = None,
     ) -> None:
         self.camera = camera
         self.settings = settings
@@ -205,6 +208,8 @@ class CameraWorker:
         self.pose = pose
         self.face = face
         self.on_incident = on_incident
+        # D1：事件触发录像管理器（None=不录制，兼容旧测试与手写 worker）
+        self.recorder = recorder
         self.runtimes: dict[str, RuleRuntime] = {r.id: RuleRuntime(r) for r in rules}
         # C1：仅当存在 motion 模式规则且全局开关开启时才算帧差，零多余开销。
         motion_rules = [r for r in rules if r.trigger_mode == TriggerMode.MOTION]
@@ -379,6 +384,12 @@ class CameraWorker:
         self._executor.shutdown(wait=False, cancel_futures=True)
         # 证据后台任务写库需要 db 仍可用，因此先等它收尾再关库
         self._evidence_executor.shutdown(wait=True, cancel_futures=False)
+        # D1：停止该摄像头进行中的事件录像（已绑定事件的片段仍会正常收尾）
+        if self.recorder is not None:
+            try:
+                self.recorder.cancel_camera(self.camera.id)
+            except Exception:  # noqa: BLE001
+                pass
         self._update_status(state=PipelineState.STOPPED, message="已停止")
 
     # ---------------------------------------------------------------- prefetch (P1-3)
@@ -981,6 +992,7 @@ class CameraWorker:
                 return
             rt.window = [FrameItem(ts, frame, detections)]
             rt.trigger_ts = ts
+            self._start_recording(rt, ts)
             self._submit_vlm(rt)
             return
 
@@ -1047,6 +1059,8 @@ class CameraWorker:
         rt.trigger_ts = ts
         rt.last_active_ts = ts
         rt.window = self._build_window(ts, ts, rule.pre_buffer_s)
+        # D1：门控通过即开始录像（不等 VLM 判定：事发到落库可达 15–120s）
+        self._start_recording(rt, ts)
         # 以人脸为准：人脸判 stranger 后不调用 VLM，直接落库告警（跳过候选先行流程，
         # 因为候选先行是为"等 VLM 复核"设计的，这里没有 VLM 复核可等）。
         if (
@@ -2426,6 +2440,31 @@ class CameraWorker:
         return emitted
 
     # ---------------------------------------------------------------- emit
+    def _start_recording(self, rt: RuleRuntime, trigger_ts: float) -> None:
+        """D1：门控通过/定时规则提交时启动事件录像；任何失败都不影响主链路。"""
+        if self.recorder is None:
+            return
+        pre_s = float(getattr(self.settings, "clip_pre_s", 5.0) or 0.0)
+        pre_frames: list[Any] = []
+        if pre_s > 0:
+            # 优先主环全尺寸帧（640px，时间对齐好）；没有时才用预取小图兜底
+            pre_frames = self.ring.window(trigger_ts - pre_s, trigger_ts)
+            if not pre_frames:
+                pre_frames = self.thumb_ring.window(trigger_ts - pre_s, trigger_ts)
+        try:
+            handle = self.recorder.start(
+                self.camera.id,
+                rt.rule.id,
+                pre_frames,
+                self.latest_frame,
+                trigger_ts=trigger_ts,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("事件录像启动失败 camera=%s rule=%s: %s", self.camera.id, rt.rule.id, exc)
+            return
+        if handle is not None:
+            rt.recording = handle
+
     def _emit(
         self,
         rt: RuleRuntime,
@@ -2512,6 +2551,12 @@ class CameraWorker:
             incident.review_status = review_status
         incident.coarse_notified = bool(notify)
         self.db.add_incident(incident)
+        # D1/D2：把本轮门控通过时启动的录像绑定到事件（编码完成后改名并回填 clip_path）
+        if self.recorder is not None and rt.recording is not None:
+            try:
+                self.recorder.bind(rt.recording, incident.id)
+            except Exception as exc:  # noqa: BLE001 - 绑定失败不影响事件落库/告警
+                logger.warning("事件录像绑定失败: %s", exc)
         if evidence_pending:
             snap = _EvidenceSnapshot(rule=rule, window=list(rt.window), trigger_ts=rt.trigger_ts)
             try:

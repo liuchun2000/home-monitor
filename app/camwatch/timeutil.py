@@ -72,6 +72,40 @@ def now_iso() -> str:
     return now_local().isoformat()
 
 
+def normalize_time_bound(value: Any, *, end_of_day: bool = False) -> str:
+    """把查询/表单时间统一成配置时区的 ISO 8601；空值返回空串。
+
+    - 纯日期 ``YYYY-MM-DD``：from 取当天 00:00:00，to（end_of_day=True）取当天 23:59:59.999999；
+    - 带偏移（``Z`` / ``+08:00``）的 ISO：保持绝对时刻，仅转成配置时区；
+    - 无时区的日期时间（如浏览器 datetime-local 的 ``2026-12-20T10:00``）：按配置时区解释；
+    - 解析失败抛 ValueError（由路由转成 400，避免脏参数静默返回空结果）。
+
+    历史数据里 UTC 与本地混存时，SQL 侧应使用 ``julianday()`` 比较绝对时刻，
+    不要把这里输出的字符串直接做字典序比较。
+    """
+    if value is None:
+        return ""
+    text = str(value).strip()
+    if not text:
+        return ""
+    if len(text) == 10 and text[4] == "-" and text[7] == "-":
+        try:
+            day = datetime.fromisoformat(text)
+        except ValueError as exc:
+            raise ValueError(f"无法解析时间: {value!r}") from exc
+        if end_of_day:
+            day = day.replace(hour=23, minute=59, second=59, microsecond=999999)
+        return day.replace(tzinfo=_tz).isoformat()
+    candidate = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+    try:
+        dt = datetime.fromisoformat(candidate)
+    except ValueError as exc:
+        raise ValueError(f"无法解析时间: {value!r}") from exc
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=_tz)
+    return dt.astimezone(_tz).isoformat()
+
+
 def mono_to_local_iso(mono_ts: float) -> str:
     """把 ``time.monotonic()`` 坐标系的帧时间戳反推成墙上时间（配置时区）。
 
@@ -110,13 +144,23 @@ def to_local_iso(value: Any) -> Any:
     return dt.astimezone(_tz).isoformat()
 
 
+def epoch_to_local_iso(ts: Any) -> str:
+    """把 Unix 时间戳（秒，``time.time()``）转成配置时区的 ISO 8601；非法值返回空串。"""
+    try:
+        return datetime.fromtimestamp(float(ts), _tz).isoformat()
+    except (TypeError, ValueError, OSError, OverflowError):
+        return ""
+
+
 __all__ = [
     "DEFAULT_TIMEZONE",
     "configure_timezone",
+    "epoch_to_local_iso",
     "get_timezone",
     "get_timezone_name",
     "now_local",
     "now_iso",
     "mono_to_local_iso",
+    "normalize_time_bound",
     "to_local_iso",
 ]

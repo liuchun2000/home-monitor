@@ -8,12 +8,16 @@
 
 from __future__ import annotations
 
+import csv
+import io
+import json
 import logging
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
@@ -23,18 +27,31 @@ from ..discovery import (
     discover as onvif_discover,
     get_stream_uris as onvif_get_stream_uris,
 )
+from ..evaluation import (
+    EVAL_EXPORT_COLUMNS,
+    INCIDENT_EXPORT_COLUMNS,
+    evaluation_export_row,
+    incident_export_row,
+    miss_report_export_row,
+    summarize,
+)
 from ..models import (
+    AnnotationEvent,
+    AnnotationLabel,
     Camera,
     CameraBase,
     EventRule,
     EventRuleBase,
     Incident,
+    MissReport,
+    MissReportKind,
     Space,
     SpaceBase,
 )
+from ..recording import resolve_clip_path
 from ..rule_specs import DEFAULT_PROMPT, DEFAULT_VLM_SCHEMA, PRESET_RULES
 from ..streaming.source import VideoStream, resolve_url
-from ..timeutil import get_timezone_name
+from ..timeutil import get_timezone_name, normalize_time_bound, now_local
 from .deps import AppState, get_state
 
 router = APIRouter(prefix="/api")
@@ -73,6 +90,18 @@ def _validate_camera_rules(rules: Any) -> None:
             validate_overrides(overrides)
         except ValueError as exc:
             raise HTTPException(400, f"规则 overrides 非法: {exc}") from exc
+
+
+def _validate_notify_policy(policy: Any) -> None:
+    """A 组：校验摄像头级通知策略，非法返回 400（而非模型构造时 500）。"""
+    if policy is None:
+        return
+    from ..models import NotificationPolicy
+
+    try:
+        NotificationPolicy.model_validate(policy)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(400, f"通知策略非法: {exc}") from exc
 
 
 def _touch(model: Any) -> Any:
@@ -118,11 +147,12 @@ def _merge(base: BaseModel, patch: dict[str, Any]) -> dict[str, Any]:
 
 
 # --------------------------------------------------------------------------- meta
-@router.get("/health")
-def health() -> dict[str, Any]:
-    st: AppState = get_state()
+def _health_payload(st: AppState) -> dict[str, Any]:
     comp = st.component_status()
     vlm_ok, vlm_error = _probe_vlm(st.settings, st.stub)
+    mode = str(getattr(st.settings, "preview_mode", "auto") or "auto").lower()
+    if mode not in ("auto", "hls", "snapshot"):
+        mode = "auto"
     return {
         "ok": True,
         "stub": st.stub,
@@ -141,7 +171,39 @@ def health() -> dict[str, Any]:
         # C3：全局 VLM 队列的实时状态（未装配时为 None）
         "vlm_queue": st.vlm_executor.stats() if st.vlm_executor is not None else None,
         "errors": comp["errors"],
+        # G 组：前端实时预览配置（auto/hls/snapshot + HLS 基地址）
+        "preview": {
+            "mode": mode,
+            "hls_base_url": getattr(st.settings, "hls_base_url", ""),
+        },
+        # D 组：片段存储用量 + 录制运行态（供运维与健康告警查看）
+        "storage": st.recorder.storage_status() if st.recorder is not None else None,
+        "recording": st.recorder.stats() if st.recorder is not None else None,
     }
+
+
+@router.get("/health")
+def health() -> dict[str, Any]:
+    return _health_payload(get_state())
+
+
+@router.get("/health/alerts")
+def health_alerts() -> dict[str, Any]:
+    """E 组：系统健康告警接口（摄像头离线/画面卡死/VLM 不可达/片段存储水位）。
+
+    按需评估：调用方按自身频率轮询，持续时间达 health_sustain_s 后进入 alerts，
+    未达阈值进入 pending，条件消失记录 recovered。本版本只提供接口，不推送/不建页面。
+    """
+    st = get_state()
+    info = _health_payload(st)
+    rows = st.supervisor.all_status()
+    monitor = st.health_monitor
+    if monitor is None:
+        from ..health import HealthMonitor
+
+        monitor = HealthMonitor(st.settings)
+        st.health_monitor = monitor
+    return monitor.evaluate(rows, info, info.get("storage"))
 
 
 # --------------------------------------------------------------------------- spaces
@@ -209,6 +271,8 @@ def update_camera(camera_id: str, payload: dict[str, Any]) -> Camera:
     if cam is None:
         raise HTTPException(404, "摄像头不存在")
     _validate_camera_rules(payload.get("rules"))
+    if "notify_policy" in payload:
+        _validate_notify_policy(payload.get("notify_policy"))
     if "space_id" in payload and payload["space_id"] and st.db.get_space(payload["space_id"]) is None:
         raise HTTPException(400, "space_id 不存在")
     cam = Camera(**_merge(cam, payload))
@@ -577,15 +641,21 @@ def delete_rule(rule_id: str) -> dict[str, bool]:
 
 
 # --------------------------------------------------------------------------- incidents
-def _cleanup_evidence_files(items: list[Incident]) -> None:
-    """删除已删事件对应的证据图；文件缺失不应影响事件删除本身。"""
+def _cleanup_evidence_files(items: list[Incident], clips_dir: str | None = None) -> None:
+    """删除已删事件对应的证据图与录像片段；文件缺失不应影响事件删除本身。"""
     for item in items:
-        if not item.frame_path:
-            continue
-        try:
-            Path(item.frame_path).unlink(missing_ok=True)
-        except OSError as exc:
-            logger.warning("事件已删除，但证据图清理失败 %s: %s", item.frame_path, exc)
+        if item.frame_path:
+            try:
+                Path(item.frame_path).unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning("事件已删除，但证据图清理失败 %s: %s", item.frame_path, exc)
+        if item.clip_path and clips_dir:
+            clip = resolve_clip_path(clips_dir, item.clip_path)
+            if clip is not None:
+                try:
+                    clip.unlink(missing_ok=True)
+                except OSError as exc:
+                    logger.warning("事件已删除，但录像片段清理失败 %s: %s", item.clip_path, exc)
 
 
 @router.get("/incidents", response_model=list[Incident])
@@ -594,6 +664,121 @@ def list_incidents(
     limit: int = Query(default=200, ge=1, le=1000),
 ) -> list[Incident]:
     return get_state().db.list_incidents(camera_id=camera_id, limit=limit)
+
+
+# D3：检索 / 分页 / 导出。旧 /api/incidents 保留不动，避免破坏现有客户端与轮询。
+def _time_bound(value: str | None, *, end_of_day: bool = False) -> str:
+    try:
+        return normalize_time_bound(value, end_of_day=end_of_day)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+def _check_time_range(from_ts: str, to_ts: str) -> None:
+    if not (from_ts and to_ts):
+        return
+    try:
+        if datetime.fromisoformat(to_ts) < datetime.fromisoformat(from_ts):
+            raise HTTPException(400, "结束时间不能早于开始时间")
+    except ValueError as exc:
+        raise HTTPException(400, f"时间范围不合法: {exc}") from exc
+
+
+def _check_optional_annotation_label(label: str | None) -> str | None:
+    if not label:
+        return None
+    _check_annotation_label(label)
+    return label
+
+
+@router.get("/incidents/search")
+def search_incidents(
+    camera_id: str | None = None,
+    space_id: str | None = None,
+    incident_type: str | None = None,
+    severity: str | None = None,
+    annotation_label: str | None = None,
+    review_status: str | None = None,
+    from_: str | None = Query(default=None, alias="from"),
+    to: str | None = None,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=200),
+    sort: str = Query(default="ts_desc"),
+) -> dict[str, Any]:
+    """事件检索：按时间/类型/级别/空间/标注/机器复核状态筛选并分页。"""
+    if sort not in {"ts_desc", "ts_asc"}:
+        raise HTTPException(400, "sort 仅支持 ts_desc / ts_asc")
+    from_ts = _time_bound(from_)
+    to_ts = _time_bound(to, end_of_day=True)
+    _check_time_range(from_ts, to_ts)
+    label = _check_optional_annotation_label(annotation_label)
+    items, total = get_state().db.search_incidents(
+        camera_id=camera_id or None,
+        space_id=space_id or None,
+        incident_type=incident_type or None,
+        severity=severity or None,
+        annotation_label=label,
+        review_status=review_status or None,
+        from_ts=from_ts,
+        to_ts=to_ts,
+        page=page,
+        page_size=page_size,
+        sort=sort,
+    )
+    return {"items": items, "total": total, "page": page, "page_size": page_size}
+
+
+@router.get("/incidents/export.csv")
+def export_incidents_csv(
+    camera_id: str | None = None,
+    space_id: str | None = None,
+    incident_type: str | None = None,
+    severity: str | None = None,
+    annotation_label: str | None = None,
+    review_status: str | None = None,
+    from_: str | None = Query(default=None, alias="from"),
+    to: str | None = None,
+    sort: str = Query(default="ts_desc"),
+) -> Response:
+    """按筛选条件导出事件 CSV（上限 5000 行；超出时响应头 X-Export-Truncated=1）。"""
+    if sort not in {"ts_desc", "ts_asc"}:
+        raise HTTPException(400, "sort 仅支持 ts_desc / ts_asc")
+    from_ts = _time_bound(from_)
+    to_ts = _time_bound(to, end_of_day=True)
+    _check_time_range(from_ts, to_ts)
+    label = _check_optional_annotation_label(annotation_label)
+    limit = 5000
+    items, total = get_state().db.search_incidents(
+        camera_id=camera_id or None,
+        space_id=space_id or None,
+        incident_type=incident_type or None,
+        severity=severity or None,
+        annotation_label=label,
+        review_status=review_status or None,
+        from_ts=from_ts,
+        to_ts=to_ts,
+        page=1,
+        page_size=limit,
+        sort=sort,
+    )
+    buf = io.StringIO()
+    buf.write("\ufeff")  # BOM：Excel 直接打开中文不乱码
+    writer = csv.DictWriter(
+        buf, fieldnames=INCIDENT_EXPORT_COLUMNS, extrasaction="ignore", lineterminator="\n"
+    )
+    writer.writeheader()
+    for item in items:
+        writer.writerow(incident_export_row(item))
+    stamp = now_local().strftime("%Y%m%d-%H%M")
+    return Response(
+        content=buf.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="camwatch-incidents-{stamp}.csv"',
+            "X-Export-Total": str(total),
+            "X-Export-Truncated": "1" if total > len(items) else "0",
+        },
+    )
 
 
 class IncidentNoteIn(BaseModel):
@@ -613,31 +798,80 @@ def update_incident_note(incident_id: str, payload: IncidentNoteIn) -> Incident:
     return item
 
 
+# B 组：事件标注（状态 + 说明 + 处理人 + 时间线）。与 C2 的 review_status（机器复核）分离。
+class IncidentAnnotationIn(BaseModel):
+    label: str = Field(default="unreviewed", max_length=32)
+    reason: str = Field(default="", max_length=2000)
+    actor: str = Field(default="", max_length=64)
+
+
+class IncidentBatchAnnotateIn(IncidentAnnotationIn):
+    ids: list[str] = Field(default_factory=list)
+
+
+def _check_annotation_label(label: str) -> None:
+    valid = {e.value for e in AnnotationLabel}
+    if label not in valid:
+        raise HTTPException(400, f"未知标注状态: {label}（可选 {sorted(valid)}）")
+
+
+@router.patch("/incidents/{incident_id}/annotation", response_model=Incident)
+def update_incident_annotation(incident_id: str, payload: IncidentAnnotationIn) -> Incident:
+    _check_annotation_label(payload.label)
+    item = get_state().db.update_incident_annotation(
+        incident_id, payload.label, payload.reason.strip(), payload.actor.strip()
+    )
+    if item is None:
+        raise HTTPException(404, "事件不存在")
+    return item
+
+
+@router.get("/incidents/{incident_id}/annotations", response_model=list[AnnotationEvent])
+def get_incident_annotations(incident_id: str) -> list[AnnotationEvent]:
+    st = get_state()
+    if st.db.get_incident(incident_id) is None:
+        raise HTTPException(404, "事件不存在")
+    return st.db.list_incident_annotations(incident_id)
+
+
+@router.post("/incidents/batch-annotate")
+def batch_annotate_incidents(payload: IncidentBatchAnnotateIn) -> dict[str, Any]:
+    """批量标注（先勾选多条事件再统一设状态/说明/处理人）。"""
+    _check_annotation_label(payload.label)
+    updated = get_state().db.batch_annotate_incidents(
+        payload.ids, payload.label, payload.reason.strip(), payload.actor.strip()
+    )
+    return {"ok": True, "updated": len(updated)}
+
+
 # 集合级端点（批量删除 / 清空）注册在 /incidents/{incident_id} 之前：
 # 顺序无关紧要（方法/路径段数不同不会真正冲突），但集中放在一起更清晰。
 @router.post("/incidents/batch-delete")
 def batch_delete_incidents(payload: IncidentIdsIn) -> dict[str, Any]:
-    """按 id 批量删除事件并清理各自证据图，返回实际删除条数。"""
-    removed = get_state().db.delete_incidents(payload.ids)
-    _cleanup_evidence_files(removed)
+    """按 id 批量删除事件并清理各自证据图/片段，返回实际删除条数。"""
+    st = get_state()
+    removed = st.db.delete_incidents(payload.ids)
+    _cleanup_evidence_files(removed, st.settings.clips_dir)
     return {"ok": True, "deleted": len(removed)}
 
 
 @router.delete("/incidents")
 def clear_incidents() -> dict[str, Any]:
-    """清空全部事件并清理证据图，返回实际删除条数。"""
-    removed = get_state().db.clear_incidents()
-    _cleanup_evidence_files(removed)
+    """清空全部事件并清理证据图/片段，返回实际删除条数。"""
+    st = get_state()
+    removed = st.db.clear_incidents()
+    _cleanup_evidence_files(removed, st.settings.clips_dir)
     return {"ok": True, "deleted": len(removed)}
 
 
 @router.delete("/incidents/{incident_id}")
 def delete_incident(incident_id: str) -> dict[str, bool]:
-    item = get_state().db.delete_incident(incident_id)
+    st = get_state()
+    item = st.db.delete_incident(incident_id)
     if item is None:
         raise HTTPException(404, "事件不存在")
-    # 证据图与事件一并清理；文件缺失不影响删除事件本身。
-    _cleanup_evidence_files([item])
+    # 证据图与片段一并清理；文件缺失不影响删除事件本身。
+    _cleanup_evidence_files([item], st.settings.clips_dir)
     return {"ok": True}
 
 
@@ -651,6 +885,64 @@ def incident_frame(incident_id: str) -> FileResponse:
     if not item.frame_path or not path.exists():
         raise HTTPException(404, "该事件没有证据图")
     return FileResponse(path, media_type="image/jpeg")
+
+
+def _parse_byte_range(header: str, size: int) -> tuple[int, int]:
+    """解析单段 Range: bytes=start-end；非法抛 416（响应带 Content-Range: bytes */size）。"""
+    def bad() -> HTTPException:
+        return HTTPException(
+            416, "Range 不满足", headers={"Content-Range": f"bytes */{size}"}
+        )
+
+    text = (header or "").strip()
+    if not text.lower().startswith("bytes="):
+        raise bad()
+    spec = text.split("=", 1)[1].split(",", 1)[0].strip()
+    if "-" not in spec:
+        raise bad()
+    start_s, end_s = spec.split("-", 1)
+    try:
+        if not start_s:  # bytes=-N：最后 N 字节
+            length = int(end_s)
+            if length <= 0:
+                raise bad()
+            start = max(0, size - length)
+            end = size - 1
+        else:
+            start = int(start_s)
+            end = int(end_s) if end_s else size - 1
+    except ValueError:
+        raise bad() from None
+    if start < 0 or start >= size or end < start:
+        raise bad()
+    end = min(end, size - 1)
+    return start, end
+
+
+@router.get("/incidents/{incident_id}/clip")
+def incident_clip(incident_id: str, request: Request) -> Response:
+    """D2：回放事件触发录像片段（video/mp4）；支持单段 Range 以便前端拖动。"""
+    st = get_state()
+    item = st.db.get_incident(incident_id)
+    if item is None:
+        raise HTTPException(404, "事件不存在")
+    if not item.clip_path:
+        raise HTTPException(404, "该事件没有录像片段")
+    path = resolve_clip_path(st.settings.clips_dir, item.clip_path)
+    if path is None or not path.exists() or not path.is_file():
+        raise HTTPException(404, "录像片段文件不存在（可能已被保留策略清理）")
+    size = path.stat().st_size
+    range_header = request.headers.get("range")
+    headers = {"Accept-Ranges": "bytes", "Cache-Control": "no-store"}
+    if range_header:
+        start, end = _parse_byte_range(range_header, size)
+        with path.open("rb") as fh:
+            fh.seek(start)
+            chunk = fh.read(end - start + 1)
+        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+        headers["Content-Length"] = str(len(chunk))
+        return Response(content=chunk, status_code=206, media_type="video/mp4", headers=headers)
+    return FileResponse(path, media_type="video/mp4", headers=headers)
 
 
 # --------------------------------------------------------------------------- faces (P1)
@@ -943,6 +1235,11 @@ def pipeline_status() -> list[dict[str, Any]]:
             row["queue_alert"] = vq.get("backlog_reason", "")
         else:
             row["queue_alert"] = ""
+        # A 组：通知策略运行态（当前是否静默、今日抑制条数），供运行状态页展示。
+        if st.policy_notifier is not None:
+            row["notify"] = st.policy_notifier.describe(row.get("camera_id", ""))
+        else:
+            row["notify"] = None
     return rows
 
 
@@ -951,3 +1248,166 @@ def pipeline_sync() -> dict[str, Any]:
     st = get_state()
     states = st.supervisor.sync()
     return {"ok": True, "workers": states, "at": time.time()}
+
+
+# --------------------------------------------------------------------------- evaluation (H)
+class MissReportIn(BaseModel):
+    camera_id: str
+    rule_id: str = Field(default="", max_length=64)
+    start_ts: str
+    end_ts: str
+    kind: str = Field(default=MissReportKind.MISSED.value, max_length=32)
+    reason: str = Field(default="", max_length=1000)
+    created_by: str = Field(default="", max_length=64)
+
+
+def _miss_report_kinds() -> set[str]:
+    return {e.value for e in MissReportKind}
+
+
+@router.post("/evaluation/miss-reports", response_model=MissReport)
+def create_miss_report(payload: MissReportIn) -> MissReport:
+    """标记漏报 / 负样本区间：框选"这段时间发生了 X 但系统没报"。"""
+    st = get_state()
+    if st.db.get_camera(payload.camera_id) is None:
+        raise HTTPException(404, "摄像头不存在")
+    if payload.kind not in _miss_report_kinds():
+        raise HTTPException(
+            400, f"未知区间类型: {payload.kind}（可选 {sorted(_miss_report_kinds())}）"
+        )
+    rule_id = payload.rule_id.strip()
+    if rule_id and st.db.get_rule(rule_id) is None:
+        raise HTTPException(400, f"规则不存在: {rule_id}")
+    start_ts = _time_bound(payload.start_ts)
+    end_ts = _time_bound(payload.end_ts, end_of_day=True)
+    if not start_ts or not end_ts:
+        raise HTTPException(400, "开始/结束时间不能为空")
+    try:
+        if datetime.fromisoformat(end_ts) <= datetime.fromisoformat(start_ts):
+            raise HTTPException(400, "结束时间必须晚于开始时间")
+    except ValueError as exc:
+        raise HTTPException(400, f"时间格式不合法: {exc}") from exc
+    report = MissReport(
+        camera_id=payload.camera_id,
+        rule_id=rule_id,
+        start_ts=start_ts,
+        end_ts=end_ts,
+        kind=payload.kind,
+        reason=payload.reason.strip(),
+        created_by=payload.created_by.strip(),
+    )
+    return st.db.add_miss_report(report)
+
+
+@router.get("/evaluation/miss-reports", response_model=list[MissReport])
+def list_miss_reports(
+    camera_id: str | None = None,
+    from_: str | None = Query(default=None, alias="from"),
+    to: str | None = None,
+) -> list[MissReport]:
+    from_ts = _time_bound(from_)
+    to_ts = _time_bound(to, end_of_day=True)
+    _check_time_range(from_ts, to_ts)
+    return get_state().db.list_miss_reports(
+        from_ts=from_ts or None, to_ts=to_ts or None, camera_id=camera_id or None
+    )
+
+
+@router.delete("/evaluation/miss-reports/{report_id}")
+def delete_miss_report(report_id: str) -> dict[str, bool]:
+    if not get_state().db.delete_miss_report(report_id):
+        raise HTTPException(404, "漏报记录不存在")
+    return {"ok": True}
+
+
+@router.get("/evaluation/summary")
+def evaluation_summary(
+    from_: str | None = Query(default=None, alias="from"),
+    to: str | None = None,
+    group_by: str = Query(default="camera"),
+) -> dict[str, Any]:
+    """分层评估指标：确认/误报/漏报、召回、延迟分位、进程运行态快照。"""
+    if group_by not in {"camera", "rule"}:
+        raise HTTPException(400, "group_by 仅支持 camera / rule")
+    from_ts = _time_bound(from_)
+    to_ts = _time_bound(to, end_of_day=True)
+    _check_time_range(from_ts, to_ts)
+    st = get_state()
+    incidents, _ = st.db.search_incidents(
+        from_ts=from_ts or None,
+        to_ts=to_ts or None,
+        page=1,
+        page_size=1_000_000,
+        sort="ts_desc",
+    )
+    misses = st.db.list_miss_reports(from_ts=from_ts or None, to_ts=to_ts or None)
+    statuses: list[dict[str, Any]] = []
+    try:
+        statuses = [s.model_dump() for s in st.supervisor.all_status()]
+    except Exception as exc:  # noqa: BLE001 - 运行态快照失败不影响历史指标
+        logger.warning("评估汇总读取运行态失败: %s", exc)
+    queue = st.vlm_executor.stats() if st.vlm_executor is not None else None
+    return summarize(
+        incidents,
+        misses,
+        group_by=group_by,
+        from_ts=from_ts,
+        to_ts=to_ts,
+        statuses=statuses,
+        queue=queue,
+    )
+
+
+@router.get("/evaluation/export")
+def evaluation_export(
+    from_: str | None = Query(default=None, alias="from"),
+    to: str | None = None,
+    format: str = Query(default="csv"),
+) -> Response:
+    """导出评估集：事件（含标注/arm_mode/分层指标/clip 路径）+ 漏报报告；支持 csv/jsonl。"""
+    fmt = (format or "").strip().lower()
+    if fmt not in {"csv", "jsonl"}:
+        raise HTTPException(400, "format 仅支持 csv / jsonl")
+    from_ts = _time_bound(from_)
+    to_ts = _time_bound(to, end_of_day=True)
+    _check_time_range(from_ts, to_ts)
+    st = get_state()
+    limit = 5000
+    incidents, total = st.db.search_incidents(
+        from_ts=from_ts or None,
+        to_ts=to_ts or None,
+        page=1,
+        page_size=limit,
+        sort="ts_desc",
+    )
+    misses = st.db.list_miss_reports(from_ts=from_ts or None, to_ts=to_ts or None)
+    stamp = now_local().strftime("%Y%m%d-%H%M")
+    headers = {
+        "Content-Disposition": f'attachment; filename="camwatch-eval-{stamp}.{fmt}"',
+        "X-Export-Total": str(total + len(misses)),
+        "X-Export-Truncated": "1" if total > len(incidents) else "0",
+    }
+    if fmt == "jsonl":
+        lines: list[str] = []
+        for inc in incidents:
+            payload = {"record_type": "incident", **inc.model_dump(mode="json")}
+            lines.append(json.dumps(payload, ensure_ascii=False, default=str))
+        for report in misses:
+            payload = {"record_type": "miss_report", **report.model_dump(mode="json")}
+            lines.append(json.dumps(payload, ensure_ascii=False, default=str))
+        return Response(
+            content="\n".join(lines) + ("\n" if lines else ""),
+            media_type="application/x-ndjson; charset=utf-8",
+            headers=headers,
+        )
+    buf = io.StringIO()
+    buf.write("\ufeff")
+    writer = csv.DictWriter(
+        buf, fieldnames=EVAL_EXPORT_COLUMNS, extrasaction="ignore", lineterminator="\n"
+    )
+    writer.writeheader()
+    for inc in incidents:
+        writer.writerow(evaluation_export_row(inc))
+    for report in misses:
+        writer.writerow(miss_report_export_row(report))
+    return Response(content=buf.getvalue(), media_type="text/csv; charset=utf-8", headers=headers)

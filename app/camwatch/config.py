@@ -63,6 +63,26 @@ class Settings(BaseModel):
     db_path: str = Field(default_factory=lambda: os.getenv("CAMWATCH_DB", "data/camwatch.db"))
     evidence_dir: str = Field(default_factory=lambda: os.getenv("CAMWATCH_EVIDENCE_DIR", "data/evidence"))
 
+    # D 组：事件触发录像（非 7×24）与保留策略。
+    # 触发前取主环帧（640px）+ 触发后按 fps 取实时帧；ffmpeg 编码为 h264 mp4。
+    clips_enabled: bool = Field(
+        default_factory=lambda: os.getenv("CAMWATCH_CLIPS_ENABLED", "1") == "1"
+    )
+    clips_dir: str = Field(default_factory=lambda: os.getenv("CAMWATCH_CLIPS_DIR", "data/clips"))
+    clip_pre_s: float = Field(default_factory=lambda: float(os.getenv("CAMWATCH_CLIP_PRE_S", "5")))
+    clip_post_s: float = Field(default_factory=lambda: float(os.getenv("CAMWATCH_CLIP_POST_S", "15")))
+    clip_tail_s: float = Field(default_factory=lambda: float(os.getenv("CAMWATCH_CLIP_TAIL_S", "2")))
+    clip_max_s: float = Field(default_factory=lambda: float(os.getenv("CAMWATCH_CLIP_MAX_S", "30")))
+    clip_fps: int = Field(default_factory=lambda: int(os.getenv("CAMWATCH_CLIP_FPS", "10")))
+    clip_width: int = Field(default_factory=lambda: int(os.getenv("CAMWATCH_CLIP_WIDTH", "640")))
+    clips_retention_days: float = Field(
+        default_factory=lambda: float(os.getenv("CAMWATCH_CLIPS_RETENTION_DAYS", "7"))
+    )
+    clips_max_bytes: int = Field(
+        default_factory=lambda: int(os.getenv("CAMWATCH_CLIPS_MAX_BYTES", str(10 * 1024**3)))
+    )
+    ffmpeg_bin: str = Field(default_factory=lambda: os.getenv("CAMWATCH_FFMPEG", "ffmpeg"))
+
     # 媒体接入：应用只做拉流；摄像头推流目标(mediamtx)的地址，用于生成 pull_url 提示
     media_rtsp_base: str = Field(
         default_factory=lambda: os.getenv("CAMWATCH_MEDIA_RTSP_BASE", "rtsp://127.0.0.1:8554")
@@ -399,6 +419,37 @@ class Settings(BaseModel):
     )
     mqtt_qos: int = Field(default_factory=lambda: int(os.getenv("CAMWATCH_MQTT_QOS", "1")))
 
+    # A 组：通知策略全局默认值（摄像头可在自己的 notify_policy 覆盖；None 时沿用这里）。
+    # 静默时段高度依赖家庭习惯，全局默认为空（不静默），按摄像头配置即可。
+    # 去重窗口全局默认 0（不去重）；摄像头级 dedup_window_s>0 才聚合。
+    notify_dedup_s: float = Field(
+        default_factory=lambda: float(os.getenv("CAMWATCH_NOTIFY_DEDUP_S", "0"))
+    )
+    notify_summary: bool = Field(
+        default_factory=lambda: os.getenv("CAMWATCH_NOTIFY_SUMMARY", "0") == "1"
+    )
+
+    # G 组：实时预览模式。auto=优先 HLS（网关开启 hls: yes）失败回退快照轮询；
+    # hls=只用 HLS；snapshot=保持旧行为（/snapshot JPEG 轮询）。
+    preview_mode: str = Field(
+        default_factory=lambda: (os.getenv("CAMWATCH_PREVIEW_MODE", "auto") or "auto").strip().lower()
+    )
+    # HLS 基地址（如 http://192.168.1.10:8888）；留空时前端按当前主机名 + :8888 推导。
+    hls_base_url: str = Field(
+        default_factory=lambda: os.getenv("CAMWATCH_HLS_BASE_URL", "").strip().rstrip("/")
+    )
+
+    # E 组：系统健康告警接口阈值（持续 N 秒才报，避免启动/热更新抖动误报）。
+    health_sustain_s: float = Field(
+        default_factory=lambda: float(os.getenv("CAMWATCH_HEALTH_SUSTAIN_S", "60"))
+    )
+    health_disk_warn_ratio: float = Field(
+        default_factory=lambda: float(os.getenv("CAMWATCH_HEALTH_DISK_WARN", "0.8"))
+    )
+    health_disk_critical_ratio: float = Field(
+        default_factory=lambda: float(os.getenv("CAMWATCH_HEALTH_DISK_CRITICAL", "0.95"))
+    )
+
     # 服务
     # D11：默认只监听本机，避免家人库/证据图/RTSP 地址直接暴露到局域网；
     # 需要局域网访问时显式设置 CAMWATCH_HOST 并配置 CAMWATCH_API_TOKEN。
@@ -438,7 +489,7 @@ class Settings(BaseModel):
         _load_dotenv(env_path)
         s = cls()
         # 确保数据目录存在
-        dirs = [os.path.dirname(s.db_path), s.evidence_dir, s.face_dir]
+        dirs = [os.path.dirname(s.db_path), s.evidence_dir, s.face_dir, s.clips_dir]
         if s.log_file:
             dirs.append(os.path.dirname(s.log_file))
         for d in dirs:

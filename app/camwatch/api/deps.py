@@ -18,8 +18,11 @@ from typing import Any, Callable
 
 from ..config import Settings
 from ..db import Database
-from ..notify import Notifier, build_notifier
+from ..health import HealthMonitor
+from ..models import NotificationPolicy
+from ..notify import Notifier, PolicyNotifier, build_notifier
 from ..pipeline.supervisor import Supervisor
+from ..recording import RecordingManager
 from ..streaming.synthetic import SyntheticStream
 from ..vision.detector import Detector, StubDetector, YoloDetector
 from ..vision.face import StubFaceRecognizer
@@ -41,10 +44,15 @@ class AppState:
     pose: Any = None
     face: Any = None
     notifier: Notifier | None = None
+    policy_notifier: PolicyNotifier | None = None  # A 组：供状态 API 读取静默/抑制计数
     # C3：全局 VLM 调度器（enabled=False 时为透传包装），供状态 API 与 shutdown 用
     vlm_executor: GlobalVlmExecutor | None = None
     # D3/D14：组件"声明启用"与"真正可用"分开记录，供 /api/health 与 --check 暴露
     component_errors: dict[str, str] = field(default_factory=dict)
+    # D 组：事件触发录像管理器（None=未启用录制）
+    recorder: RecordingManager | None = None
+    # E 组：系统健康告警评估器（接口 GET /api/health/alerts 使用）
+    health_monitor: HealthMonitor | None = None
 
     def component_status(self) -> dict[str, Any]:
         """真实可用性：注入了组件才算 ready，失败原因写进 errors。"""
@@ -59,6 +67,8 @@ class AppState:
         self.supervisor.stop_all()
         if self.vlm_executor is not None:
             self.vlm_executor.close()
+        if self.recorder is not None:
+            self.recorder.close()
         if self.notifier is not None:
             self.notifier.close()
         self.db.close()
@@ -161,17 +171,43 @@ def build_state(settings: Settings | None = None) -> AppState:
 
     # P2：MQTT 通知。on_incident 在事件落库后被调用，把事件发布到 emqx 等总线。
     # 演示模式默认不发到真实 broker，除非显式开启 CAMWATCH_MQTT_ENABLED=1。
-    notifier = build_notifier(s)
-    on_incident = notifier.publish if notifier is not None else None
+    base_notifier = build_notifier(s)
+
+    # A 组：通知策略外挂层（静默/去重/critical 穿透）。策略为空时透传，行为同改造前。
+    # 全局默认策略：静默窗口留空（不静默），去重窗口取 settings.notify_dedup_s（默认 0=不去重）。
+    default_policy = NotificationPolicy(
+        enabled=True,
+        quiet_windows=[],
+        dedup_window_s=s.notify_dedup_s,
+        summary_notify=s.notify_summary,
+    )
+
+    def _get_policy(camera_id: str) -> NotificationPolicy | None:
+        cam = db.get_camera(camera_id) if camera_id else None
+        return cam.notify_policy if cam is not None else None
+
+    notifier: Notifier = PolicyNotifier(
+        base_notifier, _get_policy, db=db, default_policy=default_policy
+    )
+    on_incident = notifier.publish
+
+    # D 组：事件触发录像（门控通过即录片段）+ 保留策略；ffmpeg 缺失时自动降级为不录制。
+    recorder = RecordingManager(s, db)
+    recorder.start_background()
+    # E 组：健康告警（接口按需评估，不在此启动后台线程/推送）
+    health_monitor = HealthMonitor(s)
 
     supervisor = Supervisor(
         s, db, detector, vlm_for_workers, stream_factory=stream_factory, pose=pose, face=face,
-        on_incident=on_incident,
+        on_incident=on_incident, recorder=recorder,
     )
     return AppState(
         s, db, detector, vlm_for_workers, supervisor, stub, pose, face, notifier,
+        policy_notifier=notifier,
         vlm_executor=vlm_executor,
         component_errors=component_errors,
+        recorder=recorder,
+        health_monitor=health_monitor,
     )
 
 

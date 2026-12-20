@@ -1,0 +1,101 @@
+# camwatch 一键部署（Docker Compose）
+#
+# 用法（在 app/ 目录下）：
+#   cp deploy/.env.deploy.example .env
+#   docker compose -f deploy/docker-compose.yml --env-file .env up -d --build
+#   # 需要 MQTT 通知时再加 profile：... --profile mqtt up -d
+#
+# 持久化：宿主机 app/data/ 挂载到 /app/data（db/evidence/clips/known_faces/models/test_videos）。
+# 安全边界：默认只把 8080 映射到宿主机；局域网访问请配置 CAMWATCH_API_TOKEN 并自行限制来源，
+#           不要在公网裸奔（当前版本无多用户/HTTPS，建议只在内网或 VPN 后使用）。
+services:
+  camwatch:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    env_file:
+      - ../.env
+    environment:
+      # 容器内监听 0.0.0.0；宿主机端口由 ports 段控制
+      CAMWATCH_HOST: 0.0.0.0
+      CAMWATCH_PORT: 8080
+      # 服务名寻址（compose 默认网络）
+      CAMWATCH_MEDIA_RTSP_BASE: rtsp://mediamtx:8554
+      CAMWATCH_VLM_BASE_URL: http://ollama:11434/v1
+      # 容器内持久化路径（对应宿主机 ./data）
+      CAMWATCH_DB: /app/data/camwatch.db
+      CAMWATCH_EVIDENCE_DIR: /app/data/evidence
+      CAMWATCH_FACE_DIR: /app/data/known_faces
+      CAMWATCH_CLIPS_DIR: /app/data/clips
+      CAMWATCH_VIDEO_DIR: /app/data/test_videos
+      # YOLO/姿态权重放挂载目录，重建容器不丢
+      CAMWATCH_YOLO_MODEL: /app/data/models/yolov8n.pt
+      CAMWATCH_POSE_MODEL: /app/data/models/yolov8n-pose.pt
+    volumes:
+      - ../data:/app/data
+    ports:
+      - "${CAMWATCH_PORT:-8080}:8080"
+    depends_on:
+      mediamtx:
+        condition: service_started
+      ollama:
+        condition: service_started
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/api/health', timeout=3).status == 200 else 1)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 45s
+
+  mediamtx:
+    image: bluenviron/mediamtx:latest
+    restart: unless-stopped
+    volumes:
+      - ../mediamtx.yml:/mediamtx.yml:ro
+      - ../data/recordings:/recordings
+    ports:
+      - "8554:8554"   # RTSP：摄像头/推流接入，camwatch 容器内也经此拉流
+      - "8888:8888"   # HLS：网关开启 hls: yes 后供预览（G 组改造后使用）
+
+  ollama:
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    volumes:
+      - ../data/ollama:/root/.ollama
+    ports:
+      - "11434:11434"   # 可选：宿主机调试用，不需要可删
+    # GPU 加速：装入 nvidia-container-toolkit 后取消注释
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]
+
+  # 首次启动自动拉取 VLM 模型（ollama pull）。拉取完成后该一次性容器即退出。
+  ollama-init:
+    image: ollama/ollama:latest
+    restart: "no"
+    depends_on:
+      - ollama
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+    entrypoint:
+      - /bin/sh
+      - -c
+      - "until ollama list >/dev/null 2>&1; do sleep 2; done; ollama pull ${CAMWATCH_VLM_MODEL:-qwen2.5vl:7b}"
+
+  # 可选：MQTT 通知的 broker。仅当启用 MQTT（CAMWATCH_MQTT_ENABLED=1）时用 --profile mqtt 启动。
+  emqx:
+    image: emqx/emqx:5.8.3
+    profiles: ["mqtt"]
+    restart: unless-stopped
+    ports:
+      - "1883:1883"   # MQTT
+      - "18083:18083" # Dashboard（默认 admin/public，仅本地调试；公网请改密码）

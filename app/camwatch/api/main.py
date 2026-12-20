@@ -151,6 +151,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def favicon() -> FileResponse:
         return FileResponse(WEB_DIR / "index.html")
 
+    # G 组：本地化 hls.js（离线可部署）；前端在 auto/hls 模式且摄像头走 mediamtx 时使用。
+    @app.get("/vendor/hls.min.js", include_in_schema=False)
+    def hls_vendor() -> FileResponse:
+        return FileResponse(
+            WEB_DIR / "vendor" / "hls.min.js",
+            media_type="application/javascript",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
+
     return app
 
 

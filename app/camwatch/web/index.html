@@ -62,6 +62,31 @@
   .status-table .col-review{width:8%}.status-table .col-act{width:11%}
   .status-table .num{text-align:center}
   .status-table .act{white-space:nowrap}
+  /* 事件记录表：固定列宽比例（总宽 100%），避免自动布局把标注/操作撑宽、
+     把标题/依据和摄像头挤窄；窄屏时表格内部横向滚动 */
+  #incBody{overflow-x:auto}
+  .inc-table{table-layout:fixed;width:100%;min-width:1080px}
+  .inc-table th{white-space:nowrap;background:#f9fafb}
+  .inc-table td{overflow-wrap:anywhere}
+  .inc-table tbody tr:hover{background:#fafbfc}
+  .inc-table .col-sel{width:3%}
+  .inc-table .col-time{width:12%}
+  .inc-table .col-cam{width:9%}
+  .inc-table .col-type{width:9%}
+  .inc-table .col-title{width:25%}
+  .inc-table .col-conf{width:5%}
+  .inc-table .col-evid{width:9%}
+  .inc-table .col-ann{width:12%}
+  .inc-table .col-act{width:16%}
+  .inc-table .inc-time{font-size:11px;line-height:1.5}
+  .inc-table .inc-cam .cam-link{overflow-wrap:anywhere}
+  .inc-table .inc-title b{display:block}
+  .inc-table .inc-conf{text-align:left}
+  .inc-table .inc-evid .thumb{display:block;width:80px;height:48px;max-width:100%}
+  .inc-table .inc-ann .btn{margin-top:4px}
+  .inc-table .inc-actions{display:flex;flex-wrap:wrap;gap:4px;align-items:center}
+  .inc-table .inc-actions .btn{white-space:nowrap}
+  .inc-table .inc-actions .tag{white-space:nowrap}
   .queue-detail{font-size:11px;color:var(--muted);line-height:1.5}
   .queue-detail div{white-space:nowrap}
   .queue-detail div:first-child{color:var(--ink);font-weight:600}
@@ -96,6 +121,10 @@
   .face-item-time{font-size:11px;color:var(--muted);margin-top:2px}
   #evidenceModal .box{width:min(1200px,100%)}
   #evidencePreview{display:block;max-width:100%;max-height:78vh;margin:0 auto;object-fit:contain;border-radius:8px;background:#f3f4f6}
+  #clipModal .box{width:min(1000px,100%)}
+  #clipVideo{display:block;width:100%;max-height:74vh;background:#000;border-radius:8px}
+  #clipMsg{color:#94a3b8;font-size:13px;text-align:center;padding:28px 12px;background:#0b0f17;border-radius:8px}
+  .dash-cell-video{width:100%;height:100%;object-fit:contain;display:none;background:#000}
   /* 综合监控看板 */
   .dash-toolbar{display:flex;align-items:center;gap:10px;margin-bottom:12px;flex-wrap:wrap}
   .dash-count{font-size:12px;color:var(--ink);font-weight:600}
@@ -114,6 +143,7 @@
   #liveModal .box{width:min(1000px,100%)}
   #liveStage{position:relative;background:#0b0f17;border-radius:8px;min-height:300px;display:flex;align-items:center;justify-content:center;overflow:hidden}
   #liveImg{display:block;width:100%;height:auto;max-height:74vh;object-fit:contain}
+  #liveVideo{display:block;width:100%;max-height:74vh;background:#000;border-radius:0}
   #liveMsg{position:absolute;color:#94a3b8;font-size:13px;text-align:center;padding:16px;line-height:1.8}
   .toast{position:fixed;right:18px;bottom:18px;background:#111827;color:#fff;padding:9px 14px;border-radius:8px;font-size:13px;opacity:0;transform:translateY(8px);transition:.2s;z-index:80}
   .toast.on{opacity:1;transform:none}
@@ -142,6 +172,7 @@
       <button data-view="cameras">摄像头</button>
       <button data-view="rules">事件规则</button>
       <button data-view="incidents">事件记录</button>
+      <button data-view="evaluation">评估与漏报</button>
       <button data-view="faces">家人库</button>
     </nav>
   </aside>
@@ -237,16 +268,80 @@
     <!-- 事件 -->
     <section id="view-incidents" hidden>
       <div class="card">
-        <h3>事件记录 <span class="muted" style="font-weight:400">（最近 200 条）</span></h3>
+        <h3>事件记录 <span class="muted" style="font-weight:400" id="incSummary">（加载中…）</span></h3>
+        <div class="row" style="margin-bottom:10px;gap:8px">
+          <div class="field"><label>摄像头</label><select id="incCam" onchange="incFilterChanged()"><option value="">全部</option></select></div>
+          <div class="field"><label>空间</label><select id="incSpace" onchange="incFilterChanged()"><option value="">全部</option></select></div>
+          <div class="field"><label>事件类型</label><select id="incType" onchange="incFilterChanged()"><option value="">全部</option></select></div>
+          <div class="field"><label>严重级别</label><select id="incSev" onchange="incFilterChanged()">
+            <option value="">全部</option><option value="info">info</option><option value="low">low</option>
+            <option value="medium">medium</option><option value="high">high</option><option value="critical">critical</option>
+          </select></div>
+          <div class="field"><label>人工标注</label><select id="incLabel" onchange="incFilterChanged()">
+            <option value="">全部</option><option value="unreviewed">未标注</option><option value="confirmed">已确认</option>
+            <option value="false_positive">误报</option><option value="ignored">已忽略</option><option value="needs_review">待复核</option>
+          </select></div>
+          <div class="field"><label>机器复核</label><select id="incRev" onchange="incFilterChanged()">
+            <option value="">全部</option><option value="pending">复核中</option><option value="confirmed">已确认</option>
+            <option value="false_positive">误报</option><option value="coarse_only">粗判·本地</option>
+            <option value="failed">复核失败</option><option value="superseded">已被取代</option>
+          </select></div>
+          <div class="field"><label>开始时间</label><input id="incFrom" type="datetime-local" onchange="incFilterChanged()" /></div>
+          <div class="field"><label>结束时间</label><input id="incTo" type="datetime-local" onchange="incFilterChanged()" /></div>
+          <button class="btn sm" onclick="resetIncFilters()">重置筛选</button>
+        </div>
         <div class="row" style="margin-bottom:10px;justify-content:space-between">
-          <div class="field"><label>筛选摄像头</label><select id="incCam" onchange="loadIncidents()"><option value="">全部</option></select></div>
           <div class="row" style="gap:8px;align-items:center">
             <span id="incSelInfo" class="muted" style="font-size:12px"></span>
+            <button class="btn sm" onclick="openBatchAnnotation()" title="为勾选的事件统一设置标注状态/说明/处理人">批量标注</button>
+            <button class="btn sm" onclick="exportIncidentsCsv()" title="按当前筛选条件导出 CSV（上限 5000 条）">导出 CSV</button>
             <button class="btn sm danger" onclick="batchDeleteIncidents()">删除选中</button>
             <button class="btn sm danger" onclick="clearAllIncidents()">清空全部</button>
           </div>
+          <div class="row" style="gap:6px;align-items:center">
+            <button class="btn sm" id="incPrev" onclick="incPageGo(-1)">上一页</button>
+            <span id="incPageInfo" class="muted" style="font-size:12px"></span>
+            <button class="btn sm" id="incNext" onclick="incPageGo(1)">下一页</button>
+          </div>
         </div>
         <div id="incBody" class="empty">加载中…</div>
+      </div>
+    </section>
+
+    <!-- 评估与漏报（H） -->
+    <section id="view-evaluation" hidden>
+      <div class="card">
+        <h3>评估汇总 <span class="muted" style="font-weight:400">（只输出数字，不自动判定是否达标）</span></h3>
+        <div class="row" style="margin-bottom:10px;gap:8px">
+          <div class="field"><label>开始时间</label><input id="evalFrom" type="datetime-local" /></div>
+          <div class="field"><label>结束时间</label><input id="evalTo" type="datetime-local" /></div>
+          <div class="field"><label>分层维度</label><select id="evalGroup" onchange="loadEvaluation()">
+            <option value="camera">按摄像头</option><option value="rule">按规则</option>
+          </select></div>
+          <button class="btn primary" onclick="loadEvaluation()">刷新指标</button>
+          <button class="btn sm" onclick="exportEvaluation('csv')" title="事件 + 漏报报告合并导出">导出评估集 CSV</button>
+          <button class="btn sm" onclick="exportEvaluation('jsonl')" title="每行一条 JSON（事件含完整 evidence）">导出 JSONL</button>
+        </div>
+        <div id="evalCards" class="stat" style="margin-bottom:10px"></div>
+        <div id="evalBody" class="empty">加载中…</div>
+        <div id="evalRuntime" class="muted" style="font-size:12px;margin-top:8px"></div>
+      </div>
+      <div class="card">
+        <h3>标记漏报 / 负样本区间 <span class="muted" style="font-weight:400">（框选一段时间 = 一条记录；漏报用于召回口径）</span></h3>
+        <div class="row" style="gap:8px">
+          <div class="field"><label>摄像头</label><select id="missCam"></select></div>
+          <div class="field"><label>规则（可选）</label><select id="missRule"><option value="">未指定</option></select></div>
+          <div class="field"><label>区间类型</label><select id="missKind">
+            <option value="missed">漏报（有异常没报）</option>
+            <option value="no_event_interval">负样本（本不该告警）</option>
+          </select></div>
+          <div class="field"><label>开始时间</label><input id="missStart" type="datetime-local" /></div>
+          <div class="field"><label>结束时间</label><input id="missEnd" type="datetime-local" /></div>
+          <div class="field"><label>说明</label><input id="missReason" placeholder="如：老人摔倒但未告警" maxlength="1000" /></div>
+          <div class="field"><label>记录人</label><input id="missBy" placeholder="如：爸爸" maxlength="64" /></div>
+          <button class="btn primary" onclick="createMissReport()">保存区间</button>
+        </div>
+        <div id="missList" style="margin-top:10px"></div>
       </div>
     </section>
 
@@ -332,6 +427,30 @@
         </div>
       </div>
     </details>
+    <details class="adv-group" id="notifyPolicyGroup">
+      <summary>通知策略 <span class="muted">静默时段 / 告警去重（默认沿用全局，不静默）</span></summary>
+      <div class="formgrid">
+        <div class="field"><label>本路自定义策略</label>
+          <label class="chk"><input id="ceNotifyEnabled" type="checkbox"/> 启用（不勾选 = 沿用全局默认）</label>
+        </div>
+        <div class="field"><label>去重窗口（秒）<span class="muted" style="font-weight:400"> · 0=不去重</span></label><input id="ceNotifyDedup" type="number" min="0" step="1" value="0" title="大于 0 时：同(摄像头,范围,类型)窗口内只发首条，其余抑制并累计条数"/></div>
+        <div class="field"><label>去重范围</label><select id="ceNotifyScope">
+          <option value="rule">rule（同规则）</option>
+          <option value="type">type（同事件类型）</option>
+          <option value="camera">camera（整路）</option>
+        </select></div>
+        <div class="field"><label>去重窗口结束摘要</label>
+          <label class="chk"><input id="ceNotifySummary" type="checkbox"/> 窗口结束补一条"N 条同类"摘要（默认关；静默期不补发）</label>
+        </div>
+      </div>
+      <div style="margin-top:10px">
+        <div class="row" style="justify-content:space-between;align-items:center">
+          <span class="muted" style="font-size:12px">静默时段：命中时段的事件照常落库、只记抑制计数，不发通知（时段结束不补发历史消息）</span>
+          <button type="button" class="btn sm" onclick="addQuietRow()">+ 添加静默时段</button>
+        </div>
+        <div id="ceQuietRows"></div>
+      </div>
+    </details>
     <div class="adv">事件规则绑定：勾选即绑定到该摄像头，取消勾选则解除绑定（保留该摄像头已有的参数覆盖）。改完保存即热更新管道。</div>
     <div id="cameraRuleList" class="row" style="gap:14px"></div>
     <div class="adv">规则参数覆盖（按机位微调）：不同位置摄像头拍到的人脸大小差异大（顶装俯拍脸小、通道平拍脸大），可为每条绑定规则单独覆盖参数，不影响其它摄像头。留空=沿用规则/全局值。</div>
@@ -339,6 +458,31 @@
     <div class="row" style="margin-top:16px;justify-content:flex-end">
       <button class="btn" onclick="closeCameraModal()">取消</button>
       <button class="btn primary" onclick="saveCamera()">保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- B 组：事件标注弹窗（单条标注 / 批量标注 + 时间线） -->
+<div class="modal" id="annModal" onclick="if(event.target===this) closeAnnotationModal()">
+  <div class="box" style="width:min(580px,100%)">
+    <h3 id="annModalTitle">事件标注</h3>
+    <div class="formgrid">
+      <div class="field"><label>标注状态</label>
+        <select id="annLabel">
+          <option value="unreviewed">未标注</option>
+          <option value="confirmed">已确认（真事件）</option>
+          <option value="false_positive">误报</option>
+          <option value="ignored">已忽略（无需处理）</option>
+          <option value="needs_review">待复核</option>
+        </select>
+      </div>
+      <div class="field"><label>处理人</label><input id="annActor" maxlength="64" placeholder="如：爸爸" /></div>
+      <div class="field full"><label>说明</label><textarea id="annReason" rows="3" maxlength="2000" placeholder="记录处置情况、误报原因等（同步到旧备注字段）"></textarea></div>
+    </div>
+    <div id="annHistory" style="margin-top:12px"></div>
+    <div class="row" style="margin-top:16px;justify-content:flex-end">
+      <button class="btn" onclick="closeAnnotationModal()">取消</button>
+      <button class="btn primary" onclick="saveAnnotation()">保存标注</button>
     </div>
   </div>
 </div>
@@ -367,7 +511,23 @@
   </div>
 </div>
 
-<!-- 实时监控弹窗：轮询 snapshot 接口拼出近似实时的画面，复用识别管道帧源 -->
+<!-- 事件录像回放弹窗（D2：证据图 + 触发前后片段双视图） -->
+<div class="modal" id="clipModal" onclick="if(event.target===this) closeClipModal()">
+  <div class="box">
+    <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:12px">
+      <h3 id="clipTitle" style="margin:0">事件回放</h3>
+      <div class="row" style="gap:8px;align-items:center">
+        <span class="tag muted" id="clipStatus">加载中…</span>
+        <button class="btn" onclick="closeClipModal()">关闭</button>
+      </div>
+    </div>
+    <video id="clipVideo" controls playsinline preload="metadata" style="display:none"></video>
+    <div id="clipMsg" style="display:none"></div>
+    <div class="muted" style="margin-top:8px;font-size:12px">事件触发前后片段（640px 主环帧编码，固定帧率）；片段受保留策略约束，过期后不可回放</div>
+  </div>
+</div>
+
+<!-- 实时监控弹窗：HLS 预览优先，失败回退 snapshot 轮询 -->
 <div class="modal" id="liveModal" onclick="if(event.target===this) closeLiveModal()">
   <div class="box">
     <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:12px">
@@ -378,10 +538,11 @@
       </div>
     </div>
     <div id="liveStage">
+      <video id="liveVideo" muted playsinline autoplay style="display:none"></video>
       <img id="liveImg" alt="实时监控画面" style="display:none"/>
       <div id="liveMsg">正在连接实时画面…</div>
     </div>
-    <div class="muted" style="margin-top:8px;font-size:12px">约 5 帧/秒，复用识别管道的帧源（不额外拉流）；关闭弹窗即停止取流。点击弹窗外区域或按 Esc 关闭</div>
+    <div class="muted" style="margin-top:8px;font-size:12px">优先 HLS 实时预览（需 mediamtx 开启 hls），不可用时自动回退 5 帧/秒快照轮询；点击弹窗外区域或按 Esc 关闭</div>
   </div>
 </div>
 
@@ -403,8 +564,9 @@
 
 <div class="toast" id="toast"></div>
 
+<script src="/vendor/hls.min.js"></script>
 <script>
-const S = { spaces: [], cameras: [], rules: [], status: [], incidents: [], selectedIds: new Set(), faces: null, view: 'status', editing: null, editingCamera: null, editingNoteId: null, timer: null, cooldownTimer: null, stub: false, liveTimer: null, liveCameraId: null, liveObjectUrl: null, liveBusy: false, dashIds: [], dashUrls: {}, dashBusy: {}, dashTimer: null };
+const S = { spaces: [], cameras: [], rules: [], status: [], incidents: [], selectedIds: new Set(), faces: null, view: 'status', editing: null, editingCamera: null, editingNoteId: null, annIds: null, timer: null, cooldownTimer: null, stub: false, liveTimer: null, liveCameraId: null, liveObjectUrl: null, liveBusy: false, dashIds: [], dashUrls: {}, dashBusy: {}, dashTimer: null, incPage: 1, incPageSize: 50, incTotal: 0, incSort: 'ts_desc', preview: { mode: 'snapshot', hls_base_url: '' }, liveHls: null, liveHlsFallbackTimer: null, dashHls: {}, dashHlsFallback: {}, clipObjectUrl: null };
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -495,10 +657,124 @@ function closeEvidenceModal() {
   if (img._objectUrl) { URL.revokeObjectURL(img._objectUrl); img._objectUrl = null; }
 }
 
-/* ---------------- 实时监控（轮询 snapshot） ----------------
-   不直接把令牌拼进图片 URL（会泄漏到日志），用 fetch + blob 逐帧取回再交给 <img>。
-   后端复用运行中 worker 的共享帧源，不新建 RTSP 连接。 */
+/* ---------------- 事件录像回放（D2） ---------------- */
+function closeClipMedia() {
+  const video = $('clipVideo');
+  if (video) {
+    try { video.pause(); } catch (e) {}
+    video.removeAttribute('src');
+    try { video.load(); } catch (e) {}
+    video.style.display = 'none';
+  }
+  if (S.clipObjectUrl) { URL.revokeObjectURL(S.clipObjectUrl); S.clipObjectUrl = null; }
+}
+
+function closeClipModal() {
+  $('clipModal').classList.remove('on');
+  closeClipMedia();
+}
+
+async function openClipModal(id) {
+  const item = S.incidents.find(i => i.id === id);
+  const modal = $('clipModal');
+  const video = $('clipVideo');
+  const msg = $('clipMsg');
+  const ts = item && item.ts ? ' · ' + (item.ts || '').slice(0, 19).replace('T', ' ') : '';
+  $('clipTitle').textContent = `${(item && item.title) || '事件'} · 录像回放${ts}`;
+  $('clipStatus').textContent = '加载中…';
+  $('clipStatus').className = 'tag muted';
+  closeClipMedia();
+  msg.style.display = 'block';
+  msg.textContent = '正在加载录像片段…';
+  modal.classList.add('on');
+  try {
+    const res = await fetch(`/api/incidents/${encodeURIComponent(id)}/clip`, {
+      headers: authHeaders(), cache: 'no-store',
+    });
+    if (!res.ok) {
+      let detail = '';
+      try { detail = (await res.json()).detail || ''; } catch (e) {}
+      throw new Error(detail || (res.status === 404 ? '该事件没有录像片段，或片段已过期被清理' : '录像加载失败 ' + res.status));
+    }
+    const blob = await res.blob();
+    if (!modal.classList.contains('on')) return;
+    closeClipMedia();
+    S.clipObjectUrl = URL.createObjectURL(blob);
+    video.src = S.clipObjectUrl;
+    video.style.display = 'block';
+    msg.style.display = 'none';
+    $('clipStatus').textContent = '已加载';
+    $('clipStatus').className = 'tag ok';
+    video.play().catch(() => {});
+  } catch (e) {
+    msg.style.display = 'block';
+    msg.textContent = e.message;
+    $('clipStatus').textContent = '不可用';
+    $('clipStatus').className = 'tag bad';
+  }
+}
+
+/* ---------------- 实时预览：HLS 优先，失败回退 snapshot 轮询 ----------------
+   G 组：mediamtx 开启 hls: yes 后，用本地 hls.js（或 Safari 原生 HLS）播放
+   http://<host>:8888/<ingest_path>/index.m3u8；不可用/超时自动回退老的快照轮询。
+   快照轮询不把令牌拼进图片 URL（会泄漏到日志），用 fetch + blob 逐帧取回再交给 <img>，
+   复用 worker 共享帧源、不新建 RTSP 连接。 */
 const LIVE_INTERVAL_MS = 200;
+
+function previewMode() {
+  return (S.preview && S.preview.mode) || 'snapshot';
+}
+
+function cameraHlsUrl(cam) {
+  if (!cam || previewMode() === 'snapshot') return null;
+  if (cam.source_type !== 'mediamtx' || !cam.ingest_path) return null;
+  const base = (S.preview.hls_base_url || `${location.protocol}//${location.hostname}:8888`).replace(/\/+$/, '');
+  return `${base}/${encodeURIComponent(cam.ingest_path)}/index.m3u8`;
+}
+
+function attachHls(video, url, onFail) {
+  let failed = false;
+  const fail = () => { if (failed) return; failed = true; try { onFail && onFail(); } catch (e) {} };
+  const timer = setTimeout(() => { if (!failed && video.readyState < 2) fail(); }, 8000);
+  const clearTimer = () => { try { clearTimeout(timer); } catch (e) {} };
+  const onPlaying = () => clearTimer();
+  video.addEventListener('playing', onPlaying);
+  if (video.canPlayType && video.canPlayType('application/vnd.apple.mpegurl')) {
+    const onErr = () => { if (!failed) fail(); };
+    video.addEventListener('error', onErr);
+    video.src = url;
+    video.play().catch(() => {});
+    return {
+      destroy() {
+        clearTimer();
+        try { video.removeEventListener('playing', onPlaying); video.removeEventListener('error', onErr); } catch (e) {}
+        video.removeAttribute('src'); try { video.load(); } catch (e) {}
+      },
+    };
+  }
+  if (window.Hls && window.Hls.isSupported()) {
+    const hls = new window.Hls({ lowLatencyMode: true, liveSyncDurationCount: 2, maxBufferLength: 8 });
+    hls.on(window.Hls.Events.ERROR, (_, data) => {
+      if (!data || !data.fatal) return;
+      try { hls.destroy(); } catch (e) {}
+      fail();
+    });
+    hls.on(window.Hls.Events.MANIFEST_PARSED, () => { video.play().catch(() => {}); });
+    hls.loadSource(url);
+    hls.attachMedia(video);
+    return {
+      destroy() {
+        clearTimer();
+        try { video.removeEventListener('playing', onPlaying); } catch (e) {}
+        try { hls.destroy(); } catch (e) {}
+        video.removeAttribute('src');
+      },
+    };
+  }
+  clearTimer();
+  fail();
+  return { destroy() {} };
+}
 
 function liveStatus(text, bad) {
   const el = $('liveStatus');
@@ -545,9 +821,34 @@ async function pollLiveFrame() {
   }
 }
 
+function stopLiveHls() {
+  clearTimeout(S.liveHlsFallbackTimer);
+  S.liveHlsFallbackTimer = null;
+  if (S.liveHls) { try { S.liveHls.destroy(); } catch (e) {} S.liveHls = null; }
+  const video = $('liveVideo');
+  if (video) {
+    video.onplaying = null;
+    video.style.display = 'none';
+    video.removeAttribute('src');
+    try { video.load(); } catch (e) {}
+  }
+}
+
+function startLiveSnapshot(cameraId) {
+  if (cameraId !== S.liveCameraId) return;
+  const video = $('liveVideo');
+  if (video) { video.style.display = 'none'; video.removeAttribute('src'); try { video.load(); } catch (e) {} }
+  clearInterval(S.liveTimer);
+  pollLiveFrame();
+  S.liveTimer = setInterval(pollLiveFrame, LIVE_INTERVAL_MS);
+}
+
 function openLiveStream(cameraId) {
   const cam = S.cameras.find(c => c.id === cameraId);
   $('liveTitle').textContent = '实时监控 · ' + (cam ? cam.name : cameraId);
+  clearInterval(S.liveTimer);
+  S.liveTimer = null;
+  stopLiveHls();
   const img = $('liveImg');
   img.removeAttribute('src');
   img.style.display = 'none';
@@ -556,15 +857,29 @@ function openLiveStream(cameraId) {
   liveStatus('连接中…', false);
   S.liveCameraId = cameraId;
   $('liveModal').classList.add('on');
-  clearInterval(S.liveTimer);
-  pollLiveFrame();
-  S.liveTimer = setInterval(pollLiveFrame, LIVE_INTERVAL_MS);
+  const url = cameraHlsUrl(cam);
+  if (url) {
+    const video = $('liveVideo');
+    video.style.display = 'block';
+    $('liveMsg').style.display = 'none';
+    liveStatus('连接 HLS 预览…', false);
+    S.liveHls = attachHls(video, url, () => {
+      if (S.liveCameraId !== cameraId) return;
+      stopLiveHls();
+      liveStatus('HLS 不可用，回退快照轮询', true);
+      startLiveSnapshot(cameraId);
+    });
+    video.onplaying = () => { if (S.liveCameraId === cameraId) liveStatus('● HLS 实时', false); };
+    return;
+  }
+  startLiveSnapshot(cameraId);
 }
 
 function closeLiveModal() {
   clearInterval(S.liveTimer);
   S.liveTimer = null;
   S.liveCameraId = null;
+  stopLiveHls();
   $('liveModal').classList.remove('on');
   const img = $('liveImg');
   img.removeAttribute('src');
@@ -583,8 +898,12 @@ function releaseDashUrls() {
   for (const cid of Object.keys(S.dashUrls)) {
     try { URL.revokeObjectURL(S.dashUrls[cid]); } catch (e) {}
   }
+  for (const cid of Object.keys(S.dashHls || {})) {
+    try { S.dashHls[cid].destroy(); } catch (e) {}
+  }
   S.dashUrls = {};
   S.dashBusy = {};
+  S.dashHls = {};
 }
 
 async function loadDashboard() {
@@ -599,6 +918,7 @@ async function loadDashboard() {
   if (S.view !== 'dashboard') return;   // 视图已切换，丢弃过期响应
   S.dashIds = ids || [];
   S.cameras = cams || [];
+  S.dashHlsFallback = {};
   renderDashGrid();
   clearInterval(S.dashTimer);
   pollDashFrames();
@@ -633,11 +953,43 @@ function renderDashGrid() {
         </div>
       </div>
       <div class="dash-cell-stage">
+        <video class="dash-cell-video" data-video="${cid}" muted playsinline style="display:none"></video>
         <img class="dash-cell-img" data-img="${cid}" alt="${esc(name)} 实时画面" style="display:none"/>
         <div class="dash-cell-msg" data-msg="${cid}">${dashWaitHtml(cid)}</div>
       </div>
     </div>`;
   }).join('');
+  initDashHls();
+}
+
+function initDashHls() {
+  if (previewMode() === 'snapshot') return;
+  for (const cid of S.dashIds) {
+    if (S.dashHlsFallback[cid]) continue;
+    const cam = S.cameras.find(c => c.id === cid);
+    const url = cameraHlsUrl(cam);
+    if (!url) continue;
+    const video = document.querySelector(`[data-video="${cid}"]`);
+    if (!video) continue;
+    video.style.display = 'block';
+    S.dashHls[cid] = attachHls(video, url, () => {
+      if (!S.dashIds.includes(cid)) return;
+      S.dashHlsFallback[cid] = true;
+      const h = S.dashHls[cid];
+      if (h) { try { h.destroy(); } catch (e) {} }
+      delete S.dashHls[cid];
+      if (video) video.style.display = 'none';
+      dashSetStatus(cid, 'HLS 不可用，回退快照', 'warn');
+    });
+    video.onplaying = () => {
+      if (!S.dashIds.includes(cid)) return;
+      const img = document.querySelector(`[data-img="${cid}"]`);
+      if (img) { img.style.display = 'none'; img.removeAttribute('src'); }
+      const msg = document.querySelector(`[data-msg="${cid}"]`);
+      if (msg) msg.style.display = 'none';
+      dashSetStatus(cid, '● HLS 实时', 'ok');
+    };
+  }
 }
 
 function dashSetStatus(cid, text, cls) {
@@ -688,7 +1040,8 @@ async function pollDashOne(cid) {
 
 function pollDashFrames() {
   if (S.view !== 'dashboard' || !S.dashIds.length) return;
-  S.dashIds.forEach(pollDashOne);   // 各路并发取帧，互不阻塞
+  // 已在使用 HLS 的格不再轮询快照；HLS 失败回退后会删除标记自动恢复轮询。
+  S.dashIds.forEach(cid => { if (!(S.dashHls && S.dashHls[cid])) pollDashOne(cid); });
 }
 
 function openDashPicker() {
@@ -743,6 +1096,7 @@ async function dashRemove(cid) {
 document.addEventListener('keydown', e => {
   if (e.key !== 'Escape') return;
   if ($('evidenceModal').classList.contains('on')) closeEvidenceModal();
+  if ($('clipModal').classList.contains('on')) closeClipModal();
   if ($('liveModal').classList.contains('on')) closeLiveModal();
   if ($('cameraModal').classList.contains('on')) closeCameraModal();
   if ($('dashPickerModal').classList.contains('on')) closeDashPicker();
@@ -755,7 +1109,8 @@ const TITLES = {
   spaces: ['空间管理', '按家里的物理区域划分，摄像头绑定到空间'],
   cameras: ['摄像头', '拉流地址 + 启用哪些事件规则；保存后管道自动热更新'],
   rules: ['事件规则', '两阶段采样周期、关联物、P1 姿态/人脸初筛都在这里调'],
-  incidents: ['事件记录', 'VLM 判定命中后落库；可勾选后批量删除、一键清空全部，或单条添加备注/删除'],
+  incidents: ['事件记录', '按时间/类型/级别/标注筛选与分页；可批量标注、导出 CSV 或删除'],
+  evaluation: ['评估与漏报', '确认/误报/漏报统计、延迟分位与评估集导出；框选时间即可标记漏报或负样本区间'],
   faces: ['家人库', '人脸比对是陌生人判定的确定性依据，VLM 只做辅助描述']
 };
 
@@ -791,6 +1146,7 @@ function loadView() {
     S.timer = setInterval(loadIncidents, 5000);
     S.cooldownTimer = setInterval(tickCooldowns, 1000);  // 按钮旁冷却倒计时逐秒刷新
   }
+  if (S.view === 'evaluation') loadEvaluation();
   if (S.view === 'cameras') loadCameras();
   if (S.view === 'rules') loadRules();
   if (S.view === 'spaces') loadSpaces();
@@ -819,6 +1175,16 @@ function queueTagHtml(q) {
   const tip = `等待 ${q.queued}/${q.queue_max} · 在途 ${q.inflight}/${q.max_concurrency} · 最老等待 ${q.oldest_wait_s}s · 连续上升 ${q.rising_streak} 次 · 排队超时 ${q.wait_timeouts} 次`;
   return `<span class="${cls}" id="queueTag" title="${esc(tip)}">队列 ${q.queued}/${q.queue_max} ${trend}${q.backlog_alert ? ' ⚠积压' : ''}</span>`;
 }
+function notifyCellHtml(s) {
+  const n = s.notify;
+  if (!n || (!n.configured && !n.quiet_now && !n.suppressed_today)) return '';
+  const parts = [];
+  if (n.quiet_now) parts.push('<span style="color:var(--bad)">免打扰中</span>');
+  if (n.suppressed_today) parts.push(`今日抑制 ${n.suppressed_today} 条`);
+  if (n.dedup_window_s > 0) parts.push(`去重 ${n.dedup_window_s}s`);
+  return parts.length ? `<div style="font-size:11px;margin-top:3px">通知策略：${parts.join(' · ')}</div>` : '';
+}
+
 function queueCellHtml(s) {
   const q = s.vlm_queue, d = s.delay_queue || {};
   const trend = q ? (q.depth_trend === 'rising' ? '↑' : q.depth_trend === 'falling' ? '↓' : '→') : '→';
@@ -868,7 +1234,8 @@ async function loadStatus() {
               const stateLabel = (STATE_TAG[r.state] || ['', r.state])[1];
               return `<div class="muted" style="font-size:11px">· ${esc(r.rule_name || r.rule_id)}: ${esc(stateLabel)} ${esc((r.message || '').slice(0, 46))}${cooling ? ` <span class="cooldown-countdown" data-cooldown-until="${until}">冷却 ${remain}s</span>` : ''}</div>`;
             }).join('')}</div>` : ''}
-            ${s.last_error ? `<div style="color:var(--bad);font-size:12px">${esc(s.last_error)}</div>` : ''}</td>
+            ${s.last_error ? `<div style="color:var(--bad);font-size:12px">${esc(s.last_error)}</div>` : ''}
+            ${notifyCellHtml(s)}</td>
         <td class="mono num">${s.samples_total}</td><td class="mono num" title="P1-3 后台预取小图帧数">${s.prefetch_frames ?? 0}</td>
         <td class="mono num" title="单 RTSP 连接；解码 ${s.decoded_fps ?? 0}fps；最新帧 ${s.last_frame_age_s ?? 0}s。累计重建次数 / 当前连接寿命：${esc(s.stream_reconnect_reason || '尚未重建')}">${s.rtsp_connections ?? 1}<span class="muted"> / ${Math.round(s.stream_opened_age_s ?? 0)}s</span><div class="muted" style="font-size:11px">${s.decoded_fps ?? 0}fps · ${s.last_frame_age_s ?? 0}s</div></td><td class="mono num">${s.yolo_hits}</td>
         <td class="cell-ai">${queueCellHtml(s)}</td><td class="mono num">${s.incidents}</td>
@@ -930,6 +1297,13 @@ function fillSpaceSelect() {
   const cur = inc.value;
   inc.innerHTML = '<option value="">全部</option>' + S.cameras.map(c => `<option value="${c.id}">${esc(c.name)}</option>`).join('');
   inc.value = cur;
+  // D3：事件页「空间」筛选下拉（保留当前选择）
+  const incSpace = $('incSpace');
+  if (incSpace) {
+    const curSpace = incSpace.value;
+    incSpace.innerHTML = '<option value="">全部</option>' + S.spaces.map(s => `<option value="${s.id}">${esc(s.name)}</option>`).join('');
+    incSpace.value = curSpace;
+  }
 }
 
 async function createSpace() {
@@ -1073,7 +1447,47 @@ function editCam(id) {
   $('cameraOverrides').innerHTML = boundRules.length
     ? boundRules.map(r => camOverrideBlockHtml(r, bound[r.id])).join('')
     : '<span class="muted">先在上方勾选规则并保存，即可为该规则设置本路覆盖参数。</span>';
+  /* A 组：通知策略回填（null=沿用全局，不勾选自定义） */
+  const np = c.notify_policy || null;
+  $('ceNotifyEnabled').checked = !!np;
+  $('ceNotifyDedup').value = np ? (np.dedup_window_s ?? 0) : 0;
+  $('ceNotifyScope').value = np ? (np.dedup_scope || 'rule') : 'rule';
+  $('ceNotifySummary').checked = !!(np && np.summary_notify);
+  renderQuietRows(np ? (np.quiet_windows || []) : []);
   $('cameraModal').classList.add('on');
+}
+
+/* ---------------- A 组：通知策略行（静默时段增删） ---------------- */
+function quietRowHtml(w) {
+  w = w || {};
+  const days = Array.isArray(w.days) ? w.days.join(',') : '';
+  return `<div class="row quiet-row" style="gap:8px;margin-top:6px;align-items:center">
+    <input class="q-start" type="time" value="${esc(w.start || '22:00')}" />
+    <span>-</span>
+    <input class="q-end" type="time" value="${esc(w.end || '07:00')}" />
+    <input class="q-days" placeholder="每天(留空) 或 0=周一…6=周日" style="width:180px" value="${esc(days)}" title="留空=每天；否则逗号分隔星期序号，0=周一…6=周日" />
+    <label class="chk"><input class="q-crit" type="checkbox" ${w.allow_critical === false ? '' : 'checked'}/> critical 穿透</label>
+    <button type="button" class="btn sm danger" onclick="this.closest('.quiet-row').remove()">删除</button>
+  </div>`;
+}
+function addQuietRow(w) {
+  $('ceQuietRows').insertAdjacentHTML('beforeend', quietRowHtml(w));
+}
+function renderQuietRows(list) {
+  $('ceQuietRows').innerHTML = (list || []).map(quietRowHtml).join('');
+}
+function collectQuietRows() {
+  return [...$('ceQuietRows').querySelectorAll('.quiet-row')].map(row => {
+    const days = row.querySelector('.q-days').value.trim()
+      .split(',').map(s => s.trim()).filter(s => s !== '').map(Number)
+      .filter(n => Number.isInteger(n) && n >= 0 && n <= 6);
+    return {
+      start: row.querySelector('.q-start').value,
+      end: row.querySelector('.q-end').value,
+      days,
+      allow_critical: row.querySelector('.q-crit').checked,
+    };
+  }).filter(w => w.start && w.end);
 }
 
 /* 三态下拉 → None/true/false：
@@ -1119,6 +1533,13 @@ async function saveCamera() {
     stream_max_age_s: parseMaxAge($('ceMaxAge').value),
     enabled: $('ceEnabled').checked,
     track_enabled: parseTrackEnabled($('ceTrack').value),
+    notify_policy: $('ceNotifyEnabled').checked ? {
+      enabled: true,
+      quiet_windows: collectQuietRows(),
+      dedup_window_s: Math.max(0, Number($('ceNotifyDedup').value) || 0),
+      dedup_scope: $('ceNotifyScope').value,
+      summary_notify: $('ceNotifySummary').checked,
+    } : null,
     rules,
   };
   try {
@@ -1539,16 +1960,89 @@ async function delRule(id) {
 }
 
 /* ---------------- incidents ---------------- */
+/* D3：筛选/分页/导出工具。时间输入转绝对时刻（ISO），后端按配置时区归一。 */
+function dtInputToIso(v) {
+  if (!v) return '';
+  const d = new Date(v);
+  return isNaN(d.getTime()) ? v : d.toISOString();
+}
+function ensureIncidentFilters() {
+  const typeEl = $('incType');
+  if (!typeEl || !S.rules.length) return;
+  const cur = typeEl.value;
+  typeEl.innerHTML = '<option value="">全部</option>' + S.rules.map(r => `<option value="${esc(r.id)}">${esc(r.name)}（${esc(r.id)}）</option>`).join('');
+  typeEl.value = cur;
+}
+function incFilterParams(includePaging) {
+  const p = new URLSearchParams();
+  const put = (k, v) => { if (v != null && String(v).trim() !== '') p.set(k, v); };
+  put('camera_id', $('incCam').value);
+  put('space_id', $('incSpace').value);
+  put('incident_type', $('incType').value);
+  put('severity', $('incSev').value);
+  put('annotation_label', $('incLabel').value);
+  put('review_status', $('incRev').value);
+  put('from', dtInputToIso($('incFrom').value));
+  put('to', dtInputToIso($('incTo').value));
+  if (includePaging) {
+    put('page', S.incPage);
+    put('page_size', S.incPageSize);
+    put('sort', S.incSort);
+  }
+  return p;
+}
+function incFilterChanged() { S.incPage = 1; S.selectedIds.clear(); loadIncidents(); }
+function resetIncFilters() {
+  ['incCam', 'incSpace', 'incType', 'incSev', 'incLabel', 'incRev', 'incFrom', 'incTo'].forEach(id => {
+    const el = $(id); if (el) el.value = '';
+  });
+  incFilterChanged();
+}
+function incPageGo(delta) {
+  const pages = Math.max(1, Math.ceil(S.incTotal / S.incPageSize));
+  const next = Math.min(pages, Math.max(1, S.incPage + delta));
+  if (next === S.incPage) return;
+  S.incPage = next; S.selectedIds.clear(); loadIncidents();
+}
+async function downloadWithAuth(path, filename) {
+  const res = await fetch(path, { headers: authHeaders() });
+  if (!res.ok) {
+    let detail = res.statusText;
+    try { detail = (await res.json()).detail || detail; } catch (e) {}
+    throw new Error(`${detail}（HTTP ${res.status}）`);
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = filename || 'download';
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  return res.headers;
+}
+async function exportIncidentsCsv() {
+  try {
+    const qs = incFilterParams(false).toString();
+    const stamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
+    const headers = await downloadWithAuth('/api/incidents/export.csv' + (qs ? '?' + qs : ''), `camwatch-incidents-${stamp}.csv`);
+    toast(headers.get('X-Export-Truncated') === '1' ? '已导出前 5000 条（超出上限，请缩小时间范围）' : 'CSV 已导出');
+  } catch (e) { toast(e.message, true); }
+}
+
 async function loadIncidents() {
-  // 正在编辑备注时暂停自动刷新，避免 5 秒轮询冲掉未保存输入。
+  // 正在编辑标注时暂停自动刷新，避免 5 秒轮询冲掉未保存输入。
   if (S.editingNoteId) return;
-  const camId = $('incCam').value;
-  const q = camId ? `?camera_id=${camId}&limit=200` : '?limit=200';
+  ensureIncidentFilters();
+  const qs = incFilterParams(true).toString();
   // 并行拉管道状态，取每个摄像头"最晚的一条冷却截止时间"用于按钮旁的倒计时。
   // 倒计时本身由前端 tickCooldowns 按 Date.now() 计算，不新增后端接口。
-  const [items, cams, statusRows] = await Promise.all([
-    api('/api/incidents' + q), api('/api/cameras'), api('/api/status'),
+  const [res, cams, statusRows] = await Promise.all([
+    api('/api/incidents/search' + (qs ? '?' + qs : '')), api('/api/cameras'), api('/api/status'),
   ]);
+  const items = (res && res.items) || [];
+  const total = Number(res && res.total) || 0;
+  S.incTotal = total;
+  const pages = Math.max(1, Math.ceil(total / S.incPageSize));
+  if (total > 0 && S.incPage > pages) { S.incPage = pages; return loadIncidents(); }
   const cooldownUntil = {};
   for (const s of (statusRows || [])) {
     let until = 0;
@@ -1562,10 +2056,26 @@ async function loadIncidents() {
   const visible = new Set(items.map(i => i.id));
   [...S.selectedIds].forEach(id => { if (!visible.has(id)) S.selectedIds.delete(id); });
   const camName = Object.fromEntries(cams.map(c => [c.id, c.name]));
+  const sumEl = $('incSummary');
+  if (sumEl) sumEl.textContent = `（共 ${total} 条 · 第 ${S.incPage}/${pages} 页）`;
+  const pageEl = $('incPageInfo');
+  if (pageEl) pageEl.textContent = total ? `第 ${S.incPage} / ${pages} 页` : '0 条';
+  const prevBtn = $('incPrev'), nextBtn = $('incNext');
+  if (prevBtn) prevBtn.disabled = S.incPage <= 1;
+  if (nextBtn) nextBtn.disabled = S.incPage >= pages;
   $('incBody').className = items.length ? '' : 'empty';
-  if (!items.length) { $('incBody').textContent = '暂无事件。演示模式下等十几秒就会出现。'; updateIncSelInfo(); return; }
+  if (!items.length) {
+    const filtered = !!incFilterParams(false).toString();
+    $('incBody').textContent = filtered ? '没有符合筛选条件的事件。' : '暂无事件。演示模式下等十几秒就会出现。';
+    updateIncSelInfo(); return;
+  }
   const allChecked = items.every(i => S.selectedIds.has(i.id)) ? 'checked' : '';
-  $('incBody').innerHTML = `<table><thead><tr><th style="width:30px"><input type="checkbox" id="incSelAll" title="选中/取消本页全部" ${allChecked} onchange="toggleIncSelAll(this.checked)"/></th><th>时间</th><th>摄像头</th><th>类型</th><th>标题 / 依据</th><th>置信度</th><th>证据</th><th>备注</th><th>操作</th></tr></thead><tbody>
+  $('incBody').innerHTML = `<table class="inc-table">
+    <colgroup>
+      <col class="col-sel"/><col class="col-time"/><col class="col-cam"/><col class="col-type"/><col class="col-title"/>
+      <col class="col-conf"/><col class="col-evid"/><col class="col-ann"/><col class="col-act"/>
+    </colgroup>
+    <thead><tr><th><input type="checkbox" id="incSelAll" title="选中/取消本页全部" ${allChecked} onchange="toggleIncSelAll(this.checked)"/></th><th>时间</th><th>摄像头</th><th>类型</th><th>标题 / 依据</th><th>置信度</th><th>证据</th><th>标注</th><th>操作</th></tr></thead><tbody>
     ${items.map(i => {
       const gates = i.evidence && i.evidence.gates ? Object.keys(i.evidence.gates).join('+') : '';
       const frameInfo = i.evidence && i.evidence.evidence_frame;
@@ -1577,16 +2087,18 @@ async function loadIncidents() {
         : '';
       return `<tr>
         <td><input type="checkbox" class="inc-sel" value="${i.id}" ${S.selectedIds.has(i.id) ? 'checked' : ''} onchange="toggleIncSel('${i.id}', this.checked)"/></td>
-        <td class="mono">${esc((i.ts || '').slice(0, 19).replace('T', ' '))}
-          ${i.created_ts && i.event_ts ? `<div class="muted" style="font-size:11px" title="事发 ${esc(i.event_ts)} · 落库 ${esc(i.created_ts)} · VLM 排队 ${Number((i.evidence||{}).vlm_queue_wait_s || 0).toFixed(1)}s / 推理 ${Number((i.evidence||{}).vlm_inference_s || 0).toFixed(1)}s">落库 ${esc(i.created_ts.slice(11, 19))} · 延迟 ${Number((i.evidence || {}).analysis_delay_s || 0).toFixed(1)}s</div>` : ''}</td>
-        <td><a href="javascript:void(0)" class="cam-link" title="查看该摄像头实时监控" onclick="openLiveStream('${i.camera_id}')">${esc(camName[i.camera_id] || i.camera_id)}</a></td>
-        <td><span class="tag ${i.severity === 'critical' ? 'bad' : i.severity === 'high' ? 'warn' : ''}">${esc(i.incident_type)}</span>${i.is_candidate ? `<div style="margin-top:4px"><span class="tag ${i.review_status === 'false_positive' ? 'bad' : i.review_status === 'confirmed' ? '' : 'warn'}" title="候选粗判复核状态">${i.review_status === 'confirmed' ? '已确认' : i.review_status === 'false_positive' ? '误报' : i.review_status === 'coarse_only' ? '粗判·本地' : i.review_status === 'failed' ? '复核失败' : i.review_status === 'superseded' ? '已被取代' : '复核中'}</span></div>` : ''}${gates ? `<div class="muted" style="font-size:11px">初筛: ${esc(gates)}</div>` : ''}</td>
-        <td><b>${esc(i.title)}</b><div class="muted" style="font-size:12px">${esc(i.detail || '')}</div></td>
-        <td class="mono">${i.evidence && i.evidence.confidence != null ? Number(i.evidence.confidence).toFixed(2) : '—'}</td>
-        <td>${i.frame_path ? `<img class="thumb" data-frame="/api/incidents/${i.id}/frame" alt="证据，点击放大" title="${esc((frameTip ? frameTip + ' · ' : '') + '点击放大')}" onclick="showEvidenceModal('${i.id}')" onerror="this.style.display='none'"/>` : '<span class="muted">—</span>'}</td>
-        <td style="min-width:220px">${i.note ? `<div style="white-space:pre-wrap;margin-bottom:6px">${esc(i.note)}</div>` : '<span class="muted">—</span>'}
-          <button class="btn sm" onclick="editIncidentNote('${i.id}')">${i.note ? '修改备注' : '添加备注'}</button></td>
-        <td style="white-space:nowrap"><button class="btn sm" title="重置该摄像头全部规则的冷却，不影响其他摄像头" onclick="resetCameraCooldown('${i.camera_id}')">重置冷却</button>${cdTag} <button class="btn sm" onclick="openLiveStream('${i.camera_id}')">实时监控</button> <button class="btn sm danger" onclick="delIncident('${i.id}')">删除</button></td>
+        <td class="inc-time mono">${esc((i.ts || '').slice(0, 19).replace('T', ' '))}
+          ${i.created_ts && i.event_ts ? `<div class="muted" style="font-size:11px" title="事发 ${esc(i.event_ts)} · 落库 ${esc(i.created_ts)} · VLM 排队 ${Number((i.evidence||{}).vlm_queue_wait_s || 0).toFixed(1)}s / 推理 ${Number((i.evidence||{}).vlm_inference_s || 0).toFixed(1)}s">落库 ${esc(i.created_ts.slice(11, 19))} · <span style="white-space:nowrap">延迟 ${Number((i.evidence || {}).analysis_delay_s || 0).toFixed(1)}s</span></div>` : ''}</td>
+        <td class="inc-cam"><a href="javascript:void(0)" class="cam-link" title="查看该摄像头实时监控" onclick="openLiveStream('${i.camera_id}')">${esc(camName[i.camera_id] || i.camera_id)}</a></td>
+        <td class="inc-type"><span class="tag ${i.severity === 'critical' ? 'bad' : i.severity === 'high' ? 'warn' : ''}">${esc(i.incident_type)}</span>${i.is_candidate ? `<div style="margin-top:4px"><span class="tag ${i.review_status === 'false_positive' ? 'bad' : i.review_status === 'confirmed' ? '' : 'warn'}" title="候选粗判复核状态">${i.review_status === 'confirmed' ? '已确认' : i.review_status === 'false_positive' ? '误报' : i.review_status === 'coarse_only' ? '粗判·本地' : i.review_status === 'failed' ? '复核失败' : i.review_status === 'superseded' ? '已被取代' : '复核中'}</span></div>` : ''}${gates ? `<div class="muted" style="font-size:11px">初筛: ${esc(gates)}</div>` : ''}</td>
+        <td class="inc-title"><b>${esc(i.title)}</b><div class="muted" style="font-size:12px">${esc(i.detail || '')}</div></td>
+        <td class="inc-conf mono">${i.evidence && i.evidence.confidence != null ? Number(i.evidence.confidence).toFixed(2) : '—'}</td>
+        <td class="inc-evid">${i.frame_path ? `<img class="thumb" data-frame="/api/incidents/${i.id}/frame" alt="证据，点击放大" title="${esc((frameTip ? frameTip + ' · ' : '') + '点击放大')}" onclick="showEvidenceModal('${i.id}')" onerror="this.style.display='none'"/>` : '<span class="muted">—</span>'}</td>
+        <td class="inc-ann">${annTagHtml(i)}
+          ${i.annotation && i.annotation.reason ? `<div style="white-space:pre-wrap;margin:4px 0">${esc(i.annotation.reason)}</div>` : '<div class="muted" style="font-size:12px;margin:4px 0">—</div>'}
+          ${i.annotation && i.annotation.actor ? `<div class="muted" style="font-size:11px;margin-bottom:4px">处理人：${esc(i.annotation.actor)}</div>` : ''}
+          <button class="btn sm" onclick="openAnnotationModal('${i.id}')">标注</button></td>
+        <td class="inc-act"><div class="inc-actions"><button class="btn sm" title="重置该摄像头全部规则的冷却，不影响其他摄像头" onclick="resetCameraCooldown('${i.camera_id}')">重置冷却</button>${cdTag}${i.clip_path ? `<button class="btn sm primary" title="回放事件触发前后片段" onclick="openClipModal('${i.id}')">回放</button>` : ''}<button class="btn sm" onclick="openLiveStream('${i.camera_id}')">实时监控</button><button class="btn sm danger" onclick="delIncident('${i.id}')">删除</button></div></td>
       </tr>`;
     }).join('')}</tbody></table>`;
   fillEvidenceImages();
@@ -1639,28 +2151,83 @@ async function clearAllIncidents() {
   } catch (e) { toast(e.message, true); }
 }
 
-function editIncidentNote(id) {
-  const item = S.incidents.find(i => i.id === id);
-  if (!item) return;
-  S.editingNoteId = id;
-  const cell = [...document.querySelectorAll('#incBody tr')].find(row =>
-    row.querySelector('button[onclick^="editIncidentNote"]')?.getAttribute('onclick') === `editIncidentNote('${id}')`
-  )?.cells[7];
-  if (!cell) { S.editingNoteId = null; return; }
-  cell.innerHTML = `<textarea id="note_${id}" rows="3" maxlength="2000" placeholder="记录处置情况、误报原因等">${esc(item.note || '')}</textarea>
-    <div class="row" style="margin-top:6px"><button class="btn sm primary" onclick="saveIncidentNote('${id}')">保存</button>
-    <button class="btn sm" onclick="cancelIncidentNote()">取消</button></div>`;
-  $('note_' + id).focus();
+/* ---------------- B 组：事件标注（状态+说明+处理人+时间线） ---------------- */
+const ANN_LABELS = {
+  unreviewed: ['未标注', ''],
+  confirmed: ['已确认', 'ok'],
+  false_positive: ['误报', 'bad'],
+  ignored: ['已忽略', 'info'],
+  needs_review: ['待复核', 'warn'],
+};
+
+function annTagHtml(i) {
+  const lab = (i.annotation && i.annotation.label) || 'unreviewed';
+  const [txt, cls] = ANN_LABELS[lab] || [lab, ''];
+  return `<span class="tag ${cls}" title="人工标注状态（与机器复核 review_status 分离）">${esc(txt)}</span>`;
 }
 
-function cancelIncidentNote() { S.editingNoteId = null; loadIncidents(); }
+function openAnnotationModal(id) {
+  const item = S.incidents.find(i => i.id === id);
+  if (!item) return;
+  S.editingNoteId = id;       // 暂停 5s 自动刷新，避免冲掉弹窗内输入
+  S.annIds = [id];
+  const a = item.annotation || {};
+  $('annModalTitle').textContent = '事件标注';
+  $('annLabel').value = a.label || 'unreviewed';
+  $('annActor').value = a.actor || '';
+  $('annReason').value = a.reason || item.note || '';
+  $('annHistory').innerHTML = '';
+  $('annModal').classList.add('on');
+  // 时间线异步加载（失败不阻塞保存）
+  api(`/api/incidents/${id}/annotations`).then(tl => {
+    if (!S.annIds || S.annIds[0] !== id) return;
+    $('annHistory').innerHTML = (tl && tl.length)
+      ? `<div class="muted" style="font-size:12px;margin-bottom:4px">标注时间线</div>` + tl.map(e =>
+          `<div class="muted" style="font-size:12px">· ${esc((e.ts || '').slice(0, 19).replace('T', ' '))} ${esc((ANN_LABELS[e.label] || [e.label])[0])}${e.actor ? ' · ' + esc(e.actor) : ''}${e.reason ? ' — ' + esc(e.reason) : ''}</div>`).join('')
+      : '';
+  }).catch(() => {});
+}
 
-async function saveIncidentNote(id) {
-  const input = $('note_' + id);
-  if (!input) return;
+function openBatchAnnotation() {
+  const ids = [...S.selectedIds];
+  if (!ids.length) { toast('请先勾选要标注的事件'); return; }
+  S.editingNoteId = 'batch';
+  S.annIds = ids;
+  $('annModalTitle').textContent = `批量标注 ${ids.length} 条事件`;
+  $('annLabel').value = 'confirmed';
+  $('annActor').value = '';
+  $('annReason').value = '';
+  $('annHistory').innerHTML = '';
+  $('annModal').classList.add('on');
+}
+
+function closeAnnotationModal() {
+  $('annModal').classList.remove('on');
+  S.editingNoteId = null;
+  S.annIds = null;
+}
+
+async function saveAnnotation() {
+  const ids = S.annIds || [];
+  if (!ids.length) { closeAnnotationModal(); return; }
+  const payload = {
+    label: $('annLabel').value,
+    reason: $('annReason').value.trim(),
+    actor: $('annActor').value.trim(),
+  };
   try {
-    await api(`/api/incidents/${id}/note`, { method: 'PATCH', body: JSON.stringify({ note: input.value }) });
-    S.editingNoteId = null; toast('备注已保存'); loadIncidents();
+    if (ids.length === 1) {
+      await api(`/api/incidents/${ids[0]}/annotation`, { method: 'PATCH', body: JSON.stringify(payload) });
+      toast('标注已保存');
+    } else {
+      await api('/api/incidents/batch-annotate', { method: 'POST', body: JSON.stringify({ ids, ...payload }) });
+      S.selectedIds.clear();
+      toast(`已标注 ${ids.length} 条事件`);
+    }
+    S.editingNoteId = null;
+    S.annIds = null;
+    $('annModal').classList.remove('on');
+    loadIncidents();
   } catch (e) { toast(e.message, true); }
 }
 
@@ -1826,6 +2393,200 @@ async function reloadFaces() {
   catch (e) { toast(e.message, true); }
 }
 
+/* ---------------- H 组：评估与漏报 ---------------- */
+const MISS_KINDS = { missed: ['漏报', 'bad'], no_event_interval: ['负样本区间', 'info'] };
+
+function fillEvalSelects() {
+  const camEl = $('missCam'), ruleEl = $('missRule');
+  if (camEl) {
+    const cur = camEl.value;
+    camEl.innerHTML = S.cameras.length
+      ? S.cameras.map(c => `<option value="${c.id}">${esc(c.name)}</option>`).join('')
+      : '<option value="">请先添加摄像头</option>';
+    camEl.value = cur && S.cameras.some(c => c.id === cur) ? cur : (S.cameras[0] ? S.cameras[0].id : '');
+  }
+  if (ruleEl) {
+    const cur = ruleEl.value;
+    ruleEl.innerHTML = '<option value="">未指定</option>' + S.rules.map(r => `<option value="${esc(r.id)}">${esc(r.name)}（${esc(r.id)}）</option>`).join('');
+    ruleEl.value = cur;
+  }
+}
+function evalRangeParams() {
+  const p = new URLSearchParams();
+  if ($('evalFrom').value) p.set('from', dtInputToIso($('evalFrom').value));
+  if ($('evalTo').value) p.set('to', dtInputToIso($('evalTo').value));
+  return p;
+}
+function groupKeyLabel(key) {
+  if (!key) return '（未指定）';
+  if ($('evalGroup').value === 'camera') {
+    const c = S.cameras.find(x => x.id === key);
+    return c ? c.name : key;
+  }
+  const r = S.rules.find(x => x.id === key);
+  return r ? `${r.name}（${key}）` : key;
+}
+function evalCardHtml(label, value, tip) {
+  return `<span title="${esc(tip || '')}">${esc(label)} <b>${esc(String(value))}</b></span>`;
+}
+function fmtRate(v) { return v == null ? '—' : (Number(v) * 100).toFixed(1) + '%'; }
+function fmtSec(v) { return v == null ? '—' : Number(v).toFixed(2) + 's'; }
+function latPair(st) {
+  if (!st || !st.count) return '—';
+  return `${fmtSec(st.p50)} / ${fmtSec(st.p95)}（n=${st.count}）`;
+}
+
+async function loadEvaluation() {
+  fillEvalSelects();
+  const params = evalRangeParams();
+  params.set('group_by', $('evalGroup').value);
+  try {
+    const [sum, reports] = await Promise.all([
+      api('/api/evaluation/summary?' + params.toString()),
+      api('/api/evaluation/miss-reports'),
+    ]);
+    renderEvaluationSummary(sum);
+    renderMissReports(reports || []);
+  } catch (e) {
+    $('evalBody').className = 'empty';
+    $('evalBody').textContent = '评估指标加载失败：' + e.message;
+  }
+}
+
+function renderEvaluationSummary(sum) {
+  const t = (sum && sum.totals) || {};
+  $('evalCards').innerHTML = [
+    evalCardHtml('事件', t.events ?? 0, '时间范围内事件数'),
+    evalCardHtml('人工确认', t.confirmed ?? 0, '标注为已确认的事件数'),
+    evalCardHtml('误报', t.false_positive ?? 0, '标注为误报的事件数'),
+    evalCardHtml('漏报', t.missed ?? 0, '来自「漏报」区间记录（框选时间段）'),
+    evalCardHtml('召回', fmtRate(t.recall), '确认 / (确认 + 漏报)；分母为 0 时显示 —'),
+    evalCardHtml('误报率', fmtRate(t.false_positive_rate), '误报 / (确认 + 误报)'),
+    evalCardHtml('误报/天', t.false_positive_per_day == null ? '—' : Number(t.false_positive_per_day).toFixed(2), '误报数 / 统计天数'),
+    evalCardHtml('统计天数', (sum.range && sum.range.days) ?? '—'),
+  ].join('');
+  const groups = (sum && sum.groups) || [];
+  if (!groups.length) {
+    $('evalBody').className = 'empty';
+    $('evalBody').textContent = '该时间范围内暂无事件或漏报记录。';
+  } else {
+    $('evalBody').className = '';
+    $('evalBody').innerHTML = `<table><thead><tr>
+      <th>分组</th><th>事件</th><th>确认</th><th>误报</th><th>漏报</th>
+      <th title="确认 / (确认 + 漏报)">召回</th><th title="误报 / (确认 + 误报)">误报率</th>
+      <th title="误报数 / 统计天数">误报/天</th>
+      <th title="事发到落库端到端延迟 P50 / P95">端到端 P50/P95</th>
+      <th title="VLM 排队等待 P50 / P95">排队 P50/P95</th>
+      <th title="VLM 推理 P50 / P95">推理 P50/P95</th>
+    </tr></thead><tbody>${groups.map(g => {
+      const lat = g.latency || {};
+      const extra = `忽略 ${g.ignored} · 待复核 ${g.needs_review} · 未标注 ${g.unreviewed} · 候选 ${g.is_candidate} · 复核失败 ${g.review_failed}`;
+      return `<tr>
+        <td><b>${esc(groupKeyLabel(g.key))}</b><div class="muted" style="font-size:11px">${esc(extra)}</div></td>
+        <td class="mono num">${g.events}</td>
+        <td class="mono num">${g.confirmed}</td>
+        <td class="mono num">${g.false_positive}</td>
+        <td class="mono num">${g.missed}</td>
+        <td class="mono num">${fmtRate(g.recall)}</td>
+        <td class="mono num">${fmtRate(g.false_positive_rate)}</td>
+        <td class="mono num">${g.false_positive_per_day == null ? '—' : Number(g.false_positive_per_day).toFixed(2)}</td>
+        <td class="mono">${latPair(lat.analysis_delay_s)}</td>
+        <td class="mono">${latPair(lat.vlm_queue_wait_s)}</td>
+        <td class="mono">${latPair(lat.vlm_inference_s)}</td>
+      </tr>`;
+    }).join('')}</tbody></table>`;
+  }
+  const rt = (sum && sum.runtime) || {};
+  const parts = [];
+  const cams = rt.cameras || [];
+  if (cams.length) {
+    parts.push(`<div style="margin-top:6px"><b>运行态</b>（${esc(rt.note || '进程启动以来累计')}）</div>`);
+    parts.push(`<table><thead><tr><th>摄像头</th><th>VLM 调用</th><th>失败率</th><th>重试</th><th>硬失败</th><th>候选</th><th>复核完成</th><th>复核误报</th><th>事件</th></tr></thead><tbody>${
+      cams.map(c => `<tr><td>${esc(c.camera_name || c.camera_id)}</td><td class="mono num">${c.vlm_calls}</td>
+        <td class="mono num">${fmtRate(c.vlm_error_rate)}</td><td class="mono num">${c.vlm_retries}</td>
+        <td class="mono num">${c.vlm_hard_failures}</td><td class="mono num">${c.candidates_sent}</td>
+        <td class="mono num">${c.reviews_done}</td><td class="mono num">${c.false_positives}</td>
+        <td class="mono num">${c.incidents}</td></tr>`).join('')
+    }</tbody></table>`);
+  }
+  const q = rt.vlm_queue;
+  if (q && q.enabled !== false) {
+    parts.push(`<div style="margin-top:4px">VLM 队列：等待 ${q.queued ?? 0}/${q.queue_max ?? 0} · 在途 ${q.inflight ?? 0}/${q.max_concurrency ?? 0}${q.backlog_alert ? ' · <span class="tag bad">积压</span>' : ''}</div>`);
+  } else if (q) {
+    parts.push('<div style="margin-top:4px">VLM 队列：未启用</div>');
+  }
+  $('evalRuntime').innerHTML = parts.join('');
+}
+
+function renderMissReports(list) {
+  const el = $('missList');
+  if (!list.length) {
+    el.className = 'empty';
+    el.textContent = '还没有漏报/负样本区间记录。';
+    return;
+  }
+  el.className = '';
+  const camName = Object.fromEntries(S.cameras.map(c => [c.id, c.name]));
+  const ruleName = Object.fromEntries(S.rules.map(r => [r.id, r.name]));
+  el.innerHTML = `<table><thead><tr><th>时间区间</th><th>摄像头</th><th>规则</th><th>类型</th><th>说明</th><th>记录人</th><th>操作</th></tr></thead><tbody>${
+    list.map(r => {
+      const [txt, cls] = MISS_KINDS[r.kind] || [r.kind, ''];
+      const span = `${esc((r.start_ts || '').slice(0, 16).replace('T', ' '))} ~ ${esc((r.end_ts || '').slice(0, 16).replace('T', ' '))}`;
+      return `<tr><td class="mono">${span}</td>
+        <td>${esc(camName[r.camera_id] || r.camera_id)}</td>
+        <td>${r.rule_id ? esc(ruleName[r.rule_id] || r.rule_id) : '<span class="muted">未指定</span>'}</td>
+        <td><span class="tag ${cls}">${esc(txt)}</span></td>
+        <td>${esc(r.reason || '—')}</td>
+        <td>${esc(r.created_by || '—')}</td>
+        <td><button class="btn sm danger" onclick="deleteMissReport('${r.id}')">删除</button></td></tr>`;
+    }).join('')
+  }</tbody></table>`;
+}
+
+async function createMissReport() {
+  const camera_id = $('missCam').value;
+  if (!camera_id) { toast('请先添加并选择摄像头', true); return; }
+  const start = $('missStart').value, end = $('missEnd').value;
+  if (!start || !end) { toast('请填写开始与结束时间', true); return; }
+  try {
+    await api('/api/evaluation/miss-reports', {
+      method: 'POST',
+      body: JSON.stringify({
+        camera_id,
+        rule_id: $('missRule').value,
+        start_ts: dtInputToIso(start),
+        end_ts: dtInputToIso(end),
+        kind: $('missKind').value,
+        reason: $('missReason').value.trim(),
+        created_by: $('missBy').value.trim(),
+      }),
+    });
+    $('missReason').value = '';
+    toast('已保存漏报区间');
+    loadEvaluation();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function deleteMissReport(id) {
+  if (!confirm('删除这条漏报/负样本区间记录？')) return;
+  try {
+    await api(`/api/evaluation/miss-reports/${id}`, { method: 'DELETE' });
+    toast('已删除'); loadEvaluation();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function exportEvaluation(fmt) {
+  try {
+    const p = evalRangeParams();
+    p.set('format', fmt);
+    const stamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
+    const headers = await downloadWithAuth('/api/evaluation/export?' + p.toString(), `camwatch-eval-${stamp}.${fmt}`);
+    toast(headers.get('X-Export-Truncated') === '1'
+      ? '已导出前 5000 条事件（超出上限，请缩小时间范围）'
+      : `评估集 ${String(fmt).toUpperCase()} 已导出`);
+  } catch (e) { toast(e.message, true); }
+}
+
 /* ---------------- boot ---------------- */
 async function reloadAll() {
   try {
@@ -1833,6 +2594,7 @@ async function reloadAll() {
     S.stub = h.stub;
     S.onvifNetwork = h.onvif_network || '';
     S.timezone = h.timezone || '';
+    S.preview = h.preview || { mode: 'snapshot', hls_base_url: '' };
     $('tzTag').textContent = '时区 ' + (h.timezone || '未知');
     $('modeTag').className = 'tag ' + (h.stub ? 'warn' : 'ok');
     $('modeTag').textContent = h.stub ? '演示模式 (stub)' : '真实模式';

@@ -92,6 +92,68 @@ MOTION_HOLD_MIN_S, MOTION_HOLD_MAX_S = 0.1, 120.0
 MOTION_THRESHOLD_MIN, MOTION_THRESHOLD_MAX = 0.001, 1.0
 
 
+# --------------------------------------------------------------------------- notification policy
+class QuietWindow(BaseModel):
+    """摄像头级静默时段（摄像头本地时区 = 全局配置时区，默认 Asia/Shanghai）。
+
+    - start/end: "HH:MM" 24 小时制；start==end 视为无效（不生效）。
+    - days: 星期列表，0=周一 … 6=周日；空列表 = 每天。
+    - allow_critical: 静默期内 critical 事件是否穿透（默认放行）。
+    """
+    start: str
+    end: str
+    days: list[int] = Field(default_factory=list)
+    allow_critical: bool = True
+
+    @field_validator("start", "end")
+    @classmethod
+    def _check_hhmm(cls, value: str) -> str:
+        try:
+            hh, mm = value.split(":")
+            if not (0 <= int(hh) <= 23 and 0 <= int(mm) <= 59):
+                raise ValueError
+        except (ValueError, AttributeError):
+            raise ValueError(f"静默时段必须是 HH:MM 格式，收到 {value!r}")
+        return value
+
+    @field_validator("days")
+    @classmethod
+    def _check_days(cls, value: list[int]) -> list[int]:
+        if any(d < 0 or d > 6 for d in value):
+            raise ValueError("星期取值必须是 0(周一)..6(周日)")
+        return value
+
+
+class NotificationPolicy(BaseModel):
+    """摄像头级通知策略：静默时段 + 告警去重/聚合。
+
+    - enabled=False 或摄像头该字段为 None（沿用全局默认）时均为"老行为"：事件照发。
+    - 静默期不补发（已确认取舍）：窗口内事件照常落库、只记 suppressed 计数，
+      时段结束不发历史消息。
+    - 去重按 (camera, scope, type) 窗口计数，窗口内首条放行、后续累计；
+      summary_notify=True 时窗口结束补一条"同类 N 条"摘要（默认关，属去重聚合而非静默补发）。
+    """
+    enabled: bool = True
+    quiet_windows: list[QuietWindow] = Field(default_factory=list)
+    dedup_window_s: float = 0.0    # 0 = 不去重
+    dedup_scope: str = "rule"      # rule | type | camera
+    summary_notify: bool = False
+
+    @field_validator("dedup_window_s")
+    @classmethod
+    def _check_dedup_window(cls, value: float) -> float:
+        if value < 0:
+            raise ValueError("dedup_window_s 不能为负")
+        return value
+
+    @field_validator("dedup_scope")
+    @classmethod
+    def _check_scope(cls, value: str) -> str:
+        if value not in ("rule", "type", "camera"):
+            raise ValueError("dedup_scope 必须是 rule / type / camera")
+        return value
+
+
 # --------------------------------------------------------------------------- space
 class SpaceBase(_TimeLocalized):
     name: str
@@ -297,6 +359,9 @@ class CameraBase(_TimeLocalized):
     # 只有显式把本字段设为 True，或全局开启且本字段为 None 时才会启用。
     # 配置入口在 Web UI 摄像头编辑弹窗的「高级配置」（默认收起）。
     track_enabled: bool | None = None
+    # A 组：摄像头级通知策略（静默 / 去重）。None = 沿用 Settings.default_notify_policy；
+    # 以嵌套模型存进 cameras.data JSON 列，无需 SQLite migration。
+    notify_policy: NotificationPolicy | None = None
     rules: list[CameraRule] = Field(default_factory=list)
 
 
@@ -305,6 +370,64 @@ class Camera(CameraBase):
     status: str = PipelineState.STOPPED.value
     created_at: str = Field(default_factory=now_iso)
     updated_at: str = Field(default_factory=now_iso)
+
+
+# --------------------------------------------------------------------------- incident annotation (B)
+class AnnotationLabel(str, Enum):
+    """人工标注状态（与 C2 的机器复核 review_status 语义分离）。"""
+    UNREVIEWED = "unreviewed"          # 未标注（默认）
+    CONFIRMED = "confirmed"            # 人工确认是真事件
+    FALSE_POSITIVE = "false_positive"  # 人工判定误报
+    IGNORED = "ignored"                # 看到了但不需要处理
+    NEEDS_REVIEW = "needs_review"      # 存疑，待复盘
+
+
+class AnnotationEvent(BaseModel):
+    """标注时间线的一条（谁在何时改成了什么）。"""
+    label: str = AnnotationLabel.UNREVIEWED.value
+    reason: str = ""
+    actor: str = ""
+    ts: str = Field(default_factory=now_iso)
+
+
+class IncidentAnnotation(BaseModel):
+    """事件的人工标注：状态 + 说明 + 处理人 + 完整历史。
+
+    - label 取值见 AnnotationLabel；reason 写入时同步到 Incident.note（兼容旧客户端）。
+    - history 保留每次变更，供时间线与后续评估/难例回归使用。
+    """
+    label: str = AnnotationLabel.UNREVIEWED.value
+    reason: str = ""
+    actor: str = ""
+    annotated_ts: str = ""
+    history: list[AnnotationEvent] = Field(default_factory=list)
+
+
+# --------------------------------------------------------------------------- evaluation (H)
+class MissReportKind(str, Enum):
+    """漏报报告类型：missed=这段时间有异常但系统没报；no_event_interval=这段时间本不该有告警（负样本区间）。"""
+    MISSED = "missed"
+    NO_EVENT_INTERVAL = "no_event_interval"
+
+
+class MissReportBase(_TimeLocalized):
+    camera_id: str
+    rule_id: str = ""
+    start_ts: str
+    end_ts: str
+    kind: str = MissReportKind.MISSED.value
+    reason: str = ""
+    created_by: str = ""
+    created_ts: str = Field(default_factory=now_iso)
+
+    @field_validator("start_ts", "end_ts", mode="before")
+    @classmethod
+    def _localize_bounds(cls, value: Any) -> Any:
+        return to_local_iso(value)
+
+
+class MissReport(MissReportBase):
+    id: str = Field(default_factory=new_id)
 
 
 # --------------------------------------------------------------------------- incident
@@ -317,8 +440,15 @@ class IncidentBase(_TimeLocalized):
     title: str
     detail: str = ""
     note: str = ""  # 用户事后添加的事件备注，与 VLM 原始判定依据分开保存
+    # B 组：人工标注（状态+说明）。note 保留兼容；读取时若 annotation 为空但 note 非空，
+    # 视为 unreviewed + reason=note（见下方 model_validator）。
+    annotation: IncidentAnnotation | None = None
     evidence: dict[str, Any] = Field(default_factory=dict)
     frame_path: str = ""
+    # D1/D2：事件触发录像片段（相对 clips_dir 的路径，如 <camera_id>/<incident_id>.mp4）
+    # 与片段元数据（pre/post/fps/frames/codec/size_bytes/时间对齐等）。无片段时为空。
+    clip_path: str = ""
+    clip_meta: dict[str, Any] = Field(default_factory=dict)
     # P4：ts 保留作"事发时刻"（由窗口首帧墙钟推算），created_ts 是结论落库时刻。
     # 排队延迟下两者可差 15~120s，过去只有一个 ts 且取 now_iso()，无法区分。
     ts: str = Field(default_factory=now_iso)
@@ -329,6 +459,15 @@ class IncidentBase(_TimeLocalized):
     is_candidate: bool = False
     review_status: str = ""
     coarse_notified: bool = False    # 粗判是否已对外告警（candidate_notify 决定）
+
+    @model_validator(mode="after")
+    def _normalize_legacy_note(self) -> "IncidentBase":
+        """旧数据只有 note：读取时补一个 unreviewed 标注视图，notes 不丢。"""
+        if self.annotation is None and self.note and self.note.strip():
+            self.annotation = IncidentAnnotation(
+                label=AnnotationLabel.UNREVIEWED.value, reason=self.note.strip()
+            )
+        return self
 
 
 class Incident(IncidentBase):
