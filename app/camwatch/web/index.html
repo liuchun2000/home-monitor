@@ -48,6 +48,24 @@
   th,td{text-align:left;padding:9px 8px;border-bottom:1px solid var(--line);vertical-align:top}
   th{font-size:11px;color:var(--muted);font-weight:600;text-transform:uppercase;letter-spacing:.4px}
   tr:last-child td{border-bottom:0}
+  /* 运行状态管道表：百分比列宽填满容器、总宽 100%，避免横向滚动 */
+  .status-wrap{overflow-x:auto}
+  .status-table{table-layout:fixed;width:100%}
+  .status-table th{background:#f9fafb;text-align:center;white-space:nowrap;padding:8px 6px}
+  .status-table td{padding:9px 8px;overflow-wrap:anywhere}
+  .status-table tbody tr:hover{background:#fafbfc}
+  /* 当前规则/消息信息最多，占 31% 为最宽列 */
+  .status-table .col-cam{width:7%}.status-table .col-state{width:8%}
+  .status-table .col-rule{width:31%}.status-table .col-num{width:4%}
+  .status-table .col-conn{width:8%}.status-table .col-hit{width:6%}
+  .status-table .col-ai{width:9%}.status-table .col-flag{width:4%}
+  .status-table .col-review{width:8%}.status-table .col-act{width:11%}
+  .status-table .num{text-align:center}
+  .status-table .act{white-space:nowrap}
+  .queue-detail{font-size:11px;color:var(--muted);line-height:1.5}
+  .queue-detail div{white-space:nowrap}
+  .queue-detail div:first-child{color:var(--ink);font-weight:600}
+  .cell-ai{white-space:nowrap}
   .tag{display:inline-block;padding:1px 8px;border-radius:999px;font-size:11px;border:1px solid var(--line);background:#f9fafb;color:var(--muted)}
   .tag.ok{color:var(--ok);border-color:#bbf7d0;background:#f0fdf4}
   .tag.bad{color:var(--bad);border-color:#fecaca;background:#fef2f2}
@@ -136,7 +154,7 @@
       <div class="row">
         <span class="tag muted" id="tzTag" title="界面时间显示时区（可在 .env 用 CAMWATCH_TIMEZONE 配置）">…</span>
         <span class="tag" id="modeTag">…</span>
-        <span class="tag muted" id="queueTag" title="全局 VLM 队列：等待数 / 容量 · 在途数 / 并发上限；连续上升会告警">队列 …</span>
+        <span class="tag muted" id="queueTag" title="全局判定队列：等待数 / 容量 · 在途数 / 并发上限；连续上升会告警">队列 …</span>
         <button class="btn sm" onclick="reloadAll()">刷新</button>
       </div>
     </header>
@@ -732,7 +750,7 @@ document.addEventListener('keydown', e => {
 
 /* ---------------- routing ---------------- */
 const TITLES = {
-  status: ['运行状态', '每个摄像头一条管道：巡检 5s/帧 → 命中关联物切到加密采样 → 送 VLM 判定'],
+  status: ['运行状态', '每个摄像头一条管道：巡检 5s/帧 → 命中关联物切到加密采样 → 送智能判定'],
   dashboard: ['综合监控看板', '把已有摄像头加到看板，最多九路九宫格实时播放；可随时移除任意一路或放大单路'],
   spaces: ['空间管理', '按家里的物理区域划分，摄像头绑定到空间'],
   cameras: ['摄像头', '拉流地址 + 启用哪些事件规则；保存后管道自动热更新'],
@@ -768,7 +786,11 @@ function loadView() {
     S.timer = setInterval(loadStatus, 2000);
     S.cooldownTimer = setInterval(tickCooldowns, 1000);
   }
-  if (S.view === 'incidents') { loadIncidents(); S.timer = setInterval(loadIncidents, 5000); }
+  if (S.view === 'incidents') {
+    loadIncidents();
+    S.timer = setInterval(loadIncidents, 5000);
+    S.cooldownTimer = setInterval(tickCooldowns, 1000);  // 按钮旁冷却倒计时逐秒刷新
+  }
   if (S.view === 'cameras') loadCameras();
   if (S.view === 'rules') loadRules();
   if (S.view === 'spaces') loadSpaces();
@@ -776,7 +798,7 @@ function loadView() {
 }
 
 /* ---------------- status ---------------- */
-const STATE_TAG = { idle: ['ok', '巡检中'], triggered: ['warn', '加密采样'], vlm: ['info', 'VLM 判定'], cooldown: ['', '冷却'], connecting: ['info', '连接中'], stopped: ['', '已停止'], error: ['bad', '错误'] };
+const STATE_TAG = { idle: ['ok', '巡检中'], triggered: ['warn', '加密采样'], vlm: ['info', '智能判定'], cooldown: ['', '冷却'], connecting: ['info', '连接中'], stopped: ['', '已停止'], error: ['bad', '错误'] };
 
 function cooldownRemaining(untilWall) {
   const remain = Math.max(0, (Number(untilWall) || 0) - Date.now() / 1000);
@@ -799,13 +821,22 @@ function queueTagHtml(q) {
 }
 function queueCellHtml(s) {
   const q = s.vlm_queue, d = s.delay_queue || {};
-  if (!q || !q.enabled) return '';
-  const trend = q.depth_trend === 'rising' ? '↑' : q.depth_trend === 'falling' ? '↓' : '→';
-  const detail = `等待 ${q.queued}/${q.queue_max} ${trend} · 在途 ${q.inflight}/${q.max_concurrency}`
-    + ` · 最老 ${q.oldest_wait_s}s · 超时 ${q.wait_timeouts}`
-    + (d.delay_queue_len ? ` · 缓冲 ${d.delay_queue_len}/${d.delay_queue_cap}` : '');
-  return `<div class="muted" style="font-size:11px;white-space:nowrap" title="${esc(detail)}">${esc(detail)}</div>`
-    + (q.backlog_alert ? `<div style="color:var(--bad);font-size:11px">⚠ ${esc(q.backlog_reason)}</div>` : '');
+  const trend = q ? (q.depth_trend === 'rising' ? '↑' : q.depth_trend === 'falling' ? '↓' : '→') : '→';
+  // 每行一个信息；信息项数量不固定，有几项就显示几行（可超过 5 行）
+  const lines = [`判定 ${s.vlm_calls} 次`];
+  if (s.vlm_inflight) lines.push(`判定在途 +${s.vlm_inflight}`);
+  if (q && q.enabled) {
+    lines.push(
+      `等待 ${q.queued}/${q.queue_max} ${trend}`,
+      `在途 ${q.inflight}/${q.max_concurrency}`,
+      `最老 ${q.oldest_wait_s}s`,
+      `超时 ${q.wait_timeouts}`,
+    );
+    if (d.delay_queue_len) lines.push(`缓冲 ${d.delay_queue_len}/${d.delay_queue_cap}`);
+  }
+  const title = lines.join(' · ');
+  return `<div class="queue-detail" title="${esc(title)}">${lines.map(l => `<div>${esc(l)}</div>`).join('')}</div>`
+    + (q && q.backlog_alert ? `<div style="color:var(--bad);font-size:11px">⚠ ${esc(q.backlog_reason)}</div>` : '');
 }
 
 async function loadStatus() {
@@ -818,8 +849,12 @@ async function loadStatus() {
   const camName = Object.fromEntries(S.cameras.map(c => [c.id, c.name]));
   if (!S.status.length) { $('statusBody').className = 'empty'; $('statusBody').textContent = '还没有摄像头。先到「摄像头」页新增一个。'; return; }
   $('statusBody').className = '';
-  $('statusBody').innerHTML = `<table><thead><tr>
-      <th>摄像头</th><th>状态</th><th>当前规则 / 消息</th><th>采样</th><th>预取</th><th>连接</th><th>YOLO 命中</th><th>VLM</th><th>事件</th><th title="C2：候选数 / 复核完成数 / 复核误报数">候选数 / 复核完成数 / 复核误报数</th><th></th>
+  $('statusBody').innerHTML = `<div class="status-wrap"><table class="status-table">
+    <colgroup>
+      <col class="col-cam"/><col class="col-state"/><col class="col-rule"/><col class="col-num"/><col class="col-num"/><col class="col-conn"/><col class="col-hit"/><col class="col-ai"/><col class="col-flag"/><col class="col-review"/><col class="col-act"/>
+    </colgroup>
+    <thead><tr>
+      <th>摄像头</th><th>状态</th><th>当前规则 / 消息</th><th>采样</th><th>预取</th><th>连接</th><th>目标命中</th><th>智能判定</th><th>事件</th><th title="先行候选 / 复核完成 / 复核误报">候选 / 复核 / 误报</th><th></th>
     </tr></thead><tbody>${S.status.map(s => {
       const [cls, label] = STATE_TAG[s.state] || ['', s.state];
       return `<tr>
@@ -831,26 +866,38 @@ async function loadStatus() {
               const until = Number(r.cooldown_until_wall) || 0;
               const remain = cooling ? cooldownRemaining(until) : 0;
               const stateLabel = (STATE_TAG[r.state] || ['', r.state])[1];
-              // 重置入口固定显示：短冷却可能在两次 2s 轮询之间结束，按状态渲染会看不到按钮。
-              // 非冷却时也可点击，接口会清理可能残留的库记录。
-              return `<div class="muted" style="font-size:11px">· ${esc(r.rule_name || r.rule_id)}: ${esc(stateLabel)} ${esc((r.message || '').slice(0, 46))}${cooling ? ` <span class="cooldown-countdown" data-cooldown-until="${until}">冷却 ${remain}s</span>` : ''} <button class="btn sm" title="清除此规则的冷却并恢复巡检" onclick="resetCooldown('${s.camera_id}','${r.rule_id}')">重置冷却</button></div>`;
+              return `<div class="muted" style="font-size:11px">· ${esc(r.rule_name || r.rule_id)}: ${esc(stateLabel)} ${esc((r.message || '').slice(0, 46))}${cooling ? ` <span class="cooldown-countdown" data-cooldown-until="${until}">冷却 ${remain}s</span>` : ''}</div>`;
             }).join('')}</div>` : ''}
             ${s.last_error ? `<div style="color:var(--bad);font-size:12px">${esc(s.last_error)}</div>` : ''}</td>
-        <td class="mono">${s.samples_total}</td><td class="mono" title="P1-3 后台预取小图帧数">${s.prefetch_frames ?? 0}</td>
-        <td class="mono" title="单 RTSP 连接；解码 ${s.decoded_fps ?? 0}fps；最新帧 ${s.last_frame_age_s ?? 0}s。累计重建次数 / 当前连接寿命：${esc(s.stream_reconnect_reason || '尚未重建')}">${s.rtsp_connections ?? 1}<span class="muted"> / ${Math.round(s.stream_opened_age_s ?? 0)}s</span><div class="muted" style="font-size:11px">${s.decoded_fps ?? 0}fps · ${s.last_frame_age_s ?? 0}s</div></td><td class="mono">${s.yolo_hits}</td>
-        <td class="mono">${s.vlm_calls}${s.vlm_inflight ? `<span class="muted"> +${s.vlm_inflight} 在途</span>` : ''}${queueCellHtml(s)}</td><td class="mono">${s.incidents}</td>
-        <td class="mono" title="先行候选 / 复核完成 / 复核误报">${s.candidates_sent ?? 0}<span class="muted"> / ${s.reviews_done ?? 0} / ${s.false_positives ?? 0}</span></td>
-        <td style="white-space:nowrap">
+        <td class="mono num">${s.samples_total}</td><td class="mono num" title="P1-3 后台预取小图帧数">${s.prefetch_frames ?? 0}</td>
+        <td class="mono num" title="单 RTSP 连接；解码 ${s.decoded_fps ?? 0}fps；最新帧 ${s.last_frame_age_s ?? 0}s。累计重建次数 / 当前连接寿命：${esc(s.stream_reconnect_reason || '尚未重建')}">${s.rtsp_connections ?? 1}<span class="muted"> / ${Math.round(s.stream_opened_age_s ?? 0)}s</span><div class="muted" style="font-size:11px">${s.decoded_fps ?? 0}fps · ${s.last_frame_age_s ?? 0}s</div></td><td class="mono num">${s.yolo_hits}</td>
+        <td class="cell-ai">${queueCellHtml(s)}</td><td class="mono num">${s.incidents}</td>
+        <td class="mono num" title="先行候选 / 复核完成 / 复核误报">${s.candidates_sent ?? 0}<span class="muted"> / ${s.reviews_done ?? 0} / ${s.false_positives ?? 0}</span></td>
+        <td class="act">
           <button class="btn sm" onclick="camAction('${s.camera_id}','start')">启动</button>
           <button class="btn sm" onclick="camAction('${s.camera_id}','stop')">停止</button>
         </td></tr>`;
-    }).join('')}</tbody></table>`;
+    }).join('')}</tbody></table></div>`;
   tickCooldowns();
 }
 
 async function camAction(id, action) {
   try { await api(`/api/cameras/${id}/${action}`, { method: 'POST' }); toast(action === 'start' ? '已启动' : '已停止'); loadStatus(); }
   catch (e) { toast(e.message, true); }
+}
+
+async function resetCameraCooldown(cameraId) {
+  try {
+    const r = await api(`/api/cameras/${cameraId}/reset-cooldown`, { method: 'POST' });
+    toast(`已重置此摄像头冷却（${r.was_cooling_count} 条规则正在冷却），不影响其他摄像头`);
+    // 本地即时反馈：清掉当前页该摄像头所有倒计时标记，无需等下次轮询。
+    document.querySelectorAll(`[data-cooldown-until]`).forEach(el => {
+      const row = el.closest('tr');
+      const btn = row && row.querySelector(`button[onclick="resetCameraCooldown('${cameraId}')"]`);
+      if (btn) el.remove();
+    });
+    if (S.view === 'status') loadStatus();
+  } catch (e) { toast(e.message, true); }
 }
 
 async function resetCooldown(cameraId, ruleId) {
@@ -971,7 +1018,7 @@ async function createCamera() {
    核心是 face_min_px——不同机位人脸大小差异大；其余人脸门控字段一并给出，便于同链路微调。
    kind 决定输入控件：number=可空数字(留空=不覆盖)、bool=三态(沿用/强制开/强制关)。 */
 const CAM_OVERRIDE_FIELDS = [
-  ['face_min_px',          '人脸最小像素(px)', 'number', '留空=沿用规则值(规则未设则用全局 CAMWATCH_FACE_MIN_PX)。与全局取较大者，只能收紧不能放宽。'],
+  ['face_min_px',          '人脸最小像素(px)', 'number', '留空=沿用规则值(规则未设则用全局 CAMWATCH_FACE_MIN_PX)。按 全局→规则→摄像头 逐级覆盖，以更精确层级为准，可放宽可收紧。'],
   ['face_threshold',       '人脸相似度阈值',    'number', '留空=沿用规则值。合法 0~1。'],
   ['use_face',             '启用人脸初筛',      'bool',   '沿用=跟规则；强制开/关=本摄像头覆盖。'],
   ['face_authoritative',   '以人脸比对为准',    'bool',   '沿用=跟规则；强制开=本路不调用 VLM，直接按人脸判。'],
@@ -1292,7 +1339,7 @@ const RULE_FIELD_LIMITS = {
   pose_fall_threshold:  { min: 0,    max: 1,    step: 0.01, unit: '', tip: '合法 0~1，建议 0.6。' },
   pose_confirm_s:       { min: 0,    max: 60,   step: 0.01, unit: 's', tip: '合法 0~60s。在巡检节拍上累计，太小无意义（详见下方关联说明）。' },
   face_threshold:       { min: 0,    max: 1,    step: 0.01, unit: '', tip: '合法 0~1，建议 0.45。' },
-  face_min_px:          { min: 4,    max: 4000, step: 1,    unit: 'px', tip: '留空=用全局 CAMWATCH_FACE_MIN_PX；填了只生效更大者（只能收紧不能放宽）。顶装俯拍脸小可调低、通道平拍脸大可调高，但不会低于全局下限。' },
+  face_min_px:          { min: 4,    max: 4000, step: 1,    unit: 'px', tip: '按 全局→规则→摄像头 逐级覆盖，以更精确层级为准（可放宽可收紧）。留空=沿用上一级（规则未设则用全局 CAMWATCH_FACE_MIN_PX）。顶装俯拍脸小调低、通道平拍脸大调高。' },
   motion_hold_s:        { min: 0.1,  max: 120,  step: 0.1,  unit: 's', tip: '合法 0.1~120s，默认 8s。一次运动信号保持多久算运动期，应覆盖"持续确认+窗口"时长。仅 motion 模式有意义。' },
   motion_threshold:     { min: 0.001,max: 1,    step: 0.001,unit: '', tip: '合法 0.001~1，默认 0.02。缩略帧灰度差像素占比阈值，超过即判定有运动。仅 motion 模式有意义。' },
   object_min_confidence:{ min: 0,    max: 1,    step: 0.01, unit: '', tip: '合法 0~1，建议 0.35。' },
@@ -1497,7 +1544,19 @@ async function loadIncidents() {
   if (S.editingNoteId) return;
   const camId = $('incCam').value;
   const q = camId ? `?camera_id=${camId}&limit=200` : '?limit=200';
-  const [items, cams] = await Promise.all([api('/api/incidents' + q), api('/api/cameras')]);
+  // 并行拉管道状态，取每个摄像头"最晚的一条冷却截止时间"用于按钮旁的倒计时。
+  // 倒计时本身由前端 tickCooldowns 按 Date.now() 计算，不新增后端接口。
+  const [items, cams, statusRows] = await Promise.all([
+    api('/api/incidents' + q), api('/api/cameras'), api('/api/status'),
+  ]);
+  const cooldownUntil = {};
+  for (const s of (statusRows || [])) {
+    let until = 0;
+    for (const r of (s.rules || [])) {
+      if (r.state === 'cooldown') until = Math.max(until, Number(r.cooldown_until_wall) || 0);
+    }
+    cooldownUntil[s.camera_id] = until;
+  }
   S.incidents = items;
   // 自动刷新后剔除已不在列表中的选中项（被删除或翻出筛选范围），避免误删。
   const visible = new Set(items.map(i => i.id));
@@ -1511,6 +1570,11 @@ async function loadIncidents() {
       const gates = i.evidence && i.evidence.gates ? Object.keys(i.evidence.gates).join('+') : '';
       const frameInfo = i.evidence && i.evidence.evidence_frame;
       const frameTip = frameInfo ? `选帧: ${frameInfo.strategy}，触发后 ${frameInfo.after_trigger_s ?? 0}s，姿态分 ${frameInfo.pose_score ?? '—'}` : '';
+      const cdUntil = Number(cooldownUntil[i.camera_id]) || 0;
+      const cdRemain = cdUntil ? cooldownRemaining(cdUntil) : 0;
+      const cdTag = cdRemain > 0
+        ? ` <span class="tag cooldown-countdown" data-cooldown-until="${cdUntil}" title="该摄像头仍在冷却，重置可立即恢复巡检">冷却 ${cdRemain}s</span>`
+        : '';
       return `<tr>
         <td><input type="checkbox" class="inc-sel" value="${i.id}" ${S.selectedIds.has(i.id) ? 'checked' : ''} onchange="toggleIncSel('${i.id}', this.checked)"/></td>
         <td class="mono">${esc((i.ts || '').slice(0, 19).replace('T', ' '))}
@@ -1522,7 +1586,7 @@ async function loadIncidents() {
         <td>${i.frame_path ? `<img class="thumb" data-frame="/api/incidents/${i.id}/frame" alt="证据，点击放大" title="${esc((frameTip ? frameTip + ' · ' : '') + '点击放大')}" onclick="showEvidenceModal('${i.id}')" onerror="this.style.display='none'"/>` : '<span class="muted">—</span>'}</td>
         <td style="min-width:220px">${i.note ? `<div style="white-space:pre-wrap;margin-bottom:6px">${esc(i.note)}</div>` : '<span class="muted">—</span>'}
           <button class="btn sm" onclick="editIncidentNote('${i.id}')">${i.note ? '修改备注' : '添加备注'}</button></td>
-        <td style="white-space:nowrap"><button class="btn sm" onclick="openLiveStream('${i.camera_id}')">实时监控</button> <button class="btn sm danger" onclick="delIncident('${i.id}')">删除</button></td>
+        <td style="white-space:nowrap"><button class="btn sm" title="重置该摄像头全部规则的冷却，不影响其他摄像头" onclick="resetCameraCooldown('${i.camera_id}')">重置冷却</button>${cdTag} <button class="btn sm" onclick="openLiveStream('${i.camera_id}')">实时监控</button> <button class="btn sm danger" onclick="delIncident('${i.id}')">删除</button></td>
       </tr>`;
     }).join('')}</tbody></table>`;
   fillEvidenceImages();

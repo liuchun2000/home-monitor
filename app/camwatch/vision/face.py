@@ -424,12 +424,12 @@ class InsightFaceRecognizer:
     ) -> FaceAssessment:
         # D4：门控把规则级 face_threshold 传进来，识别器不再自行用全局阈值判 known。
         thr = float(self.threshold if threshold is None else threshold)
-        # 摄像头级 min_face_px 覆盖：顶装俯拍脸小、通道平拍脸大，单一全局值不合理。
-        # 取"更大者"为准——全局值(CAMWATCH_FACE_MIN_PX)是安全下限，摄像头级只能收紧、
-        # 不能放宽：把某机位调到低于全局会让小脸/误检纹理混入比对，正是误报高发成因。
-        # None(未覆盖)时沿用全局值。
-        mpx = int(self.min_face_px if min_face_px is None
-                  else max(self.min_face_px, int(min_face_px)))
+        # 人脸短边下限三级覆盖：全局 CAMWATCH_FACE_MIN_PX → 规则 face_min_px → 摄像头 overrides，
+        # 逐级以更精确的一层为准（摄像头覆盖规则、规则覆盖全局）。supervisor 已把摄像头
+        # overrides 合并进规则对象，故这里收到的 min_face_px 已是"摄像头 > 规则"的最终值：
+        # 非 None 直接采用（哪怕低于全局，让小像素机位能设低门槛、大像素机位设高门槛滤远景），
+        # 只有 None（各级均未设置）才沿用全局值。
+        mpx = int(self.min_face_px if min_face_px is None else int(min_face_px))
         # 家人库人数必须在所有返回分支前就确定：早期返回（检测失败/未检出人脸/
         # 人脸过小）过去没带 gallery_size，用了默认 0，被门控误判成"家人库为空"。
         with self._lock:

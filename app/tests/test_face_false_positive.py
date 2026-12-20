@@ -9,7 +9,7 @@
 
 本测试覆盖两处修复：
   A 相似度地板：与家人库相似度极低的脸按"非人脸纹理误检"丢弃，不判陌生人。
-  B 摄像头级 min_face_px：可按规则覆盖，且与全局取较大者（只能收紧不能放宽）。
+  B min_face_px 三级覆盖：全局→规则→摄像头逐级以更精确者为准（可放宽可收紧），未设置用全局。
 """
 
 from __future__ import annotations
@@ -151,30 +151,32 @@ def test_boost_failure_keeps_original_face():
     passed.append("A6 二次放大失败：回退保留原图达标人脸")
 
 
-def test_min_face_px_override_takes_larger():
-    """B1：摄像头级 min_face_px 覆盖与全局取较大者（只能收紧不能放宽）。"""
+def test_min_face_px_override_is_hierarchical():
+    """B1：全局→规则→摄像头逐级覆盖，以更精确层级为准（可放宽可收紧），未设置用全局。"""
     # 用一张短边 20px 的小脸（bbox 短边 20）
     face = _FakeFace(np.array([1.0, 0.0, 0.0], dtype="float32"), bbox=(0, 0, 20, 20))
     frame = np.zeros((64, 64, 3), dtype="uint8")
 
-    # 全局=32，摄像头覆盖=16（想放宽）→ 取 32 → 20px 脸被跳过
+    # 覆盖=16（更精确，放宽）→ 以 16 为准，20px 脸可用（旧实现取 max 会拉回 32，正是要修的点）
     r1 = _recognizer([face], min_face_px=32)
     fa1 = r1.recognize(frame, threshold=0.45, min_face_px=16)
-    assert fa1.faces == 0, f"覆盖低于全局时应取全局 32，脸(20px)被跳过: {fa1.reason}"
+    assert fa1.faces == 1, f"覆盖 16 应以其为准，20px 脸可用: {fa1.reason}"
 
-    # 全局=32，摄像头覆盖=64（收紧）→ 取 64 → 20px 脸仍被跳过
+    # 覆盖=64（更精确，收紧）→ 以 64 为准 → 20px 脸被跳过
     r2 = _recognizer([face], min_face_px=32)
     fa2 = r2.recognize(frame, threshold=0.45, min_face_px=64)
-    assert fa2.faces == 0
+    assert fa2.faces == 0, "覆盖 64 应以其为准，20px 脸被跳过"
 
-    # 全局=16，摄像头覆盖=32 → 取 32 → 跳过；不覆盖 → 取 16 → 20px 脸可用
+    # 未设置（None）→ 用全局 16 → 20px 脸可用
     r3 = _recognizer([face], min_face_px=16)
     fa3_no = r3.recognize(frame, threshold=0.45)
-    assert fa3_no.faces == 1, f"不覆盖时用全局 16，20px 脸应可用: {fa3_no.reason}"
+    assert fa3_no.faces == 1, f"未覆盖时用全局 16，20px 脸应可用: {fa3_no.reason}"
+
+    # 全局=16，覆盖=32（更精确，收紧）→ 以 32 为准 → 20px 脸被跳过
     r4 = _recognizer([face], min_face_px=16)
     fa4 = r4.recognize(frame, threshold=0.45, min_face_px=32)
-    assert fa4.faces == 0, "覆盖 32 时取较大者 32，脸被跳过"
-    passed.append("B1 摄像头级 min_face_px 覆盖与全局取较大者（只能收紧）")
+    assert fa4.faces == 0, "覆盖 32 应以其为准（而非全局 16），20px 脸被跳过"
+    passed.append("B1 最小像素逐级覆盖：更精确层级为准（可放宽可收紧）+ 未设置用全局")
 
 
 def test_rule_model_accepts_face_min_px():
@@ -194,6 +196,6 @@ if __name__ == "__main__":
     test_mixed_faces_only_stranger_kept()
     test_direct_low_similarity_stranger_kept()
     test_boost_failure_keeps_original_face()
-    test_min_face_px_override_takes_larger()
+    test_min_face_px_override_is_hierarchical()
     test_rule_model_accepts_face_min_px()
     print("PASS:", " / ".join(passed))

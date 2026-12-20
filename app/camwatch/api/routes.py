@@ -467,6 +467,15 @@ def stop_camera(camera_id: str) -> dict[str, Any]:
     return {"ok": ok}
 
 
+@router.post("/cameras/{camera_id}/reset-cooldown")
+def reset_camera_cooldowns(camera_id: str) -> dict[str, Any]:
+    """立即清掉该摄像头下所有规则的冷却，不影响其他摄像头。"""
+    st = get_state()
+    if st.db.get_camera(camera_id) is None:
+        raise HTTPException(404, "摄像头不存在")
+    return {"ok": True, **st.supervisor.reset_camera_cooldowns(camera_id)}
+
+
 @router.post("/cameras/{camera_id}/rules/{rule_id}/reset-cooldown")
 def reset_cooldown(camera_id: str, rule_id: str) -> dict[str, Any]:
     """立即清掉某路管道指定事件的冷却，规则回到巡检。"""

@@ -115,7 +115,9 @@ class Database:
     # ---------------------------------------------------------------- spaces
     def list_spaces(self) -> list[Space]:
         with self._lock:
-            rows = self._conn.execute("SELECT * FROM spaces ORDER BY created_at").fetchall()
+            rows = self._conn.execute(
+                "SELECT * FROM spaces ORDER BY created_at ASC, id ASC"
+            ).fetchall()
         return [Space(**dict(r)) for r in rows]
 
     def get_space(self, space_id: str) -> Space | None:
@@ -142,7 +144,11 @@ class Database:
     # ---------------------------------------------------------------- cameras
     def list_cameras(self) -> list[Camera]:
         with self._lock:
-            rows = self._conn.execute("SELECT data FROM cameras ORDER BY updated_at").fetchall()
+            # 配置创建顺序固定；updated_at 会随编辑甚至运行状态变化，不能用于列表排序。
+            rows = self._conn.execute(
+                "SELECT data FROM cameras "
+                "ORDER BY json_extract(data, '$.created_at') ASC, id ASC"
+            ).fetchall()
         return [Camera(**_load(r["data"], {})) for r in rows]
 
     def get_camera(self, camera_id: str) -> Camera | None:
@@ -171,8 +177,9 @@ class Database:
     def set_camera_status(self, camera_id: str, status: str) -> None:
         with self._lock, self._conn:
             self._conn.execute(
-                "UPDATE cameras SET status=?, updated_at=? WHERE id=?",
-                (status, now_iso(), camera_id),
+            # status 是运行时字段，不能污染配置的 updated_at，否则列表会随状态刷新重排。
+            "UPDATE cameras SET status=? WHERE id=?",
+            (status, camera_id),
             )
 
     # ---------------------------------------------------------------- dashboard
@@ -180,7 +187,7 @@ class Database:
         """综合监控看板的摄像头 id，按展示顺序（position 升序）。"""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT camera_id FROM dashboard ORDER BY position ASC, added_at ASC"
+                "SELECT camera_id FROM dashboard ORDER BY position ASC, added_at ASC, camera_id ASC"
             ).fetchall()
         return [r["camera_id"] for r in rows]
 
@@ -207,7 +214,10 @@ class Database:
     # ---------------------------------------------------------------- rules
     def list_rules(self) -> list[EventRule]:
         with self._lock:
-            rows = self._conn.execute("SELECT data FROM rules ORDER BY id").fetchall()
+            rows = self._conn.execute(
+                "SELECT data FROM rules "
+                "ORDER BY json_extract(data, '$.created_at') ASC, id ASC"
+            ).fetchall()
         return [EventRule(**_load(r["data"], {})) for r in rows]
 
     def get_rule(self, rule_id: str) -> EventRule | None:
@@ -371,7 +381,7 @@ class Database:
         if camera_id:
             sql += " WHERE camera_id=?"
             args.append(camera_id)
-        sql += " ORDER BY ts DESC LIMIT ?"
+        sql += " ORDER BY ts DESC, id DESC LIMIT ?"
         args.append(int(limit))
         with self._lock:
             rows = self._conn.execute(sql, args).fetchall()
@@ -399,6 +409,15 @@ class Database:
             ).fetchone()
         until = float(row["until_wall"]) if row else 0.0
         return until if until > time.time() else 0.0
+
+    def get_cooldown_rule_ids(self, camera_id: str) -> list[str]:
+        """返回该摄像头全部冷却记录对应的规则 ID（包括已过期记录）。"""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT rule_id FROM cooldowns WHERE camera_id=? ORDER BY rule_id",
+                (camera_id,),
+            ).fetchall()
+        return [str(row["rule_id"]) for row in rows]
 
     def get_cooldowns(self, camera_id: str) -> dict[str, float]:
         """返回该摄像头所有未过期规则的冷却截止 {rule_id: until_wall}。"""

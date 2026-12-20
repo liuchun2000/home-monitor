@@ -169,6 +169,9 @@ class RuleRuntime:
         # 块①：重试对同一帧窗口重提交，不重走门控/不重发候选。
         self.retry_frames: list[Any] = []      # 首次送 VLM 的帧，重试复用
         self.retry_pending: bool = False       # 冷却到期后是否要重试同一帧窗口
+        # 全局 VLM 队列繁忙属于跨摄像头资源竞争，不是本摄像头的事件冷却。
+        # 单独记录等待截止，保留事件窗口重试，避免 A 的请求让 B 进入 COOLDOWN。
+        self.resource_wait_until: float = 0.0
         # VLM 失败降级（仅 use_pose）：本规则是否处于"以姿态判定代替 VLM"状态。
         # per-rule 存在，全局 degraded 只是前端展示标志，不能拿它做降级判定。
         self.vlm_degraded: bool = False
@@ -590,6 +593,7 @@ class CameraWorker:
             if not inflight:
                 rt.retry_pending = False
                 rt.retry_frames = []
+                rt.resource_wait_until = 0.0
             self._clear_cooldown(rt)
             if was_cooling:
                 self._set_rule_state(rt, PipelineState.IDLE, "手动重置冷却")
@@ -604,6 +608,17 @@ class CameraWorker:
         return {
             "camera_id": self.camera.id, "rule_id": rule_id,
             "was_cooling": was_cooling, "reset": True, "remaining_s": 0.0,
+        }
+
+    def reset_cooldowns(self) -> dict[str, Any]:
+        """重置本摄像头下所有规则的冷却，不触碰其他摄像头。"""
+        results = [self.reset_cooldown(rule_id) for rule_id in list(self.runtimes)]
+        return {
+            "camera_id": self.camera.id,
+            "reset": bool(results),
+            "reset_count": sum(1 for item in results if item["reset"]),
+            "was_cooling_count": sum(1 for item in results if item["was_cooling"]),
+            "rules": results,
         }
 
     def export_cooldowns(self) -> dict[str, dict[str, float]]:
@@ -796,7 +811,9 @@ class CameraWorker:
             if rt.state == PipelineState.IDLE:
                 dues.append(rt.last_eval_ts + self._eval_interval(rt, now))
             elif rt.state == PipelineState.TRIGGERED:
-                dues.append(rt.last_active_ts + rule.active_interval_s)
+                active_due = rt.last_active_ts + rule.active_interval_s
+                dues.append(min(active_due, rt.resource_wait_until)
+                            if rt.resource_wait_until > 0.0 else active_due)
             elif rt.state == PipelineState.COOLDOWN:
                 dues.append(rt.cooldown_until)
             elif rt.state == PipelineState.VLM:
@@ -871,6 +888,20 @@ class CameraWorker:
                 rt.last_eval_ts = now
                 self._clear_cooldown(rt)
                 self._set_rule_state(rt, PipelineState.IDLE, "回到巡检")
+        # 资源等待也必须独立到期：断流时同样重试已锁定的事件窗口。
+        for rt in list(self.runtimes.values()):
+            if (
+                rt.state == PipelineState.TRIGGERED
+                and rt.resource_wait_until > 0.0
+                and now >= rt.resource_wait_until
+            ):
+                rt.resource_wait_until = 0.0
+                rt.retry_pending = False
+                self._set_rule_state(rt, PipelineState.VLM, "VLM 资源可用，重试原事件窗口")
+                if rt.probe_pending and rt.vlm_degraded:
+                    self._start_probe(rt, now)
+                else:
+                    self._launch_vlm(rt, rt.retry_frames)
 
     # ---------------------------------------------------------------- rule stepping
     def _step_rule(
@@ -882,6 +913,16 @@ class CameraWorker:
         now: float,
     ) -> None:
         rule = rt.rule
+
+        if rt.resource_wait_until > now:
+            return  # 等待全局 VLM 资源；保留窗口，不取新帧、不进入事件冷却
+        if rt.state == PipelineState.TRIGGERED and rt.resource_wait_until > 0.0:
+            # 正常情况下由 _expire_cooldowns() 先行发起重试；兜底处理直接步进到期的情形。
+            rt.resource_wait_until = 0.0
+            rt.retry_pending = False
+            self._set_rule_state(rt, PipelineState.VLM, "VLM 资源可用，重试原事件窗口")
+            self._launch_vlm(rt, rt.retry_frames)
+            return
 
         if rt.state == PipelineState.COOLDOWN:
             if now >= rt.cooldown_until:
@@ -1565,27 +1606,72 @@ class CameraWorker:
         )
         return True, ""
 
+    def _effective_frame_too_small_to_anchor(self, rt: RuleRuntime) -> bool:
+        """本帧有效陌生人脸是否达不到建锚门槛（脸太小，轨迹这条路走不通）。
+
+        从 gate_notes['face'] 取有效帧的脸短边像素，与建锚门槛 track_anchor_min_px 比较。
+        取不到质量信号（测试桩/旧识别器）时返回 False → 保持原多票语义，不退化。
+        """
+        note = rt.gate_notes.get("face") or {}
+        pick = note.get("stranger") or {}
+        try:
+            face_px = float(pick.get("face_px", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            return False
+        if face_px <= 0:
+            # 兼容质量信号放在 quality.face_px 的识别器
+            try:
+                face_px = float((note.get("quality") or {}).get("face_px", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                return False
+        if face_px <= 0:
+            return False
+        min_px = float(getattr(self.settings, "track_anchor_min_px", 96.0))
+        return face_px < min_px
+
     def _face_vote_step(
         self, rt: RuleRuntime, ts: float, passed: bool, *, vlm_arbitration: bool = True
     ) -> tuple[bool, str]:
-        """P3：跨帧投票——只有连续 N 帧都明确判陌生人，才放行最终裁决。
+        """P3：跨帧投票——窗口内累计 N 帧明确判陌生人，才放行最终裁决。
 
-        - stranger 票：追加时间戳（窗口外的旧票作废）；
-        - known / skip：清空票（家人出现或没检出脸，本轮确认作废）；
+        - stranger 票：追加时间戳；
+        - known：清空票（明确识别出家人，本轮确认作废）；
+        - skip（未检出脸 / 脸过小 / 不够清晰）：不参与投票——既不加票，也**不清票**。
+          背对、低头、走快的陌生人在中间几帧看不到脸时，已投的票必须保留，
+          否则"走得快就能靠几帧无脸把票洗掉、规避检测"。旧票只按窗口自然过期。
         - uncertain：保持现有票不变、不靠投票。vlm_arbitration=True 时放行交
           VLM 带参考照仲裁；False（face_authoritative）时直接拦截，不告警也不调 VLM。
 
+        每帧先统一淘汰窗口外旧票，保证 face_votes 始终是"窗口内有效票"。
         返回 (是否放行, 说明)。face_vote_frames=1 时等价于旧的单帧行为。
+
+        退化（无法建锚时以有效帧为准）：轨迹开着但本帧脸达不到建锚门槛时，
+        轨迹这条路走不通（建不了锚、后续无脸帧也无锚可继承），此时一张"明确判
+        陌生人"的有效帧就足以确认，need 降为 1，避免"走得快只有一帧清晰正脸"
+        永远凑不够票。能建锚（脸够大）时仍走原多票门槛，靠轨迹继承跨帧确认。
         vlm_arbitration 默认 True 兼容现有调用方（测试桩直接调本方法）。
         """
         need = max(1, int(getattr(self.settings, "face_vote_frames", 1)))
         window = max(0.1, float(getattr(self.settings, "face_vote_window_s", 8.0)))
         decision = rt.face_decision
-        if decision in ("known", "skip"):
+        # 统一先淘汰窗口外旧票，skip/uncertain 帧同样适用，避免陈旧票无限滞留。
+        rt.face_votes = [t for t in rt.face_votes if ts - t <= window]
+        if decision == "known":
+            # 只有明确识别到家人才作废本轮确认；单纯的"没检出脸"不能清票。
             rt.face_votes.clear()
         elif decision == "stranger" and passed:
-            rt.face_votes = [t for t in rt.face_votes if ts - t <= window]
             rt.face_votes.append(ts)
+            # 退化：轨迹开着但本帧脸达不到建锚门槛 → 无法建锚，以有效帧为准。
+            # 轨迹关闭时保持原多票语义（不退化），避免改变未启用轨迹的既有行为。
+            if self.track_enabled and self._effective_frame_too_small_to_anchor(rt):
+                need = 1
+        elif decision == "skip" and rt.face_votes:
+            # 无脸/过小脸帧保留已有票（走得快的陌生人不应被中间几帧洗掉），
+            # 留一条 debug 便于追溯"票为何没被清空"。
+            logger.debug(
+                "摄像头 %s 规则 %s：本帧未检出可用脸（skip），保留已投陌生人票 %d/%d，窗口 %.1fs",
+                self.camera.name, rt.rule.name, len(rt.face_votes), need, window,
+            )
         if passed and decision == "uncertain":
             if not vlm_arbitration:
                 logger.info(
@@ -1887,6 +1973,11 @@ class CameraWorker:
             self._finish_probe(rt, verdict)
             return
         if verdict.error:
+            # 队列满/排队超时是全局资源竞争（常见于另一摄像头正在长时间推理），
+            # 不是本规则的事件冷却。保留原窗口并稍后重试，绝不让 A 的事件把 B 静默掉。
+            if verdict.error_class in {"queue_full", "queue_timeout"}:
+                self._wait_for_vlm_resource(rt, verdict, now)
+                return
             rt.vlm_errors += 1
             retry_s = float(self.settings.vlm_error_retry_s)
             self._update_status(error=f"VLM 错误: {verdict.error}", vlm_failure=True)
@@ -2059,6 +2150,26 @@ class CameraWorker:
                     + ("（候选标记 false_positive）" if rule.candidate_first else ""),
                 )
 
+    def _wait_for_vlm_resource(
+        self, rt: RuleRuntime, verdict: VlmVerdict, now: float,
+    ) -> None:
+        """全局队列竞争：保留本路事件窗口并等待重试，不写入事件冷却。"""
+        if not (rt.probe_pending and rt.vlm_degraded):
+            rt.retry_frames = list(rt.retry_frames or rt.window)
+            rt.retry_pending = True
+        rt.resource_wait_until = now + max(0.5, float(self.settings.vlm_error_retry_s))
+        self._clear_cooldown(rt)
+        with self._status_lock:
+            self._status.vlm_retries += 1
+        self._set_rule_state(
+            rt, PipelineState.TRIGGERED,
+            f"VLM 队列繁忙，保留事件窗口等待重试（{verdict.error[:100]}）",
+        )
+        logger.info(
+            "VLM 资源等待 camera=%s rule=%s（不进入事件冷却）: %s",
+            self.camera.id, rt.rule.id, verdict.error,
+        )
+
     def _hard_fail_vlm(self, rt: RuleRuntime, verdict: VlmVerdict) -> None:
         """块①：确定性错误或重试耗尽——判失败并体面收尾，不再重试。
 
@@ -2192,8 +2303,10 @@ class CameraWorker:
         interval = max(1.0, float(getattr(self.settings, "vlm_probe_interval_s", 30.0)))
         allowed, _ = self._probe_due(now, interval)
         if not allowed:
-            # 本轮让给别的规则，短顺延后重试，不占用 VLM 调用。
-            self._set_cooldown(rt, 0.5, now=now, persist=False)
+            # 本轮让给别的规则，短顺延后重试；这是资源等待，不是事件冷却。
+            rt.resource_wait_until = now + 0.5
+            self._clear_cooldown(rt)
+            self._set_rule_state(rt, PipelineState.TRIGGERED, "等待 VLM 探测资源")
             return
         rt.probe_pending = False
         rt.probe_inflight = True
@@ -2207,6 +2320,9 @@ class CameraWorker:
         """探测结果处理：成功则退出降级、下一次事件回到 VLM 原路径；失败保持降级。"""
         rule = rt.rule
         now = time.monotonic()
+        if verdict.error_class in {"queue_full", "queue_timeout"}:
+            self._wait_for_vlm_resource(rt, verdict, now)
+            return
         if verdict.ok:
             logger.info(
                 "VLM 恢复（探测成功），退出姿态降级 camera=%s rule=%s: reason=%s",

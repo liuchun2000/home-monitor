@@ -234,6 +234,32 @@ class Supervisor:
             }
         return worker.reset_cooldown(rule_id)
 
+    def reset_camera_cooldowns(self, camera_id: str) -> dict[str, Any]:
+        """按摄像头重置全部规则冷却；worker 未运行时也只清该摄像头的库记录。"""
+        with self._lock:
+            worker = self.workers.get(camera_id)
+        if worker is not None:
+            return worker.reset_cooldowns()
+
+        # 停用/未启动的摄像头没有内存 runtime，但仍可能有历史库记录。
+        rule_ids = self.db.get_cooldown_rule_ids(camera_id)
+        for rule_id in rule_ids:
+            self.db.delete_cooldown(camera_id, rule_id)
+        return {
+            "camera_id": camera_id,
+            "reset": True,
+            "reset_count": len(rule_ids),
+            "was_cooling_count": 0,
+            "rules": [
+                {
+                    "camera_id": camera_id, "rule_id": rule_id,
+                    "was_cooling": False, "reset": True,
+                    "remaining_s": 0.0, "reason": "worker_not_running",
+                }
+                for rule_id in rule_ids
+            ],
+        }
+
     def stop_all(self) -> None:
         with self._lock:
             for cid in list(self.workers):

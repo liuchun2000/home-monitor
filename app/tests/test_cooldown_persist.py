@@ -11,7 +11,9 @@
   F  开关由 0 切到 1：0 时记录的冷却，改为 1 重启后被恢复（用户场景）。
   G  per-rule 状态带 cooldown_until_wall，进入/退出冷却时同步；
   H  worker.reset_cooldown 清内存、清库、回巡检，并清理瞬态重试；
-  I  Supervisor.reset_cooldown 透传，worker 未运行时也能清库。
+  I  Supervisor.reset_cooldown 透传，worker 未运行时也能清库；
+  K  摄像头级重置只清该摄像头全部规则，另一摄像头同规则冷却保持不变；
+  L  全局 VLM 队列繁忙只让本规则等待重试，不进入事件冷却、不丢原窗口。
 """
 
 from __future__ import annotations
@@ -31,7 +33,7 @@ from camwatch.models import (                                 # noqa: E402
 from camwatch.pipeline.sampler import CameraWorker            # noqa: E402
 from camwatch.pipeline.supervisor import Supervisor           # noqa: E402
 from camwatch.vision.detector import StubDetector             # noqa: E402
-from camwatch.vision.vlm import StubVlm                       # noqa: E402
+from camwatch.vision.vlm import StubVlm, VlmVerdict            # noqa: E402
 
 passed: list[str] = []
 
@@ -291,6 +293,90 @@ def test_supervisor_reset_cooldown():
     passed.append("I Supervisor 重置冷却")
 
 
+def test_camera_reset_isolated_between_cameras():
+    """K：A 摄像头重置全部规则，不得影响 B 摄像头同规则冷却。"""
+    s, db, space, _ = make_env()
+    rules = [make_rule("fall", 30.0), make_rule("stranger", 30.0)]
+    for rule in rules:
+        db.save_rule(rule)
+    cams = [
+        Camera(name="A", space_id=space.id, rules=[CameraRule(rule_id=r.id) for r in rules]),
+        Camera(name="B", space_id=space.id, rules=[CameraRule(rule_id=r.id) for r in rules]),
+    ]
+    for cam in cams:
+        db.save_camera(cam)
+    sup = Supervisor(s, db, StubDetector([["person"]]),
+                     StubVlm([{"is_event": True, "confidence": 0.9, "reason": "自测"}]),
+                     stream_factory=lambda: FakeStream())
+    sup.sync(autostart=False)
+    wa, wb = (sup.workers[cam.id] for cam in cams)
+    for w in (wa, wb):
+        for rt in w.runtimes.values():
+            w._set_cooldown(rt, 30.0)
+            w._set_rule_state(rt, PipelineState.COOLDOWN, "测试冷却")
+
+    b_before = {rid: rt.cooldown_until_wall for rid, rt in wb.runtimes.items()}
+    result = sup.reset_camera_cooldowns(cams[0].id)
+    assert result["reset"] is True and result["reset_count"] == 2
+    assert result["was_cooling_count"] == 2
+    assert all(rt.state == PipelineState.IDLE and rt.cooldown_until_wall == 0.0
+               for rt in wa.runtimes.values())
+    assert all(db.get_cooldown(cams[0].id, rid) == 0.0 for rid in b_before)
+    assert {rid: rt.cooldown_until_wall for rid, rt in wb.runtimes.items()} == b_before
+    assert all(rt.state == PipelineState.COOLDOWN for rt in wb.runtimes.values())
+    assert all(db.get_cooldown(cams[1].id, rid) > time.time() for rid in b_before)
+
+    # worker 不存在时，清理该摄像头全部历史记录（含过期记录），仍不影响另一路。
+    db.set_cooldown("missing-worker", "fall", time.time() - 1)
+    db.set_cooldown("missing-worker", "stranger", time.time() + 30)
+    result = sup.reset_camera_cooldowns("missing-worker")
+    assert result["reset_count"] == 2
+    assert all(item["reason"] == "worker_not_running" for item in result["rules"])
+    assert db.get_cooldown_rule_ids("missing-worker") == []
+    assert all(db.get_cooldown(cams[1].id, rid) > time.time() for rid in b_before)
+    sup.stop_all(); db.close()
+    passed.append("K 摄像头级重置与其他摄像头隔离")
+
+
+def test_queue_contention_does_not_cooldown_other_camera():
+    """L：另一摄像头占用 VLM 导致队列满时，本路保留窗口等待，不进入 COOLDOWN。"""
+    s, db, space, _ = make_env()
+    rule = make_rule(cooldown_s=30.0)
+    w, _, _ = make_worker(rule, s, db, space)
+    rt = w.runtimes["fall"]
+    frame = object()
+    rt.window = [frame]
+    rt.retry_frames = [frame]
+    launched = []
+    w._launch_vlm = lambda runtime, frames: launched.append(list(frames))
+
+    for error_class in ("queue_full", "queue_timeout"):
+        w._finish_vlm(rt, VlmVerdict(
+            False, 0.0, "", {}, error="busy", retryable=True, error_class=error_class,
+        ))
+        assert rt.state == PipelineState.TRIGGERED
+        assert rt.cooldown_until == 0.0 and rt.cooldown_until_wall == 0.0
+        assert db.get_cooldown(w.camera.id, "fall") == 0.0
+        assert rt.retry_pending and rt.retry_frames == [frame]
+        assert rt.resource_wait_until > time.monotonic()
+
+    w._expire_cooldowns(time.monotonic() + 10.0)
+    assert rt.state == PipelineState.VLM
+    assert rt.resource_wait_until == 0.0
+    assert launched == [[frame]]
+
+    # 降级探测遇到同样的队列竞争，也不能落入事件冷却。
+    rt.probe_pending = True
+    rt.vlm_degraded = True
+    w._finish_probe(rt, VlmVerdict(
+        False, 0.0, "", {}, error="busy", retryable=True, error_class="queue_timeout",
+    ))
+    assert rt.state == PipelineState.TRIGGERED
+    assert rt.cooldown_until == 0.0 and rt.resource_wait_until > time.monotonic()
+    w.stop(); db.close()
+    passed.append("L 队列竞争不进入事件冷却且保留事件窗口")
+
+
 def test_cooldown_expires_without_frames():
     """J：没有新帧时普通冷却也按期退出；待重试窗口不被提前清掉。"""
     s, db, space, _ = make_env()
@@ -323,6 +409,8 @@ if __name__ == "__main__":
     test_status_cooldown_field()
     test_worker_reset_cooldown()
     test_supervisor_reset_cooldown()
+    test_camera_reset_isolated_between_cameras()
+    test_queue_contention_does_not_cooldown_other_camera()
     test_cooldown_expires_without_frames()
     print("\n".join(f"  PASS  {p}" for p in passed))
     print(f"\n全部通过：{len(passed)} 项")
