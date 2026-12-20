@@ -36,9 +36,10 @@
   防止"极低相似度被当成铁证陌生人"。insightface 对非人脸纹理（杂物/花纹/背景）
   也会硬挤出一张脸和 embedding，这种向量与家人库几乎正交（实测 0.01~0.04），
   但门控原本只看"是否低于阈值"，越低越判陌生人 —— 于是画面无人的误检被当成
-  最强证据直接告警。真正的人脸即使不同人，余弦相似度也几乎不会低于 0.10。
-  比对后相似度低于此地板的人脸按"不可信/疑似误检"跳过（不计入 faces/per_face，
-  不参与陌生人判定），从源头掐断这类误报。设 0 可关闭地板（旧行为）。
+  最强证据直接告警。真实陌生人的余弦相似度也可能低于 0.10，不能一概丢弃。
+  地板只用于"原帧尺寸不足 min_face_px、靠 ROI 放大才达到比对尺寸"的脸，拦截
+  小纹理误检；原帧尺寸与检测置信度已达标的脸仍保留并参与身份判定。
+  设 0 可关闭地板（旧行为）。
 """
 
 from __future__ import annotations
@@ -487,8 +488,6 @@ class InsightFaceRecognizer:
                            list[tuple[tuple[int, int], float]], dict[str, Any]]] = []
         for f in faces:
             if _side(f) >= mpx and _score(f) >= self.det_threshold:
-                if self.roi_face_boost and _side(f) < self.roi_face_boost_trigger_px:
-                    continue
                 x1, y1, x2, y2 = (float(v) for v in f.bbox)
                 usable.append((f, (x1, y1, x2, y2), list(base_transforms), _quality(f, False)))
 
@@ -496,6 +495,9 @@ class InsightFaceRecognizer:
         # 让远处人脸的像素达到 min_face_px。放大只发生在 ROI 内，不改送 VLM 的全幅窗口。
         boost_attempted = 0
         boost_after_side = 0.0
+        boosted_usable: list[tuple[Any, tuple[float, float, float, float],
+                                   list[tuple[tuple[int, int], float]], dict[str, Any]]] = []
+        boosted_source_ids: set[int] = set()
         if self.roi_face_boost:
             from .roi import _resize, crop, expand_box
 
@@ -519,8 +521,14 @@ class InsightFaceRecognizer:
                     boost_after_side = max(boost_after_side, _side(f2))
                     if _side(f2) >= mpx and _score(f2) >= self.det_threshold:
                         a, b, c, d = (float(v) for v in f2.bbox)
-                        usable.append((f2, (a, b, c, d),
-                                       [(off2, sc2)] + list(base_transforms), _quality(f2, True)))
+                        boosted_usable.append((f2, (a, b, c, d),
+                                               [(off2, sc2)] + list(base_transforms), _quality(f2, True)))
+                        boosted_source_ids.add(id(f))
+            # 逐脸回退：哪张脸放大成功才替换哪张脸；放大失败/无有效脸时保留原图结果。
+            # 否则原本已达标的 32~96px 正脸会被二次放大失败静默丢弃。
+            if boosted_source_ids:
+                usable = [item for item in usable if id(item[0]) not in boosted_source_ids]
+                usable.extend(boosted_usable)
 
         if not usable:
             max_side = max((_side(f) for f in faces), default=0.0)
@@ -568,11 +576,24 @@ class InsightFaceRecognizer:
                 sim = float(np.dot(emb, mean))
                 if sim > face_sim:
                     face_name, face_sim = name, sim
+            # 地板只拦截"原帧本来就很小、靠放大才达到比对尺寸"的脸。真实陌生人
+            # 与家人库余弦相似度也可能 <0.10，不能仅凭低相似度判为非人脸；否则
+            # 正脸陌生人会在门控被静默丢弃（2026-12-20 推流视频复现）。
+            # 原帧尺寸按 bbox 映射链计算，不能用放大后的检测图尺寸，否则 8px 纹理
+            # 放大到 48px 后会绕过保护，重新造成"证据图无人却报陌生人"。
+            mapped_for_quality = _map_bbox(bbox, transforms)
+            original_side = min(
+                mapped_for_quality[2] - mapped_for_quality[0],
+                mapped_for_quality[3] - mapped_for_quality[1],
+            )
             # 地板仅在家人库非空时有意义：库空走下面的 gallery_size=0 分支，
             # 那时 face_sim 恒为 -1，不能拿地板把它误伤成"无脸"。
             # getattr 兜底：测试桩/旧代码用 object.__new__ 构造时可能没有该属性。
             sim_floor = getattr(self, "min_similarity", 0.10)
-            if gallery and sim_floor > 0 and face_sim < sim_floor:
+            if (
+                gallery and sim_floor > 0 and face_sim < sim_floor
+                and original_side < mpx
+            ):
                 low_sim_dropped.append(max(0.0, face_sim))
                 continue
             embeddings.append(emb)

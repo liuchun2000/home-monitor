@@ -291,6 +291,28 @@ def test_supervisor_reset_cooldown():
     passed.append("I Supervisor 重置冷却")
 
 
+def test_cooldown_expires_without_frames():
+    """J：没有新帧时普通冷却也按期退出；待重试窗口不被提前清掉。"""
+    s, db, space, _ = make_env()
+    rule = make_rule(cooldown_s=0.05)
+    w, _, _ = make_worker(rule, s, db, space)
+    rt = w.runtimes["fall"]
+    w._set_cooldown(rt, 0.05)
+    w._set_rule_state(rt, PipelineState.COOLDOWN, "自测冷却")
+    w._expire_cooldowns(time.monotonic() + 1.0)
+    assert rt.state == PipelineState.IDLE
+    assert rt.cooldown_until == 0.0 and rt.cooldown_until_wall == 0.0
+
+    rt.retry_pending = True
+    rt.retry_frames = [object()]
+    w._set_cooldown(rt, 0.05)
+    w._set_rule_state(rt, PipelineState.COOLDOWN, "等待重试")
+    w._expire_cooldowns(time.monotonic() + 1.0)
+    assert rt.state == PipelineState.COOLDOWN and rt.retry_pending
+    w.stop(); db.close()
+    passed.append("J 无新帧时冷却独立到期，重试窗口保留")
+
+
 if __name__ == "__main__":
     test_export_restore()
     test_persist_off()
@@ -301,5 +323,6 @@ if __name__ == "__main__":
     test_status_cooldown_field()
     test_worker_reset_cooldown()
     test_supervisor_reset_cooldown()
+    test_cooldown_expires_without_frames()
     print("\n".join(f"  PASS  {p}" for p in passed))
     print(f"\n全部通过：{len(passed)} 项")

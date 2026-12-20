@@ -47,7 +47,7 @@ class _FakeFaceApp:
         return f(self.calls - 1, img) if callable(f) else list(f)
 
 
-def _recognizer(faces, *, min_face_px=32, min_similarity=0.10, gallery=None):
+def _recognizer(faces, *, min_face_px=32, min_similarity=0.10, gallery=None, boost=False):
     """构造一个不加载真实模型、用假 app 的识别器，家人库默认 1 人。"""
     r = object.__new__(InsightFaceRecognizer)
     r.threshold = 0.45
@@ -55,7 +55,10 @@ def _recognizer(faces, *, min_face_px=32, min_similarity=0.10, gallery=None):
     r.det_threshold = 0.5
     r.min_similarity = min_similarity
     r.use_roi = False
-    r.roi_face_boost = False
+    r.roi_face_boost = boost
+    r.roi_face_boost_min_side = 192
+    r.roi_face_boost_max_scale = 6.0
+    r.roi_face_boost_trigger_px = 40
     r._lock = threading.Lock()
     r._load_error = ""
     if gallery is None:
@@ -72,7 +75,12 @@ def test_low_similarity_texture_dropped():
     """A1：相似度 0.02 的纹理误检脸被地板过滤 → faces=0，不判陌生人。"""
     # 与家人均值 [1,0,0] 几乎正交的向量：cos≈0.02
     texture = np.array([0.02, 0.9998, 0.0], dtype="float32")
-    r = _recognizer([_FakeFace(texture)], min_similarity=0.10)
+    # 原帧 8px 假脸，二次放大后达到 40px：仍应被相似度地板拦截。
+    r = _recognizer(
+        lambda call, img: [_FakeFace(texture, bbox=(0, 0, 8, 8))]
+        if call == 0 else [_FakeFace(texture, bbox=(0, 0, 40, 40))],
+        min_face_px=16, min_similarity=0.10, boost=True,
+    )
     fa = r.recognize(np.zeros((64, 64, 3), dtype="uint8"), threshold=0.45)
     assert fa.faces == 0, f"误检脸应被地板过滤，faces 应为 0，实际 {fa.faces}"
     assert fa.per_face == [], f"误检脸不应进入 per_face: {fa.per_face}"
@@ -103,16 +111,44 @@ def test_floor_zero_disabled():
 
 
 def test_mixed_faces_only_stranger_kept():
-    """A4：同框一张误检脸(0.02)+一张陌生人(0.25)，只保留后者。"""
+    """A4：同框一张放大后才达标的误检脸(0.02)+一张原帧陌生人(0.25)，只保留后者。"""
     texture = np.array([0.02, 0.9998, 0.0], dtype="float32")
     stranger = np.array([0.25, 0.9682, 0.0], dtype="float32")
-    faces = [_FakeFace(texture, bbox=(0, 0, 40, 40)),
-             _FakeFace(stranger, bbox=(50, 0, 90, 40))]
-    r = _recognizer(faces, min_similarity=0.10)
-    fa = r.recognize(np.zeros((64, 64, 3), dtype="uint8"), threshold=0.45)
+    r = _recognizer(
+        lambda call, img: [
+            _FakeFace(texture, bbox=(0, 0, 8, 8)),
+            _FakeFace(stranger, bbox=(50, 0, 90, 40)),
+        ] if call == 0 else [_FakeFace(texture, bbox=(0, 0, 40, 40))],
+        min_face_px=16, min_similarity=0.10, boost=True,
+    )
+    fa = r.recognize(np.zeros((96, 96, 3), dtype="uint8"), threshold=0.45)
     assert fa.faces == 1, f"应只保留 1 张可信脸: {fa.faces}"
     assert len(fa.per_face) == 1 and abs(fa.per_face[0]["similarity"] - 0.25) < 1e-2
-    passed.append("A4 混合场景：误检脸被剔除、陌生人保留")
+    passed.append("A4 混合场景：放大的误检脸被剔除、原帧陌生人保留")
+
+
+def test_direct_low_similarity_stranger_kept():
+    """A5：原帧尺寸达标、检测置信度足够的真实陌生人，即使 sim<0.10 也保留。"""
+    stranger = np.array([0.05, 0.9987, 0.0], dtype="float32")
+    r = _recognizer([_FakeFace(stranger, bbox=(0, 0, 42, 42), det_score=0.825)],
+                    min_similarity=0.10)
+    fa = r.recognize(np.zeros((64, 64, 3), dtype="uint8"), threshold=0.45)
+    assert fa.faces == 1 and fa.unknown is True, fa.reason
+    assert abs(fa.similarity - 0.05) < 1e-2
+    passed.append("A5 原帧达标脸：低相似度真实陌生人不再被误丢弃")
+
+
+def test_boost_failure_keeps_original_face():
+    """A6：原图脸已达标但二次放大失败时，回退保留原图检测结果。"""
+    stranger = np.array([0.25, 0.9682, 0.0], dtype="float32")
+    r = _recognizer(
+        lambda call, img: [_FakeFace(stranger, bbox=(0, 0, 30, 30))]
+        if call == 0 else [],
+        min_face_px=16, boost=True,
+    )
+    fa = r.recognize(np.zeros((64, 64, 3), dtype="uint8"), threshold=0.45)
+    assert fa.faces == 1 and fa.unknown is True, fa.reason
+    passed.append("A6 二次放大失败：回退保留原图达标人脸")
 
 
 def test_min_face_px_override_takes_larger():
@@ -156,6 +192,8 @@ if __name__ == "__main__":
     test_real_stranger_survives_floor()
     test_floor_zero_disabled()
     test_mixed_faces_only_stranger_kept()
+    test_direct_low_similarity_stranger_kept()
+    test_boost_failure_keeps_original_face()
     test_min_face_px_override_takes_larger()
     test_rule_model_accepts_face_min_px()
     print("PASS:", " / ".join(passed))

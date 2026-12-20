@@ -830,7 +830,10 @@ async function loadStatus() {
               const cooling = r.state === 'cooldown';
               const until = Number(r.cooldown_until_wall) || 0;
               const remain = cooling ? cooldownRemaining(until) : 0;
-              return `<div class="muted" style="font-size:11px">· ${esc(r.rule_name || r.rule_id)}: ${esc(r.state)} ${esc((r.message || '').slice(0, 46))}${cooling ? ` <span class="cooldown-countdown" data-cooldown-until="${until}">冷却 ${remain}s</span> <button class="btn sm" onclick="resetCooldown('${s.camera_id}','${r.rule_id}')">重置</button>` : ''}</div>`;
+              const stateLabel = (STATE_TAG[r.state] || ['', r.state])[1];
+              // 重置入口固定显示：短冷却可能在两次 2s 轮询之间结束，按状态渲染会看不到按钮。
+              // 非冷却时也可点击，接口会清理可能残留的库记录。
+              return `<div class="muted" style="font-size:11px">· ${esc(r.rule_name || r.rule_id)}: ${esc(stateLabel)} ${esc((r.message || '').slice(0, 46))}${cooling ? ` <span class="cooldown-countdown" data-cooldown-until="${until}">冷却 ${remain}s</span>` : ''} <button class="btn sm" title="清除此规则的冷却并恢复巡检" onclick="resetCooldown('${s.camera_id}','${r.rule_id}')">重置冷却</button></div>`;
             }).join('')}</div>` : ''}
             ${s.last_error ? `<div style="color:var(--bad);font-size:12px">${esc(s.last_error)}</div>` : ''}</td>
         <td class="mono">${s.samples_total}</td><td class="mono" title="P1-3 后台预取小图帧数">${s.prefetch_frames ?? 0}</td>

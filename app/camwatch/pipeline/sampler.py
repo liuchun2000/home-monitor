@@ -656,6 +656,10 @@ class CameraWorker:
         while not self._stop.is_set():
             try:
                 now = time.monotonic()
+                # 冷却到期不能依赖新帧：断流/无新帧时 _next_due 虽已到点，主循环却在
+                # 取帧前 continue，规则会一直停在 COOLDOWN。每轮先独立推进普通冷却，
+                # 保证静默期按墙上/单调时间准确结束；重试与降级探测仍由原分支处理。
+                self._expire_cooldowns(now)
                 # D1：VLM 等待期间不消费新帧、不跑 YOLO，只低频轮询 future；
                 # 后台共享帧源仍持续解码并更新最新帧与预取缓冲，恢复后直接取当前画面。
                 self._poll_vlm(now)
@@ -854,6 +858,19 @@ class CameraWorker:
             rt.last_schedule_check_ts = now
             return False
         return True
+
+    def _expire_cooldowns(self, now: float) -> None:
+        """独立推进已到期的普通冷却，不依赖摄像头是否还有新帧。"""
+        for rt in list(self.runtimes.values()):
+            if (
+                rt.state == PipelineState.COOLDOWN
+                and now >= rt.cooldown_until
+                and not rt.probe_pending
+                and not (rt.retry_pending and rt.retry_frames)
+            ):
+                rt.last_eval_ts = now
+                self._clear_cooldown(rt)
+                self._set_rule_state(rt, PipelineState.IDLE, "回到巡检")
 
     # ---------------------------------------------------------------- rule stepping
     def _step_rule(
