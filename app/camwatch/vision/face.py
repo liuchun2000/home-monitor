@@ -31,6 +31,14 @@
   放大到 BOOST_MIN_SIDE（192）后重新检测，让脸达到可比对比的像素。
   BOOST_TRIGGER_PX（96）：短边小于此值才触发二次放大，避免对清晰大脸无意义重采样。
   关掉开关即回退到"单次 ROI + 硬门槛过滤"的旧行为。
+
+相似度地板（CAMWATCH_FACE_MIN_SIMILARITY，默认 0.10）：
+  防止"极低相似度被当成铁证陌生人"。insightface 对非人脸纹理（杂物/花纹/背景）
+  也会硬挤出一张脸和 embedding，这种向量与家人库几乎正交（实测 0.01~0.04），
+  但门控原本只看"是否低于阈值"，越低越判陌生人 —— 于是画面无人的误检被当成
+  最强证据直接告警。真正的人脸即使不同人，余弦相似度也几乎不会低于 0.10。
+  比对后相似度低于此地板的人脸按"不可信/疑似误检"跳过（不计入 faces/per_face，
+  不参与陌生人判定），从源头掐断这类误报。设 0 可关闭地板（旧行为）。
 """
 
 from __future__ import annotations
@@ -133,6 +141,7 @@ class InsightFaceRecognizer:
         det_size: int = 640,
         min_face_px: int = 48,
         det_threshold: float = 0.5,
+        min_similarity: float = 0.10,
         *,
         use_roi: bool = True,
         roi_pad: float = 1.2,
@@ -150,6 +159,7 @@ class InsightFaceRecognizer:
         self.det_size = det_size
         self.min_face_px = min_face_px
         self.det_threshold = det_threshold
+        self.min_similarity = float(min_similarity)
         self.use_roi = use_roi
         self.roi_pad = roi_pad
         self.roi_min_gain_ratio = roi_min_gain_ratio
@@ -368,10 +378,16 @@ class InsightFaceRecognizer:
     # ---------------------------------------------------------------- recognize
     def recognize(
         self, frame: Any, boxes: Any = None, *, threshold: float | None = None,
-        reference_top_k: int = 0,
+        reference_top_k: int = 0, min_face_px: int | None = None,
     ) -> FaceAssessment:
         # D4：门控把规则级 face_threshold 传进来，识别器不再自行用全局阈值判 known。
         thr = float(self.threshold if threshold is None else threshold)
+        # 摄像头级 min_face_px 覆盖：顶装俯拍脸小、通道平拍脸大，单一全局值不合理。
+        # 取"更大者"为准——全局值(CAMWATCH_FACE_MIN_PX)是安全下限，摄像头级只能收紧、
+        # 不能放宽：把某机位调到低于全局会让小脸/误检纹理混入比对，正是误报高发成因。
+        # None(未覆盖)时沿用全局值。
+        mpx = int(self.min_face_px if min_face_px is None
+                  else max(self.min_face_px, int(min_face_px)))
         # 家人库人数必须在所有返回分支前就确定：早期返回（检测失败/未检出人脸/
         # 人脸过小）过去没带 gallery_size，用了默认 0，被门控误判成"家人库为空"。
         with self._lock:
@@ -429,7 +445,7 @@ class InsightFaceRecognizer:
         usable: list[tuple[Any, tuple[float, float, float, float],
                            list[tuple[tuple[int, int], float]], dict[str, Any]]] = []
         for f in faces:
-            if _side(f) >= self.min_face_px and _score(f) >= self.det_threshold:
+            if _side(f) >= mpx and _score(f) >= self.det_threshold:
                 if self.roi_face_boost and _side(f) < self.roi_face_boost_trigger_px:
                     continue
                 x1, y1, x2, y2 = (float(v) for v in f.bbox)
@@ -460,7 +476,7 @@ class InsightFaceRecognizer:
                     continue
                 for f2 in faces2:
                     boost_after_side = max(boost_after_side, _side(f2))
-                    if _side(f2) >= self.min_face_px and _score(f2) >= self.det_threshold:
+                    if _side(f2) >= mpx and _score(f2) >= self.det_threshold:
                         a, b, c, d = (float(v) for v in f2.bbox)
                         usable.append((f2, (a, b, c, d),
                                        [(off2, sc2)] + list(base_transforms), _quality(f2, True)))
@@ -472,9 +488,9 @@ class InsightFaceRecognizer:
                 if boost_attempted else ""
             )
             return FaceAssessment(
-                faces=len(faces),
+                faces=0,  # 无可信脸：门控见 0 走跳过分支；检出数仍写在 reason 里供诊断
                 reason=(f"人脸过小或不够清晰，跳过比对（检出 {len(faces)} 张，"
-                        f"最大短边 {max_side:.0f}px < {self.min_face_px}px "
+                        f"最大短边 {max_side:.0f}px < {mpx}px "
                         f"或检测分 < {self.det_threshold}；ROI 放大 {scale:.1f}x"
                         f"{boost_note}）"),
                 roi=roi_info,
@@ -499,15 +515,26 @@ class InsightFaceRecognizer:
         best_name, best_sim = "", -1.0
         best_emb: Any = None
         best_bbox, best_transforms, best_quality = usable[0][1], usable[0][2], usable[0][3]
+        # 相似度地板过滤掉的"疑似非人脸纹理"：insightface 对杂物/花纹也会硬挤出
+        # 一张脸和 embedding，这种向量与家人库几乎正交（现场实测 0.01~0.04），
+        # 门控原本只看"是否低于阈值"，越低越判陌生，于是画面无人的误检被当成铁证。
+        low_sim_dropped: list[float] = []
         for face, bbox, transforms, quality in usable:
             emb = np.asarray(face.normed_embedding, dtype="float32")
-            embeddings.append(emb)
             face_name, face_sim = "", -1.0
             for name, ref in gallery.items():
                 mean = ref["mean"] if isinstance(ref, dict) else ref
                 sim = float(np.dot(emb, mean))
                 if sim > face_sim:
                     face_name, face_sim = name, sim
+            # 地板仅在家人库非空时有意义：库空走下面的 gallery_size=0 分支，
+            # 那时 face_sim 恒为 -1，不能拿地板把它误伤成"无脸"。
+            # getattr 兜底：测试桩/旧代码用 object.__new__ 构造时可能没有该属性。
+            sim_floor = getattr(self, "min_similarity", 0.10)
+            if gallery and sim_floor > 0 and face_sim < sim_floor:
+                low_sim_dropped.append(max(0.0, face_sim))
+                continue
+            embeddings.append(emb)
             if face_sim > best_sim:
                 best_name, best_sim = face_name, face_sim
                 best_emb = emb
@@ -523,6 +550,20 @@ class InsightFaceRecognizer:
                 "det_score": round(float(quality["det_score"]), 3),
                 "boosted": bool(quality["boosted"]),
             })
+
+        # 全部检出脸都被相似度地板判为"疑似非人脸纹理误检"：按"无可信人脸"返回。
+        # 门控见 faces=0 会走跳过分支，不再把极低相似度的误检当成铁证陌生人。
+        if low_sim_dropped and not per_face:
+            return FaceAssessment(
+                faces=0,
+                reason=(
+                    f"检出 {len(low_sim_dropped)} 张脸但相似度均低于可信下限 "
+                    f"{getattr(self, 'min_similarity', 0.10):.2f}（最高 {max(low_sim_dropped):.3f}），"
+                    f"疑似非人脸纹理误检，跳过比对"
+                ),
+                roi=roi_info,
+                gallery_size=gallery_size,
+            )
 
         best_bbox = _map_bbox(best_bbox, best_transforms)
         # 聚合质量：face_px 取 best face 映射回原帧后的短边（与证据图/基线同一尺度），
@@ -570,7 +611,7 @@ class InsightFaceRecognizer:
             unknown=bool(strangers),
             best_name=best_name,
             similarity=max(0.0, best_sim),
-            faces=len(usable),
+            faces=len(per_face),  # 通过相似度地板的可信脸数（被判误检的不计入）
             reason=(
                 f"最像家人的脸匹配 {best_name}（sim={best_sim:.2f}）"
                 + (f"，另有 {len(strangers)} 张脸低于阈值 {thr:.2f}" if strangers else "")

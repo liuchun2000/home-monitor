@@ -132,6 +132,7 @@ def build_state(settings: Settings | None = None) -> AppState:
                     det_size=s.face_det_size,
                     min_face_px=s.face_min_px,
                     det_threshold=s.face_det_threshold,
+                    min_similarity=s.face_min_similarity,
                     use_roi=s.roi_enabled,
                     roi_pad=s.roi_pad,
                     roi_min_gain_ratio=s.roi_min_gain_ratio,

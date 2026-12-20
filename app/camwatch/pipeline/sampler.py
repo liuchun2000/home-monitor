@@ -1184,13 +1184,18 @@ class CameraWorker:
             and not bool(getattr(rule, "face_authoritative", False))
         )
 
-    def _recognize_face(self, frame: Any, boxes: list[Any], threshold: float) -> Any:
+    def _recognize_face(
+        self, frame: Any, boxes: list[Any], threshold: float, *, min_face_px: int | None = None,
+    ) -> Any:
         """调用人脸识别器，并索取 top-2 最接近的家人参考照片（不确定带用）。
 
-        兼容不同签名的组件/测试桩：依次尝试 (reference_top_k+threshold) →
-        (threshold) → (boxes only)，只有 TypeError 才降级，避免把模型内部异常吞掉。
+        兼容不同签名的组件/测试桩：依次尝试 (含摄像头级 min_face_px 的完整参数) →
+        (reference_top_k+threshold) → (threshold) → (boxes only)，只有 TypeError 才降级，
+        避免把模型内部异常吞掉。老测试桩不认 min_face_px 会自动降一级。
         """
         attempts: tuple[dict[str, Any], ...] = (
+            {"boxes": boxes, "threshold": threshold, "reference_top_k": 2,
+             "min_face_px": min_face_px},
             {"boxes": boxes, "threshold": threshold, "reference_top_k": 2},
             {"boxes": boxes, "threshold": threshold},
             {"boxes": boxes},
@@ -1329,7 +1334,10 @@ class CameraWorker:
         ceiling = rule.face_threshold - band
         boxes = [d.bbox for d in hits]
         try:
-            fa = self._recognize_face(frame, boxes, rule.face_threshold)
+            fa = self._recognize_face(
+                frame, boxes, rule.face_threshold,
+                min_face_px=getattr(rule, "face_min_px", None),
+            )
         except Exception as exc:  # noqa: BLE001
             self._update_status(error=f"人脸比对失败: {exc}")
             logger.warning("摄像头 %s 规则 %s：人脸比对失败，跳过门控: %s",

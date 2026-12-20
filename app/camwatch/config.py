@@ -126,6 +126,13 @@ class Settings(BaseModel):
     face_threshold: float = Field(
         default_factory=lambda: float(os.getenv("CAMWATCH_FACE_THRESHOLD", "0.45"))
     )
+    # 相似度地板：低于此值的脸视为"非人脸纹理误检"，不参与陌生人判定。
+    # insightface 对杂物也会硬挤出 embedding，与家人库相似度极低（现场 0.01~0.04），
+    # 门控只看"低于阈值即陌生人"时这类误检会被当成铁证。真实人脸即使不同人也很少 <0.10。
+    # 0=关闭地板（旧行为）。
+    face_min_similarity: float = Field(
+        default_factory=lambda: float(os.getenv("CAMWATCH_FACE_MIN_SIMILARITY", "0.10"))
+    )
     face_model: str = Field(default_factory=lambda: os.getenv("CAMWATCH_FACE_MODEL", "buffalo_l"))
     face_det_size: int = Field(default_factory=lambda: int(os.getenv("CAMWATCH_FACE_DET_SIZE", "640")))
     face_min_px: int = Field(default_factory=lambda: int(os.getenv("CAMWATCH_FACE_MIN_PX", "48")))

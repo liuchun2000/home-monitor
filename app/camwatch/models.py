@@ -166,6 +166,9 @@ class EventRuleBase(_TimeLocalized):
     face_threshold: float = Field(
         default=0.45, ge=CONFIDENCE_MIN, le=CONFIDENCE_MAX
     )  # 余弦相似度阈值，低于此值视为陌生人
+    # 人脸短边下限(px)：低于此值的脸不参与比对。None=沿用全局 CAMWATCH_FACE_MIN_PX。
+    # 做成规则级（可按摄像头覆盖）是因为机位差异大：顶装俯拍脸小需调低、通道平拍脸大可抬高。
+    face_min_px: int | None = Field(default=None, ge=4, le=4000)
     # 家人库为空时：是否把检出的人脸直接视为陌生人并放行告警。
     # 默认 True——没有家人库就等于没有已知家人，出现人即陌生人；
     # 关掉后沿用旧的"库空跳过"保守行为（宁可放过，不误报）。仅 use_face=True 时有意义。

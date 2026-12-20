@@ -1200,6 +1200,7 @@ const RULE_FIELDS = [
   ['object_min_confidence', '关联物最低置信度', 'number', 'advanced'],
   ['use_pose', '启用姿态初筛', 'bool', 'advanced'], ['pose_fall_threshold', '倒地分阈值', 'number', 'advanced'], ['pose_confirm_s', '持续确认(s)', 'number', 'advanced'],
   ['face_threshold', '人脸相似度阈值', 'number', 'advanced'],
+  ['face_min_px', '人脸最小像素(留空用全局)', 'number', 'advanced'],
   ['motion_hold_s', '运动保持(s)·C1', 'number', 'advanced'], ['motion_threshold', '运动帧差阈值·C1', 'number', 'advanced'],
   ['candidate_first', '候选先行告警·C2', 'bool', 'advanced'],
   ['candidate_notify', '粗判立即发告警·C2增强', 'bool', 'advanced'],
@@ -1237,6 +1238,7 @@ const RULE_FIELD_LIMITS = {
   pose_fall_threshold:  { min: 0,    max: 1,    step: 0.01, unit: '', tip: '合法 0~1，建议 0.6。' },
   pose_confirm_s:       { min: 0,    max: 60,   step: 0.01, unit: 's', tip: '合法 0~60s。在巡检节拍上累计，太小无意义（详见下方关联说明）。' },
   face_threshold:       { min: 0,    max: 1,    step: 0.01, unit: '', tip: '合法 0~1，建议 0.45。' },
+  face_min_px:          { min: 4,    max: 4000, step: 1,    unit: 'px', tip: '留空=用全局 CAMWATCH_FACE_MIN_PX；填了只生效更大者（只能收紧不能放宽）。顶装俯拍脸小可调低、通道平拍脸大可调高，但不会低于全局下限。' },
   motion_hold_s:        { min: 0.1,  max: 120,  step: 0.1,  unit: 's', tip: '合法 0.1~120s，默认 8s。一次运动信号保持多久算运动期，应覆盖"持续确认+窗口"时长。仅 motion 模式有意义。' },
   motion_threshold:     { min: 0.001,max: 1,    step: 0.001,unit: '', tip: '合法 0.001~1，默认 0.02。缩略帧灰度差像素占比阈值，超过即判定有运动。仅 motion 模式有意义。' },
   object_min_confidence:{ min: 0,    max: 1,    step: 0.01, unit: '', tip: '合法 0~1，建议 0.35。' },
@@ -1261,6 +1263,7 @@ function validateRulePayload(p) {
   const errs = [];
   for (const [key, lim] of Object.entries(RULE_FIELD_LIMITS)) {
     if (!(key in p)) continue;
+    if (p[key] === null) continue; // 可空字段（如 face_min_px 留空=用全局）
     const v = Number(p[key]);
     if (!Number.isFinite(v)) { errs.push(`${key} 不是有效数字`); continue; }
     if (v < lim.min || v > lim.max) errs.push(`${key} 应在 ${lim.min}~${lim.max}${lim.unit || ''}`);
@@ -1402,7 +1405,11 @@ async function saveRule() {
     if (!el) continue;
     if (kind === 'bool') payload[key] = el.checked;
     else if (kind === 'csv') payload[key] = el.value.split(',').map(s => s.trim()).filter(Boolean);
-    else if (kind === 'number') payload[key] = Number(el.value);
+    else if (kind === 'number') {
+      // face_min_px 留空=用全局值，传 null；其它 number 字段空串仍按 0 处理（旧行为）
+      if (key === 'face_min_px' && el.value.trim() === '') payload[key] = null;
+      else payload[key] = Number(el.value);
+    }
     else if (kind === 'json') {
       try { payload[key] = JSON.parse(el.value); }
       catch (e) { toast('「VLM 输出 Schema」不是合法 JSON', true); return; }
