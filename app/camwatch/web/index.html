@@ -316,6 +316,8 @@
     </details>
     <div class="adv">事件规则绑定：勾选即绑定到该摄像头，取消勾选则解除绑定（保留该摄像头已有的参数覆盖）。改完保存即热更新管道。</div>
     <div id="cameraRuleList" class="row" style="gap:14px"></div>
+    <div class="adv">规则参数覆盖（按机位微调）：不同位置摄像头拍到的人脸大小差异大（顶装俯拍脸小、通道平拍脸大），可为每条绑定规则单独覆盖参数，不影响其它摄像头。留空=沿用规则/全局值。</div>
+    <div id="cameraOverrides"></div>
     <div class="row" style="margin-top:16px;justify-content:flex-end">
       <button class="btn" onclick="closeCameraModal()">取消</button>
       <button class="btn primary" onclick="saveCamera()">保存</button>
@@ -962,6 +964,36 @@ async function createCamera() {
   } catch (e) { toast(e.message, true); }
 }
 
+/* 摄像头级参数覆盖：可按机位微调的字段子集（必须是后端 OVERRIDE_FIELDS 白名单内的键）。
+   核心是 face_min_px——不同机位人脸大小差异大；其余人脸门控字段一并给出，便于同链路微调。
+   kind 决定输入控件：number=可空数字(留空=不覆盖)、bool=三态(沿用/强制开/强制关)。 */
+const CAM_OVERRIDE_FIELDS = [
+  ['face_min_px',          '人脸最小像素(px)', 'number', '留空=沿用规则值(规则未设则用全局 CAMWATCH_FACE_MIN_PX)。与全局取较大者，只能收紧不能放宽。'],
+  ['face_threshold',       '人脸相似度阈值',    'number', '留空=沿用规则值。合法 0~1。'],
+  ['use_face',             '启用人脸初筛',      'bool',   '沿用=跟规则；强制开/关=本摄像头覆盖。'],
+  ['face_authoritative',   '以人脸比对为准',    'bool',   '沿用=跟规则；强制开=本路不调用 VLM，直接按人脸判。'],
+];
+
+/* 渲染某条绑定规则的覆盖参数块。bound=该摄像头已有的 CameraRule 对象。 */
+function camOverrideBlockHtml(rule, bound) {
+  const ov = (bound && bound.overrides) || {};
+  const fields = CAM_OVERRIDE_FIELDS.map(([key, label, kind, tip]) => {
+    const inputId = `ceOv_${rule.id}_${key}`;
+    let ctrl;
+    if (kind === 'bool') {
+      const cur = ov[key];
+      const val = cur === true ? '1' : (cur === false ? '0' : '');
+      ctrl = `<select id="${inputId}"><option value="">沿用规则</option><option value="1" ${val === '1' ? 'selected' : ''}>强制开</option><option value="0" ${val === '0' ? 'selected' : ''}>强制关</option></select>`;
+    } else {
+      const v = (ov[key] === undefined || ov[key] === null) ? '' : String(ov[key]);
+      ctrl = `<input id="${inputId}" type="number" value="${esc(v)}" title="${esc(tip)}" placeholder="沿用" />`;
+    }
+    return `<div class="field"><label title="${esc(tip)}">${esc(label)}</label>${ctrl}</div>`;
+  }).join('');
+  return `<details class="adv-group"><summary>${esc(rule.name)} <span class="muted">· 本路覆盖参数（点击展开）</span></summary>
+    <div class="formgrid">${fields}</div></details>`;
+}
+
 /* 打开摄像头编辑弹窗：所有字段 + 事件规则绑定都可改 */
 function editCam(id) {
   const c = S.cameras.find(x => x.id === id);
@@ -986,6 +1018,11 @@ function editCam(id) {
   $('cameraRuleList').innerHTML = S.rules.length
     ? S.rules.map(r => `<label class="chk"><input type="checkbox" data-rule="${r.id}" ${bound[r.id] ? 'checked' : ''}/> ${esc(r.name)}</label>`).join('')
     : '<span class="muted">暂无规则，请先到「事件规则」页创建</span>';
+  // 覆盖区只渲染当前已绑定的规则；未勾选的规则不展示（保存时也只有勾选的才落 overrides）
+  const boundRules = S.rules.filter(r => bound[r.id]);
+  $('cameraOverrides').innerHTML = boundRules.length
+    ? boundRules.map(r => camOverrideBlockHtml(r, bound[r.id])).join('')
+    : '<span class="muted">先在上方勾选规则并保存，即可为该规则设置本路覆盖参数。</span>';
   $('cameraModal').classList.add('on');
 }
 
@@ -1008,7 +1045,21 @@ async function saveCamera() {
   const bound = Object.fromEntries((c.rules || []).map(r => [r.rule_id, r]));
   const rules = [...$('cameraRuleList').querySelectorAll('input[data-rule]:checked')].map(i => {
     const old = bound[i.dataset.rule];
-    return { rule_id: i.dataset.rule, enabled: old ? old.enabled : true, overrides: old ? (old.overrides || {}) : {} };
+    // 保留旧 overrides 里未在 UI 暴露的键（未来新增字段/历史数据），只覆盖本弹窗暴露的字段
+    const overrides = { ...(old ? (old.overrides || {}) : {}) };
+    for (const [key, , kind] of CAM_OVERRIDE_FIELDS) {
+      const el = $('ceOv_' + i.dataset.rule + '_' + key);
+      if (!el) continue;
+      if (kind === 'bool') {
+        if (el.value === '') delete overrides[key];           // 沿用规则 → 不写入覆盖
+        else overrides[key] = el.value === '1';
+      } else {
+        const raw = el.value.trim();
+        if (raw === '') delete overrides[key];               // 留空 → 不覆盖，用规则/全局值
+        else overrides[key] = Number(raw);
+      }
+    }
+    return { rule_id: i.dataset.rule, enabled: old ? old.enabled : true, overrides };
   });
   const payload = {
     name, space_id,

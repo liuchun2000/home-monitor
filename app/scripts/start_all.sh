@@ -252,7 +252,10 @@ else
 fi
 PORT_DISPLAY="${PORT_OVERRIDE:-8080}"
 echo ""
-ok "一切就绪，打开管理界面： http://localhost:${PORT_DISPLAY}"
+# 提示用 127.0.0.1 而非 localhost：本机 localhost 常优先解析到 IPv6 ::1，
+# 而服务默认只监听 IPv4 127.0.0.1，浏览器连 ::1 失败且不回退时会显示"无法访问"。
+# 必须用 http://（纯 HTTP 服务），用 https:// 会触发 uvicorn "Invalid HTTP request received"。
+ok "一切就绪，打开管理界面： http://127.0.0.1:${PORT_DISPLAY}"
 echo "  按 Ctrl+C 停止（会自动关闭推流）"
 echo ""
 
