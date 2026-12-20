@@ -109,6 +109,7 @@ def build_state(settings: Settings | None = None) -> AppState:
             context_tokens=s.vlm_context_tokens,
             tokens_per_image=s.vlm_tokens_per_image,
             prompt_tokens=s.vlm_prompt_tokens,
+            output_reserve_tokens=s.vlm_output_reserve_tokens,
         )
         if s.pose_enabled:
             try:

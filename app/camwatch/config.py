@@ -265,17 +265,23 @@ class Settings(BaseModel):
     vlm_backlog_streak: int = Field(
         default_factory=lambda: int(os.getenv("CAMWATCH_VLM_BACKLOG_STREAK", "4"))
     )
-    # Ollama OpenAI 兼容层按每张图固定约 1050 tokens 估算（与图片分辨率无关），
-    # 8 帧 ≈ 8400 tokens 超过默认 8192 上下文会直接 400。客户端据此裁帧，避免请求必失败。
+    # 上下文预算（模型配置参数）：请求输入预算 = CONTEXT − OUTPUT_RESERVE，
+    # 客户端据此在提交前自动裁帧：上限 = (CONTEXT − OUTPUT_RESERVE − PROMPT) / TOKENS_PER_IMAGE
+    # （再扣除家人参考照张数）。
+    # 现场实测 qwen2.5vl 每图实际约 1900~2000 tokens（远高于早期按 1050 写的值），
+    # 估算偏低会放过超限请求直接 400；客户端收到 400 超限正文时还会按服务端报告的
+    # 真实 token 数自适应收紧并裁帧重试一次。
     vlm_context_tokens: int = Field(
         default_factory=lambda: int(os.getenv("CAMWATCH_VLM_CONTEXT_TOKENS", "8192"))
     )
+    vlm_output_reserve_tokens: int = Field(
+        default_factory=lambda: int(os.getenv("CAMWATCH_VLM_OUTPUT_RESERVE_TOKENS", "512"))
+    )
     vlm_tokens_per_image: int = Field(
-        default_factory=lambda: int(os.getenv("CAMWATCH_VLM_TOKENS_PER_IMAGE", "1100"))
+        default_factory=lambda: int(os.getenv("CAMWATCH_VLM_TOKENS_PER_IMAGE", "2000"))
     )
     # 指令/输出示例/帧标签的保守 token 预算（中文约 1 token/字）。运行期还会按
-    # 实际 prompt 长度动态取 max（见 VlmClient.frame_limit），长 prompt 自动少送一帧，
-    # 不再让 7×1100+400=8100 贴着 8192 上限被 400 拒掉。
+    # 实际 prompt 长度动态取 max（见 VlmClient.frame_limit），长 prompt 自动少送一帧。
     vlm_prompt_tokens: int = Field(
         default_factory=lambda: int(os.getenv("CAMWATCH_VLM_PROMPT_TOKENS", "800"))
     )

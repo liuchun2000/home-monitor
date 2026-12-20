@@ -237,7 +237,7 @@ class _CaptureHttp:
 def test_vlm_client_reference_frames_before_monitor_frames():
     c = VlmClient("http://fake", "k", "m", context_tokens=3000,
                   tokens_per_image=1000, prompt_tokens=0)
-    assert c.max_frames == 3
+    assert c.max_frames == 2, f"(3000 − 输出预留 512) // 1000 = 2，实际 {c.max_frames}"
     http = _CaptureHttp('{"is_event":false,"confidence":0.8,"reason":"ok"}')
     c._client = http
     frames = [np.zeros((8, 8, 3), dtype="uint8") for _ in range(3)]
@@ -247,7 +247,7 @@ def test_vlm_client_reference_frames_before_monitor_frames():
     content = http.payload["messages"][0]["content"]
     images = [blk for blk in content if blk.get("type") == "image_url"]
     texts = [blk.get("text", "") for blk in content if blk.get("type") == "text"]
-    assert len(images) == 3, f"2 张参考照 + 1 帧监控（max_frames=3 扣除 2 张），实际 {len(images)}"
+    assert len(images) == 3, f"2 张参考照 + 1 帧监控（max_frames=2 扣除 2 张后保底 1 帧），实际 {len(images)}"
     assert any("家人库参考照片（共 2 张" in t for t in texts)
     assert any("连续帧（共 1 帧）" in t for t in texts)
     # 参考照块必须排在监控帧块之前

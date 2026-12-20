@@ -195,7 +195,8 @@ CAMWATCH_VLM_API_KEY=ollama
 CAMWATCH_VLM_MODEL=qwen2.5vl:7b
 CAMWATCH_VLM_TIMEOUT=180
 CAMWATCH_VLM_CONTEXT_TOKENS=8192
-CAMWATCH_VLM_TOKENS_PER_IMAGE=1100
+CAMWATCH_VLM_OUTPUT_RESERVE_TOKENS=512
+CAMWATCH_VLM_TOKENS_PER_IMAGE=2000
 CAMWATCH_VLM_PROMPT_TOKENS=800
 CAMWATCH_VLM_MISS_BACKOFF_S=20
 
@@ -654,9 +655,12 @@ curl -s localhost:8080/api/faces | python3 -m json.tool
 | `CAMWATCH_VLM_API_KEY` | `ollama` | VLM API Key |
 | `CAMWATCH_VLM_MODEL` | `qwen2.5vl:7b` | VLM 模型名 |
 | `CAMWATCH_VLM_TIMEOUT` | `180` | VLM 超时秒数（7B 多图实测 10～113s，别设太小） |
-| `CAMWATCH_VLM_CONTEXT_TOKENS` | `8192` | 模型可用上下文；Ollama 超了直接 400 |
-| `CAMWATCH_VLM_TOKENS_PER_IMAGE` | `1100` | 每图估算 token（与分辨率无关），用于裁帧 |
+| `CAMWATCH_VLM_CONTEXT_TOKENS` | `8192` | 模型上下文窗口；请求输入预算 = 本值 − 输出预留，超了服务端直接 400 |
+| `CAMWATCH_VLM_OUTPUT_RESERVE_TOKENS` | `512` | 给模型输出（JSON 判定结果）预留的 token，从输入预算中扣除 |
+| `CAMWATCH_VLM_TOKENS_PER_IMAGE` | `2000` | 每图估算 token（随模型/分辨率变化，现场 qwen2.5vl 实测约 1900~2000），用于裁帧 |
 | `CAMWATCH_VLM_PROMPT_TOKENS` | `800` | 指令/输出示例/帧标签的保守 token 预算；运行期按实际 prompt 长度取 max 动态估算，长 prompt 自动少送帧 |
+
+> 以上四项属于模型配置参数：`输入预算 = CONTEXT − OUTPUT_RESERVE`，可送监控帧数 = `(输入预算 − PROMPT) ÷ TOKENS_PER_IMAGE − 参考照张数`（至少 1 帧）。服务端返回 400 `request (N tokens) exceeds the available context size (M tokens)` 时，客户端会解析正文里的真实 token 数，自动收紧 `context`/每图估算并裁帧重试一次；日志打 `VLM 上下文超限自适应` / `VLM 上下文超限：按校准预算自动裁帧重试`。该收紧只在进程内生效，按日志建议同步到 `.env` 的模型配置参数即可持久化。
 | `CAMWATCH_VLM_MISS_BACKOFF_S` | `0`（现场 20） | object 规则 VLM 未命中后的短退避，压住常驻画面重复调用；人脸不确定带仲裁未命中至少按 `cooldown_s` 退避 |
 | `CAMWATCH_VLM_ERROR_RETRY_S` | `2.0` | VLM 请求失败后的短重试间隔（秒），不进入规则长冷却 |
 | `CAMWATCH_VLM_ERROR_CLASSIFY` | `1` | 块①：按错误类型分类重试（瞬态重试、确定性不重试） |
@@ -777,7 +781,7 @@ CAMWATCH_STUB=1 python tests/test_api.py   # HTTP：CRUD / probe / 启停 / 落�
 | YOLO 首次很慢/报错 | 正在下载 `yolov8n.pt`；离线环境手动放权重；CPU 推理慢 |
 | 一直 `idle`，YOLO 不命中 | 画面确实没目标；`trigger_classes` 与模型类别名不一致；`object_min_confidence` 太高；目标太小/画面太暗 |
 | 有人但没告警 | 看运行状态 `message`："未检出人脸""家人库为空""姿态未倒地"都会写明，比翻日志快 |
-| VLM 调用超时（400 "exceeds the available context size"） | Ollama 按每图固定 ≈1050 tokens 估算，超 8192 上下文直接 400；客户端按动态预算（实际 prompt 长度 + 参考照数量）在提交前主动抽帧，不再"选 8 帧裁 7 帧"每次刷 WARNING；仍超限时减小 `vlm_max_frames`、调大 `CAMWATCH_VLM_PROMPT_TOKENS` 或提高 `CAMWATCH_VLM_CONTEXT_TOKENS` |
+| VLM 调用报 400 "exceeds the available context size" | 帧数 × 每图 token 超过模型上下文。客户端按模型配置预算（`CAMWATCH_VLM_CONTEXT_TOKENS` / `CAMWATCH_VLM_OUTPUT_RESERVE_TOKENS` / `CAMWATCH_VLM_TOKENS_PER_IMAGE` / `CAMWATCH_VLM_PROMPT_TOKENS`）在提交前自动裁帧，收到超限 400 还会按服务端真实 token 数自适应收紧并裁帧重试一次；仍反复出现时把 `CAMWATCH_VLM_TOKENS_PER_IMAGE` 调大（估小是主因）、减小 `vlm_max_frames`，或确认模型实际上下文确为所配 `CONTEXT`（Ollama 侧要调大 num_ctx 才可提高） |
 | VLM 调用超时（读超时） | 模型太大/内存不足；`CAMWATCH_VLM_TIMEOUT` 调到 180 以上；换小模型；减少 `vlm_max_frames` |
 | VLM 返回非 JSON | 确认模型支持 `response_format=json_object`；检查 prompt；换更遵循指令的模型 |
 | 家人被判成陌生人 | 优先补 3~5 张侧脸/远景/不同光线照片（`/api/faces` 支持一次多张）、改善机位让脸更大；`CAMWATCH_FACE_VOTE_FRAMES≥2` 让单帧远景误判被投票挡下；按 `calibrate_face_threshold.py` 结果调 `CAMWATCH_FACE_UNKNOWN_BAND`，最后才考虑调低阈值（如 0.38）；`/api/faces/reload` 重建索引 |
