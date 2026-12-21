@@ -33,6 +33,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from .config import Settings
 from .timeutil import epoch_to_local_iso
 
 logger = logging.getLogger(__name__)
@@ -135,6 +136,7 @@ class RecordingHandle:
     bind_ts: float = 0.0
     finished: bool = False
     finalized: bool = False
+    cancelled: bool = False
     meta: dict[str, Any] = field(default_factory=dict)
     error: str = ""
     stop_event: threading.Event = field(default_factory=threading.Event)
@@ -159,7 +161,7 @@ class RecordingManager:
 
     def __init__(
         self,
-        settings: Any,
+        settings: Settings,
         db: Any = None,
         *,
         encoder_factory: EncoderFactory | None = None,
@@ -168,7 +170,7 @@ class RecordingManager:
     ) -> None:
         self.settings = settings
         self.db = db
-        self.clips_dir = Path(getattr(settings, "clips_dir", "data/clips"))
+        self.clips_dir = Path(settings.clips_dir)
         self._encoder_factory: EncoderFactory = encoder_factory or self._default_encoder_factory
         self._now_fn = now_fn
         self._mono_fn = mono_fn
@@ -195,7 +197,7 @@ class RecordingManager:
         if self._ffmpeg_checked:
             return self._ffmpeg_ok
         self._ffmpeg_checked = True
-        binary = str(getattr(self.settings, "ffmpeg_bin", "ffmpeg") or "ffmpeg")
+        binary = str(self.settings.ffmpeg_bin or "ffmpeg")
         if Path(binary).is_file():
             self._ffmpeg_ok = True
         else:
@@ -207,7 +209,7 @@ class RecordingManager:
     def _default_encoder_factory(self, path: Path, width: int, height: int, fps: int) -> Any:
         return FfmpegClipEncoder(
             path, width, height, fps,
-            ffmpeg_bin=str(getattr(self.settings, "ffmpeg_bin", "ffmpeg") or "ffmpeg"),
+            ffmpeg_bin=str(self.settings.ffmpeg_bin or "ffmpeg"),
         )
 
     # ---------------------------------------------------------------- normalize frames
@@ -242,7 +244,7 @@ class RecordingManager:
         trigger_ts: float | None = None,
     ) -> RecordingHandle | None:
         """门控通过时调用：立即开始录制（触发前帧 + 触发后实时帧）。"""
-        if not bool(getattr(self.settings, "clips_enabled", True)):
+        if not bool(self.settings.clips_enabled):
             return None
         if not self._ffmpeg_available():
             return None
@@ -441,6 +443,8 @@ class RecordingManager:
         if handle is None or not incident_id:
             return
         with self._lock:
+            if handle.cancelled:
+                return  # 已判定无事件并取消录制，不再回收
             if handle.incident_id and handle.incident_id != incident_id:
                 return  # 已绑定过其他事件（重试场景），不覆盖
             handle.incident_id = incident_id
@@ -449,7 +453,19 @@ class RecordingManager:
 
     def _finalize_if_ready(self, handle: RecordingHandle) -> None:
         with self._lock:
-            if handle.finalized or not handle.finished or not handle.incident_id:
+            if handle.finalized or not handle.finished:
+                return
+            if not handle.incident_id:
+                if handle.cancelled:
+                    # 无事件取消的录制当即删除临时文件，不等 10 分钟孤儿清理。
+                    handle.finalized = True
+                    try:
+                        handle.tmp_path.unlink(missing_ok=True)
+                    except OSError as exc:
+                        logger.warning("取消录像临时文件清理失败 %s: %s", handle.tmp_path, exc)
+                        return
+                    self._active_tmp_paths.discard(str(handle.tmp_path))
+                    self._stats["cancelled"] = self._stats.get("cancelled", 0) + 1
                 return
             if handle.error or not handle.tmp_path.exists():
                 handle.finalized = True
@@ -493,11 +509,17 @@ class RecordingManager:
             rec_id = self._active_by_camera.get(camera_id)
             handle = self._handles.get(rec_id) if rec_id else None
         if handle is not None:
+            if not handle.incident_id:
+                handle.cancelled = True
             handle.stop_event.set()
+            self._finalize_if_ready(handle)
 
     def cancel(self, handle: RecordingHandle | None) -> None:
-        if handle is not None:
-            handle.stop_event.set()
+        if handle is None:
+            return
+        handle.cancelled = True
+        handle.stop_event.set()
+        self._finalize_if_ready(handle)
 
     # ---------------------------------------------------------------- stats / describe
     def stats(self) -> dict[str, Any]:
@@ -507,7 +529,7 @@ class RecordingManager:
                 1 for rid in self._active_by_camera.values()
                 if (h := self._handles.get(rid)) is not None and not h.finished
             )
-            out["enabled"] = bool(getattr(self.settings, "clips_enabled", True))
+            out["enabled"] = bool(self.settings.clips_enabled)
             return out
 
     def storage_status(self) -> dict[str, Any]:
@@ -527,7 +549,7 @@ class RecordingManager:
                     oldest = st.st_mtime
         except OSError:
             pass
-        limit = int(getattr(self.settings, "clips_max_bytes", 0) or 0)
+        limit = int(self.settings.clips_max_bytes or 0)
         ratio = (total / limit) if limit > 0 else 0.0
         return {
             "clips_dir": str(self.clips_dir),
@@ -535,7 +557,7 @@ class RecordingManager:
             "clip_files": files,
             "limit_bytes": limit,
             "ratio": round(ratio, 4),
-            "retention_days": float(getattr(self.settings, "clips_retention_days", 0) or 0),
+            "retention_days": float(self.settings.clips_retention_days or 0),
             "oldest_ts": epoch_to_local_iso(oldest) if oldest else "",
             "last_cleanup": dict(self._last_cleanup),
         }
@@ -544,8 +566,8 @@ class RecordingManager:
     def cleanup(self, *, now: float | None = None) -> dict[str, Any]:
         """按保留天数 + 总量配额清理最旧片段，并清空对应事件的 clip_path。"""
         now_ts = float(now if now is not None else self._now_fn())
-        days = float(getattr(self.settings, "clips_retention_days", 0) or 0)
-        max_bytes = int(getattr(self.settings, "clips_max_bytes", 0) or 0)
+        days = float(self.settings.clips_retention_days or 0)
+        max_bytes = int(self.settings.clips_max_bytes or 0)
         deleted = 0
         freed = 0
         entries: list[tuple[float, int, Path]] = []

@@ -46,7 +46,7 @@ services:
         - CMD
         - python
         - -c
-        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/api/health', timeout=3).status == 200 else 1)"
+        - "import os,urllib.request,sys; tok=os.environ.get('CAMWATCH_API_TOKEN',''); req=urllib.request.Request('http://127.0.0.1:8080/api/health', headers={'Authorization':'Bearer '+tok} if tok else {}); sys.exit(0 if urllib.request.urlopen(req, timeout=3).status == 200 else 1)"
       interval: 30s
       timeout: 5s
       retries: 3

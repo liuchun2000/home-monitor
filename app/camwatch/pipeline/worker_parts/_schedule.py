@@ -1,35 +1,14 @@
-"""规则调度 / 冷却持久化 / 主循环 / 事件步进相关方法（从 CameraWorker 机械拆出）。"""
+"""规则调度 / 冷却持久化 / 主循环 / 事件步进相关方法。"""
 
 from __future__ import annotations
 
-import logging
-import threading
 import time
-from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, replace
-from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
-from ...config import Settings
-from ...db import Database
-from ...models import (
-    Camera, CameraStatus, EventRule, Incident, PipelineState, ReviewStatus, TriggerMode, now_iso,
-)
-from ...rule_specs import (
-    stranger_confirmed_prompt, stranger_uncertain_prompt, strip_stranger_misleading,
-)
-from ...vision.detector import Detector
-from ...vision.identity import IdentityDecision, IdentityTracker
-from ...timeutil import mono_to_local_iso
-from ...vision.vlm import VlmAnalyzer, VlmVerdict, classify_vlm_error, trim_frames
-from ...vision.vlm_executor import priority_for_severity
-from ..ring import FrameItem, FrameRing
-
-
-from .._worker_common import (
-    RuleRuntime, _EvidenceSnapshot, _strip_local_paths, _pick_frames, _pick_pose_frames,
-    resolve_track_enabled, logger,
-)
+from ...models import PipelineState, ReviewStatus, TriggerMode
+from ...vision.vlm import VlmVerdict
+from ..ring import FrameItem
+from .._worker_common import RuleRuntime, WorkerBase, logger
 
 
 def _gate_source_text(
@@ -62,12 +41,12 @@ def _gate_source_text(
     return source, gate
 
 
-class ScheduleMixin:
+class ScheduleMixin(WorkerBase):
     """按职责从 CameraWorker 拆出的 mixin；共享 self 状态，无独立实例状态。"""
 
     def _cooldown_persist_enabled(self) -> bool:
         """启动时是否使用库里的冷却记录（只控制读取，不控制写入）。"""
-        return bool(getattr(self.settings, "cooldown_persist", False))
+        return bool(self.settings.cooldown_persist)
 
 
     def _set_cooldown(
@@ -310,9 +289,9 @@ class ScheduleMixin:
         跳过 VLM 不会漏掉状态变化；渐变类事件由 schedule_max_interval_s 强制复核。
         """
         rule = rt.rule
-        if rule.idle_interval_s < float(getattr(self.settings, "schedule_gate_min_interval_s", 60)):
+        if rule.idle_interval_s < float(self.settings.schedule_gate_min_interval_s):
             return False
-        threshold = float(getattr(self.settings, "schedule_change_threshold", 0.0))
+        threshold = float(self.settings.schedule_change_threshold)
         if threshold <= 0:
             return False
         thumb = self._schedule_thumb(frame)
@@ -332,7 +311,7 @@ class ScheduleMixin:
         if changed:
             rt.last_schedule_check_ts = now
             return False
-        max_interval = float(getattr(self.settings, "schedule_max_interval_s", 600.0))
+        max_interval = float(self.settings.schedule_max_interval_s)
         if max_interval > 0 and now - rt.last_schedule_check_ts >= max_interval:
             rt.last_schedule_check_ts = now
             return False
@@ -444,7 +423,8 @@ class ScheduleMixin:
                 return
             rt.window = [FrameItem(ts, frame, detections)]
             rt.trigger_ts = ts
-            self._start_recording(rt, ts)
+            # 不在此启动录像：schedule 规则未命中时不产生事件，预录只会白跑 ffmpeg 到 max_s。
+            # 命中/状态翻转真正要发事件时，由 _handle_verdict 调 _ensure_recording 补启。
             self._submit_vlm(rt)
             return
 
@@ -460,7 +440,7 @@ class ScheduleMixin:
         # CAMWATCH_FACE_INDEPENDENT=0 可关掉这层兜底，画面无人时省掉全图检测。
         face_independent = (
             rule.use_face and self.face is not None
-            and bool(getattr(self.settings, "face_independent", True))
+            and bool(self.settings.face_independent)
         )
         if not hits and not pose_independent and not face_independent:
             rt.pose_since = 0.0

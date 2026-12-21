@@ -194,17 +194,21 @@ app/
 ├── .env.example          环境变量模板
 ├── mediamtx.yml          媒体网关示例配置
 ├── docs/                 部署指南 / MediaMTX / 方案总结 / 容量评估 / P1 姿态与人脸
-├── tests/                test_pipeline（P0）/ test_pose_face（初筛）/ test_prefetch_roi（预取+ROI）/ test_stream_health（拉流重连）/ test_api（HTTP）
+├── tests/                pytest 测试（管道/门控/API/录像/通知策略/评估/迁移等）
 └── camwatch/
-    ├── config.py         配置读取（含 P1-3/P1-4 开关、ONVIF 发现默认值）
+    ├── config.py + config_parts/  配置读取（按存储/媒体/VLM/视觉拆分的 Settings 字段）
     ├── discovery.py      ONVIF 发现：网段扫描(GetServices) + 鉴权拿流地址(GetStreamUri)
     ├── logrotate.py      日志轮转：单文件按大小切分 + 总大小/总数上限清理最老备份
-    ├── models.py         空间/摄像头/规则/事件/运行时状态模型
-    ├── db.py             SQLite 存储 + 5 类预置规则
+    ├── models.py         空间/摄像头/规则/事件/通知策略/运行时状态模型
+    ├── db.py             SQLite 存储（schema v2：数值 epoch 派生列与索引、幂等迁移）+ 预置规则
+    ├── evaluation.py     评估汇总（流式累加器）与导出（纯函数）
+    ├── recording.py      事件片段录像（ffmpeg 编码、绑定/取消、保留清理、Range 回放）
+    ├── notify.py         通知策略层（静默时段/去重聚合/摘要）与 MQTT/Noop 发布
+    ├── health.py         健康告警按需评估（/api/health/alerts）
     ├── streaming/        VideoStream(OpenCV 拉流/重连)、SyntheticStream(演示)
     ├── vision/           YoloDetector / YoloPoseEstimator / InsightFaceRecognizer / VlmClient / roi(ROI裁剪)
-    ├── pipeline/         FrameRing(主ring+缩略ring) + CameraWorker 状态机 + 预取线程 + Supervisor
-    ├── api/              FastAPI 路由、依赖装配、入口
+    ├── pipeline/         FrameRing + sampler.CameraWorker + supervisor；worker_parts/ 按职责拆分的 mixin（共享 WorkerBase 类型声明）
+    ├── api/              FastAPI 入口 main.py、deps.py、routes/ 按域拆分的路由
     ├── web/index.html    单页管理界面
     └── cli.py            启动器
 ```
@@ -213,18 +217,14 @@ app/
 
 ```bash
 cd app
-python tests/test_pipeline.py     # P0：采样周期切换 / object 端到端 / schedule 翻转 / supervisor 同步
-python tests/test_pose_face.py    # P1：姿态几何 / 持续确认 / 拦截与放行 / 缺组件降级
-python tests/test_prefetch_roi.py # P1：ROI 纯函数/坐标映射/大目标跳过、预取攒帧+窗口、关闭回退
-CAMWATCH_STUB=1 python tests/test_api.py   # HTTP：CRUD / probe / 启停 / 落库 / 家人库接口
-python tests/test_mqtt_notify.py          # MQTT：payload / topic / Noop（加 --live 测真实 broker）
-python tests/test_stream_health.py       # 拉流健康：连续失败/灰块/卡帧/寿命到期 -> 自动重连，坏帧不喂模型
-python tests/test_regressions.py         # 缺陷回归：D1/D2/D3-D8/D9-D12（见 ASSESSMENT_2026-12-13 §11）
-python tests/test_log_rotate.py          # 日志 rotate：单文件大小切分 / 备份数上限 / 总大小上限清理
-python tests/test_onvif.py               # ONVIF 发现：CIDR / SOAP 构造 / WS-Security / 响应解析 / 并发去重 / 鉴权失败
+.venv/bin/python -m pytest -q                  # 全量测试（209+ 用例，除 MQTT live 外全部跳过真实 broker/模型）
+.venv/bin/python -m pytest -q tests/test_p0_p1_fixes.py   # 本轮 P0/P1 修复回归
 ```
 
-六个脚本都只用 stub 与临时目录，不需要摄像头、不需要模型权重、不需要 Ollama。
+常见单文件入口：`tests/test_pipeline.py`（采样/状态机）、`test_pose_face.py`（姿态/人脸初筛）、
+`test_recording.py`（录像/片段回放）、`test_notify_policy.py`（通知策略）、`test_search_eval.py`（检索/评估）、
+`test_api.py` / `test_api_contracts.py`（HTTP 与路由快照）、`test_p0_p1_fixes.py`（通知摘要/录像归属/级联删除/迁移）。
+所有用例只用 stub 与临时目录，不需要摄像头、不需要模型权重、不需要 Ollama。
 另可用 `.venv/bin/python -m camwatch.cli --check` 自检真实模式的组件可用性与 VLM 服务可达性。
 
 ## 常见问题
@@ -238,6 +238,8 @@ python tests/test_onvif.py               # ONVIF 发现：CIDR / SOAP 构造 / W
 - **隐私 / 访问控制**：默认只监听 `127.0.0.1`，证据图不再静态挂载，只经 `/api/incidents/{id}/frame` 读取。需要局域网访问时显式设置 `CAMWATCH_HOST`，**并务必设置 `CAMWATCH_API_TOKEN`**（管理页首次会提示输入令牌，全部 `/api` 请求带 `Authorization: Bearer`）。卫生间建议只保留摔倒/漏水规则；VLM 指向本地 Ollama 即可数据不出户。
 - **日志文件太大 / 怕撑爆磁盘**：文件日志默认带 rotate——单文件超过 `CAMWATCH_LOG_MAX_BYTES`（默认 10MB）就切分为 `camwatch.log.1/.2/...`，备份数超过 `CAMWATCH_LOG_BACKUP_COUNT`（默认 5，即最多 6 个文件）或所有日志文件总大小超过 `CAMWATCH_LOG_TOTAL_MAX_BYTES`（默认 50MB）时自动删最老的。`CAMWATCH_LOG_MAX_BYTES=0` 可关闭轮转（退回单文件无限增长）。清理在轮转/启动时执行，始终保留当前 `camwatch.log`。
 - **误删数据**：SQLite 在 `CAMWATCH_DB` 指定的路径，备份该文件即可。
+
+完整路由与行为（通知策略、事件录像、评估、健康告警、级联删除语义等）见 [docs/USER_GUIDE.md](docs/USER_GUIDE.md) §9。
 
 ## REST API 速查
 

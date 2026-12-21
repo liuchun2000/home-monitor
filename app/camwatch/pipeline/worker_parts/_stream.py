@@ -1,38 +1,14 @@
-"""流健康 / 帧源重建 / 预取保活 / 采样节拍相关方法（从 CameraWorker 机械拆出）。"""
+"""流健康 / 帧源重建 / 预取保活 / 采样节拍相关方法。"""
 
 from __future__ import annotations
 
-import logging
-import threading
-import time
-from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, replace
-from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
-from ...config import Settings
-from ...db import Database
-from ...models import (
-    Camera, CameraStatus, EventRule, Incident, PipelineState, ReviewStatus, TriggerMode, now_iso,
-)
-from ...rule_specs import (
-    stranger_confirmed_prompt, stranger_uncertain_prompt, strip_stranger_misleading,
-)
-from ...vision.detector import Detector
-from ...vision.identity import IdentityDecision, IdentityTracker
-from ...timeutil import mono_to_local_iso
-from ...vision.vlm import VlmAnalyzer, VlmVerdict, classify_vlm_error, trim_frames
-from ...vision.vlm_executor import priority_for_severity
-from ..ring import FrameItem, FrameRing
+from ...models import PipelineState, TriggerMode
+from .._worker_common import RuleRuntime, WorkerBase
 
 
-from .._worker_common import (
-    RuleRuntime, _EvidenceSnapshot, _strip_local_paths, _pick_frames, _pick_pose_frames,
-    resolve_track_enabled, logger,
-)
-
-
-class StreamMixin:
+class StreamMixin(WorkerBase):
     """按职责从 CameraWorker 拆出的 mixin；共享 self 状态，无独立实例状态。"""
 
     def _stream_max_age_s(self) -> float:
@@ -126,7 +102,7 @@ class StreamMixin:
 
     def _keepalive_frame(self, now: float) -> None:
         """VLM 期间低频续帧：只入 ring，不跑 YOLO、不计 samples_total。"""
-        interval = float(getattr(self.settings, "vlm_keepalive_interval_s", 0.0) or 0.0)
+        interval = float(self.settings.vlm_keepalive_interval_s or 0.0)
         if interval <= 0 or now - self._last_keepalive_ts < interval:
             return
         snapshot = self._frame_source.latest()

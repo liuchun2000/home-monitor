@@ -17,37 +17,28 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, replace
-from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable
 
 from ..config import Settings
 from ..db import Database
-from ..models import (
-    Camera, CameraStatus, EventRule, Incident, PipelineState, ReviewStatus, TriggerMode, now_iso,
-)
-from ..rule_specs import (
-    stranger_confirmed_prompt, stranger_uncertain_prompt, strip_stranger_misleading,
-)
+from ..models import Camera, CameraStatus, EventRule, Incident, PipelineState, TriggerMode
 from ..vision.detector import Detector
-from ..vision.identity import IdentityDecision, IdentityTracker
-from ..timeutil import mono_to_local_iso
-from ..vision.vlm import VlmAnalyzer, VlmVerdict, classify_vlm_error, trim_frames
-from ..vision.vlm_executor import priority_for_severity
+from ..vision.identity import IdentityTracker
+from ..vision.vlm import VlmAnalyzer
 from .ring import FrameItem, FrameRing
 
 logger = logging.getLogger(__name__)
 
-from ._worker_common import (
+from ._worker_common import (  # noqa: E402
     RuleRuntime, _EvidenceSnapshot, _strip_local_paths, _pick_frames, _pick_pose_frames,
     resolve_track_enabled,
 )
-from .worker_parts._stream import StreamMixin
-from .worker_parts._schedule import ScheduleMixin
-from .worker_parts._gate import GateMixin
-from .worker_parts._vlm import VlmMixin
-from .worker_parts._evidence import EvidenceMixin
+from .worker_parts._stream import StreamMixin  # noqa: E402
+from .worker_parts._schedule import ScheduleMixin  # noqa: E402
+from .worker_parts._gate import GateMixin  # noqa: E402
+from .worker_parts._vlm import VlmMixin  # noqa: E402
+from .worker_parts._evidence import EvidenceMixin  # noqa: E402
 
 __all__ = [
     "CameraWorker", "RuleRuntime", "_EvidenceSnapshot", "_strip_local_paths",
@@ -119,21 +110,21 @@ class CameraWorker(StreamMixin, ScheduleMixin, GateMixin, VlmMixin, EvidenceMixi
             prefetch_enabled=self.prefetch_enabled,
             prefetch_fps=self.prefetch_fps,
             rebuild_allowed=self._stream_is_safe_to_rebuild,
-            buffer_s=float(getattr(self.settings, "stream_buffer_s", 0.0) or 0.0),
-            motion_enabled=bool(getattr(self.settings, "motion_enabled", False)) and bool(motion_rules),
-            motion_fps=float(getattr(self.settings, "motion_fps", 4.0)),
-            motion_diff_width=int(getattr(self.settings, "motion_diff_width", 160)),
+            buffer_s=float(settings.stream_buffer_s or 0.0),
+            motion_enabled=bool(settings.motion_enabled) and bool(motion_rules),
+            motion_fps=float(settings.motion_fps),
+            motion_diff_width=int(settings.motion_diff_width),
             motion_threshold=max((r.motion_threshold for r in motion_rules), default=0.02),
             motion_hold_s=max((r.motion_hold_s for r in motion_rules), default=8.0),
         )
         # 阶段1：每摄像头一个身份跟踪器（跨本摄像头规则共享，按 track_id 隔离，绝不跨摄像头）。
         # track_enabled=0 时构造出来但不会被门控调用，零开销、行为完全等同旧版。
         self.identity = IdentityTracker(
-            min_px=getattr(settings, "track_anchor_min_px", 96.0),
-            min_det=getattr(settings, "track_anchor_min_det", 0.6),
-            top_k=int(getattr(settings, "track_anchor_top_k", 3)),
-            max_age_s=float(getattr(settings, "track_max_age_s", 3.0)),
-            grace_s=float(getattr(settings, "track_grace_s", 2.0)),
+            min_px=settings.track_anchor_min_px,
+            min_det=settings.track_anchor_min_det,
+            top_k=int(settings.track_anchor_top_k),
+            max_age_s=float(settings.track_max_age_s),
+            grace_s=float(settings.track_grace_s),
         )
         self.track_enabled = resolve_track_enabled(self.camera, settings)
         # 阶段1：跟踪检测器必须每路独立——ByteTrack 的 persist 状态在模型实例内，

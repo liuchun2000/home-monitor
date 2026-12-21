@@ -1,34 +1,14 @@
-"""姿态 / 人脸 / 身份门控相关方法（从 CameraWorker 机械拆出）。"""
+"""姿态 / 人脸 / 身份门控相关方法。"""
 
 from __future__ import annotations
 
-import logging
-import threading
-import time
-from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, replace
-from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
-from ...config import Settings
-from ...db import Database
-from ...models import (
-    Camera, CameraStatus, EventRule, Incident, PipelineState, ReviewStatus, TriggerMode, now_iso,
-)
-from ...rule_specs import (
-    stranger_confirmed_prompt, stranger_uncertain_prompt, strip_stranger_misleading,
-)
-from ...vision.detector import Detector
-from ...vision.identity import IdentityDecision, IdentityTracker
-from ...timeutil import mono_to_local_iso
-from ...vision.vlm import VlmAnalyzer, VlmVerdict, classify_vlm_error, trim_frames
-from ...vision.vlm_executor import priority_for_severity
-from ..ring import FrameItem, FrameRing
-
-
+from ...models import PipelineState
+from ...vision.identity import IdentityDecision
+from ...vision.vlm import VlmVerdict
 from .._worker_common import (
-    RuleRuntime, _EvidenceSnapshot, _strip_local_paths, _pick_frames, _pick_pose_frames,
-    resolve_track_enabled, logger,
+    RuleRuntime, WorkerBase, _strip_local_paths, logger,
 )
 
 
@@ -52,7 +32,7 @@ def _face_detail_lines(faces: list[dict]) -> str:
     )
 
 
-class GateMixin:
+class GateMixin(WorkerBase):
     """按职责从 CameraWorker 拆出的 mixin；共享 self 状态，无独立实例状态。"""
 
     def _pose_assessments(self, frame: Any, hits: list[Any]) -> list[Any] | None:
@@ -82,9 +62,9 @@ class GateMixin:
         站得靠画面下缘 + 框偏宽的人恰好得分很高（2026-12-16 现场复现）。
         这里要求"躯干角度可算"且"有效关键点数达标"，才允许该帧参与累计。
         """
-        if getattr(self.settings, "pose_require_angle", True) and getattr(a, "angle_deg", None) is None:
+        if self.settings.pose_require_angle and getattr(a, "angle_deg", None) is None:
             return False, "躯干角度不可用（肩/髋关键点不足）"
-        need = int(getattr(self.settings, "pose_min_keypoints", 0))
+        need = int(self.settings.pose_min_keypoints)
         ok = int(getattr(a, "keypoints_ok", 0) or 0)
         if need > 0 and ok < need:
             return False, f"有效关键点 {ok}<{need}"
@@ -144,8 +124,8 @@ class GateMixin:
             "persons": len(assessments),
             "fall_candidates": len(candidates),
             "rejected_unreliable": len(raw_candidates) - len(candidates),
-            "pose_require_angle": bool(getattr(self.settings, "pose_require_angle", True)),
-            "pose_min_keypoints": int(getattr(self.settings, "pose_min_keypoints", 0)),
+            "pose_require_angle": bool(self.settings.pose_require_angle),
+            "pose_min_keypoints": int(self.settings.pose_min_keypoints),
         }
         # 门控放行是"为什么会调 VLM"的唯一线索，必须落日志文件（此前只在 /api/status 内存里）
         logger.info(
@@ -246,7 +226,7 @@ class GateMixin:
         # 不确定带 [ceiling, threshold) 不喂 identity，落回原逻辑由 VLM/以人脸为准处理。
         rule = rt.rule
         thr = float(rule.face_threshold)
-        ceiling = thr - max(0.0, float(getattr(self.settings, "face_unknown_band", 0.0)))
+        ceiling = thr - max(0.0, float(self.settings.face_unknown_band))
 
         # 收集每个 person track 的观测结果
         stranger_dec: IdentityDecision | None = None
@@ -325,7 +305,7 @@ class GateMixin:
         arbitration = self._face_vlm_arbitration(rt)
         # P3：三档分区——明确陌生人区 < ceiling；不确定带 [ceiling, thr)；家人区 >= thr。
         # 现场本人远景 sim=0.30 / 阈值 0.45 / band 0.20 正落在不确定带。
-        band = max(0.0, float(getattr(self.settings, "face_unknown_band", 0.0)))
+        band = max(0.0, float(self.settings.face_unknown_band))
         ceiling = rule.face_threshold - band
         boxes = [d.bbox for d in hits]
         try:
@@ -372,7 +352,7 @@ class GateMixin:
                 )
                 return False, "检出 person，但未检出人脸，跳过（背对/低头时不误报）"
             note = f"未检出人脸，跳过人脸比对：{fa.reason}"
-            if getattr(self.settings, "face_no_face_log", False):
+            if self.settings.face_no_face_log:
                 logger.debug("摄像头 %s 规则 %s：%s", self.camera.name, rule.name, note)
             return False, note
         if getattr(fa, "gallery_size", 1) == 0:
@@ -553,7 +533,7 @@ class GateMixin:
                 return False
         if face_px <= 0:
             return False
-        min_px = float(getattr(self.settings, "track_anchor_min_px", 96.0))
+        min_px = float(self.settings.track_anchor_min_px)
         return face_px < min_px
 
 
@@ -579,8 +559,8 @@ class GateMixin:
         永远凑不够票。能建锚（脸够大）时仍走原多票门槛，靠轨迹继承跨帧确认。
         vlm_arbitration 默认 True 兼容现有调用方（测试桩直接调本方法）。
         """
-        need = max(1, int(getattr(self.settings, "face_vote_frames", 1)))
-        window = max(0.1, float(getattr(self.settings, "face_vote_window_s", 8.0)))
+        need = max(1, int(self.settings.face_vote_frames))
+        window = max(0.1, float(self.settings.face_vote_window_s))
         decision = rt.face_decision
         # 统一先淘汰窗口外旧票，skip/uncertain 帧同样适用，避免陈旧票无限滞留。
         rt.face_votes = [t for t in rt.face_votes if ts - t <= window]

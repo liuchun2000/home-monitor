@@ -515,6 +515,7 @@ python -m camwatch.cli --port 8080                    # 正式启动（默认只
 - **粗判是否发告警**由规则级 `candidate_notify` 决定（块③）：
   - `true`（默认）：门控通过即对外告警（`review_status=pending`），先发的通知不撤回，误报以复核状态记在事件里；
   - `false`：粗判**只落本地记录**（`review_status=coarse_only`、`coarse_notified=false`、**不发通知**）；VLM 命中后升级并**补发一条正式事件告警**（类型 `<规则id>`），未命中静默标 `false_positive`（误报零打扰）。
+- **录像片段归属**：OBJECT 规则门控通过即启动录像；粗判不告警的 `coarse_only` 候选**不绑定片段**，等 VLM 命中后的正式告警事件再绑定，避免正式事件没有 clip；未命中/硬失败会立即取消未绑定录像并删除临时文件。`schedule` 规则不再预录，只有 VLM 命中或状态翻转真正发事件时才补启录像，未命中零编码。
 - 事件增加一等字段 `is_candidate` / `review_status` / `coarse_notified`（不再只藏在 `evidence` 里，API/前端可直接筛选与显示徽标）。
 - 复核由 `_reconcile_candidate` 完成；相关计数在 `/api/status`：`candidates_sent`/`reviews_done`/`false_positives`。
 - **竞态修复（块①）**：发新候选前，若上一轮候选仍悬挂（异常路径残留），先标记 `superseded`，杜绝其永远 `pending`。
@@ -580,6 +581,19 @@ VLM 置信阈值、关联物最低置信度、启用姿态初筛、倒地分阈�
 **门控联动**：「启用人脸初筛」(`use_face`) 是通用配置里的总开关，勾上后才显示「家人库空时见到人即陌生人」「以人脸比对为准（不调用 VLM）」两项（同组）以及高级配置里的「人脸相似度阈值」；「启用姿态初筛」控制倒地分阈值/持续确认；`motion` 触发方式控制两个 C1 运动参数。隐藏只是不显示，保存时仍读写全部字段，切换开关不会丢失已填值。
 
 新建时会带入一组默认参数（如 object、person、5s/0.3s、窗口3s、6帧、阈值0.6、冷却10s），按需修改后保存即可。删除规则后，引用它的摄像头会失去对应事件。
+
+### 6.8 通知策略（静默时段 / 去重聚合 / 摘要）
+
+通知策略按**摄像头级** `notify_policy` 配置（`PUT /api/cameras/{id}`），未配置时沿用全局 `CAMWATCH_NOTIFY_DEDUP_S` / `CAMWATCH_NOTIFY_SUMMARY` 默认（默认不静默、不去重）：
+
+- **静默时段** `quiet_windows`：`start`/`end` 为本地时间 `HH:MM`，支持跨天（如 `22:00–07:00`）与 `days`（`0=周一`，按**窗口起始日**判定：周一 22:00–07:00 的窗口覆盖到周二 07:00 之前）；`allow_critical=true` 时 critical 事件可穿透；静默期内事件照常落库、不缓存补发，决策写入 `evidence.notify_decision`（`quiet/suppressed`）。
+- **去重聚合** `dedup_window_s > 0`：同 `(摄像头, scope, rule)` 窗口内首条放行，后续只累计并标记 `dedup_skipped`；决策与计数写入 `evidence.notify_decision`。
+- **聚合摘要** `summary_notify=true`：去重窗口结束时若窗口内累计 >1 条，补发一条 `incident_type=notify_summary`、`severity=info` 的摘要事件（`evidence.notify_summary` 带 `count/window_s/first_incident_id/last_incident_id/first_ts/last_ts`）；窗口内仅 1 条不补发。`/api/status` 的 `notify` 字段返回当前策略与 `suppressed_today`。
+
+### 6.9 事件录像与证据清理
+
+- 录像开关 `CAMWATCH_CLIPS_ENABLED`（默认开）：触发前后片段写入 `CAMWATCH_CLIPS_DIR/<camera_id>/<incident_id>.mp4`，回放 `GET /api/incidents/{id}/clip`（支持 `Range` 206）；保留策略 `CAMWATCH_CLIPS_RETENTION_DAYS` / `CAMWATCH_CLIPS_MAX_BYTES` 超限时最旧优先删除并回写事件 `clip_path`。
+- 删除事件会同步清理证据图与片段；**删除摄像头**会停止 worker 并级联清理该路事件、标注、漏报报告、证据图、片段与冷却；**删除空间**前会校验是否仍有关联摄像头（有则返回 400），避免悬空引用。
 
 ---
 
@@ -664,6 +678,16 @@ curl -s localhost:8080/api/faces | python3 -m json.tool
 
 > 以上属于模型配置参数：`输入预算 = CONTEXT − OUTPUT_RESERVE`，可送监控帧数 = `(输入预算 − PROMPT) ÷ TOKENS_PER_IMAGE − 参考照张数`（至少 1 帧）。服务端返回 400 上下文超限时（按错误码/文案识别，兼容 Ollama 纯文本、TokenHub `400003`、vLLM `maximum context length`，不依赖正文里的 token 数字），客户端把本次帧数减半重试，最多 `CAMWATCH_VLM_CONTEXT_OVERFLOW_RETRIES`（默认 1）次，减到 1 帧仍超限才判失败；日志打 `VLM 上下文超限（HTTP 400）：帧数减半重试`。自愈只作用于本次请求、不改实例级预算，无需同步 `.env`；长期超限应调大 `CAMWATCH_VLM_TOKENS_PER_IMAGE`（现场 qwen2.5vl 建议 2000）。
 | `CAMWATCH_VLM_MISS_BACKOFF_S` | `0`（现场 20） | object 规则 VLM 未命中后的短退避，压住常驻画面重复调用；人脸不确定带仲裁未命中至少按 `cooldown_s` 退避 |
+| `CAMWATCH_VLM_FALLBACK_TO_POSE` | `0` | VLM 失败降级（仅 `use_pose` 规则）：硬失败时以姿态几何兜底告警，并周期探测 VLM 恢复 |
+| `CAMWATCH_VLM_PROBE_INTERVAL_S` | `30` | 降级态探测 VLM 是否恢复的间隔（秒） |
+| `CAMWATCH_CLIPS_ENABLED` | `1` | 事件片段录像开关（找不到 ffmpeg 时自动停用，不影响主链路） |
+| `CAMWATCH_CLIPS_DIR` | `data/clips` | 事件片段目录 |
+| `CAMWATCH_CLIP_PRE_S` / `POST_S` / `TAIL_S` / `MAX_S` | `5` / `15` / `2` / `30` | 触发前/触发后/绑定后补尾/最长录制秒数 |
+| `CAMWATCH_CLIPS_RETENTION_DAYS` / `CLIPS_MAX_BYTES` | `7` / `10GB` | 片段保留天数与总量上限 |
+| `CAMWATCH_NOTIFY_DEDUP_S` | `0` | 全局默认去重窗口（秒，0=关闭；摄像头级 `notify_policy` 优先） |
+| `CAMWATCH_NOTIFY_SUMMARY` | `0` | 全局默认是否在去重窗口结束补发聚合摘要 |
+| `CAMWATCH_PREVIEW_MODE` | `auto` | 实时预览：`auto` 优先 HLS 回退快照 / `hls` / `snapshot` |
+| `CAMWATCH_HEALTH_SUSTAIN_S` | `60` | 健康告警条件需持续多少秒才进入 alerts |
 | `CAMWATCH_VLM_ERROR_RETRY_S` | `2.0` | VLM 请求失败后的短重试间隔（秒），不进入规则长冷却 |
 | `CAMWATCH_VLM_ERROR_CLASSIFY` | `1` | 块①：按错误类型分类重试（瞬态重试、确定性不重试） |
 | `CAMWATCH_VLM_MAX_RETRIES` | `2` | 块①：瞬态错误最多重试次数（不含首次） |
@@ -698,6 +722,10 @@ curl -s localhost:8080/api/faces | python3 -m json.tool
 | `CAMWATCH_PORT` | `8080` | 监听端口 |
 | `CAMWATCH_AUTO_START` | `1` | 自动启动管道 |
 | `CAMWATCH_LOG_LEVEL` | `INFO` | 日志级别 |
+| `CAMWATCH_LOG_FILE` | `data/camwatch.log` | 日志文件路径（留空关闭文件日志） |
+| `CAMWATCH_LOG_MAX_BYTES` | `10485760` | 单文件轮转阈值（0=关闭轮转） |
+| `CAMWATCH_LOG_BACKUP_COUNT` | `5` | 保留备份个数上限 |
+| `CAMWATCH_LOG_TOTAL_MAX_BYTES` | `52428800` | 所有日志文件总大小上限 |
 | `CAMWATCH_STUB` | 未设置 | 设为 `1` 启用演示模式 |
 
 回滚 P1 增强无需改代码：
@@ -726,9 +754,9 @@ CAMWATCH_VLM_KEEPALIVE_INTERVAL=0  # P5：VLM 期间不再续帧
 |---|---|---|
 | GET | `/api/health` | 运行模式 / 已装配组件 / 版本 |
 | GET / POST | `/api/spaces` | 空间列表 / 创建 |
-| PUT / DELETE | `/api/spaces/{id}` | 更新 / 删除空间 |
+| PUT / DELETE | `/api/spaces/{id}` | 更新 / 删除空间（仍有关联摄像头时返回 400） |
 | GET / POST | `/api/cameras` | 摄像头列表 / 创建 |
-| PUT / DELETE | `/api/cameras/{id}` | 更新 / 删除摄像头 |
+| PUT / DELETE | `/api/cameras/{id}` | 更新 / 删除摄像头（删除级联清理事件/标注/漏报/证据图/片段/冷却） |
 | POST | `/api/cameras/{id}/probe` | 测试拉流（返回宽高/帧率） |
 | POST | `/api/cameras/{id}/start` | 启动管道 |
 | POST | `/api/cameras/{id}/stop` | 停止管道 |
@@ -736,14 +764,23 @@ CAMWATCH_VLM_KEEPALIVE_INTERVAL=0  # P5：VLM 期间不再续帧
 | GET / POST | `/api/rules` | 规则列表 / 创建 |
 | PUT / DELETE | `/api/rules/{id}` | 更新 / 删除规则 |
 | GET | `/api/incidents?camera_id=&limit=200` | 事件列表（`limit` 1～1000） |
+| GET | `/api/incidents/search` | 事件分页筛选（摄像头/空间/规则/类型/级别/标注/复核态/时间范围） |
+| POST | `/api/incidents/{id}/annotation` | 人工标注（确认/误报/忽略/待复核，带历史时间线） |
 | GET | `/api/incidents/{id}/frame` | 事件证据图（JPEG） |
-| GET | `/api/status` | 各摄像头运行状态 |
+| GET | `/api/incidents/{id}/clip` | 事件录像片段（支持 Range 206 回放） |
+| DELETE | `/api/incidents/{id}` | 删除事件（同步清理证据图/片段/标注） |
+| GET | `/api/incidents/export.csv` | 事件导出（CSV） |
+| POST / GET / DELETE | `/api/evaluation/miss-reports` | 漏报/负样本区间报告 |
+| GET | `/api/evaluation/summary` | 分层评估汇总（流式遍历，不一次性载入全部事件） |
+| GET | `/api/evaluation/export` | 评估集导出（csv/jsonl） |
+| GET | `/api/status` | 各摄像头运行状态（含 per-rule、VLM 队列、通知策略态） |
+| GET | `/api/health` | 健康检查（含 preview/storage/recording 状态） |
+| GET | `/api/health/alerts` | 健康告警（摄像头离线/画面卡死/VLM 不可达/磁盘水位） |
 | POST | `/api/pipeline/sync` | 手动同步配置 |
 | GET | `/api/faces` | 家人库（姓名 → 有效照片数） |
 | POST | `/api/faces` | 录入家人（JSON：`name` + `image_b64`） |
 | POST | `/api/faces/reload` | 从目录重建人脸索引 |
 | GET | `/` | 单页管理界面 |
-| GET | `/api/incidents/{id}/frame` | 证据图（鉴权接口；不再静态挂载 `/evidence`） |
 
 `PUT` 为局部更新：只覆盖请求中出现的字段，`id`、`created_at` 不可修改。
 
@@ -751,14 +788,15 @@ CAMWATCH_VLM_KEEPALIVE_INTERVAL=0  # P5：VLM 期间不再续帧
 
 ## 10. 自测与验收
 
-四个脚本都只用 stub 与合成流，**不需要摄像头、不需要模型权重**：
+所有用例只用 stub 与合成流，**不需要摄像头、不需要模型权重**：
 
 ```bash
 cd app
-python tests/test_pipeline.py     # P0：采样周期切换 / object 端到端 / schedule 翻转 / supervisor 同步
-python tests/test_pose_face.py    # P1：姿态几何 / 持续确认 / 拦截与放行 / 缺组件降级（7 项）
-python tests/test_prefetch_roi.py # P1：ROI 纯函数/坐标映射/大目标跳过、预取攒帧+窗口、关闭回退（5 项）
-CAMWATCH_STUB=1 python tests/test_api.py   # HTTP：CRUD / probe / 启停 / 落库 / 家人库接口
+.venv/bin/python -m pytest -q
+# 或指定文件：
+.venv/bin/python -m pytest -q tests/test_pipeline.py tests/test_pose_face.py \
+  tests/test_prefetch_roi.py tests/test_recording.py tests/test_notify_policy.py \
+  tests/test_search_eval.py tests/test_api.py tests/test_p0_p1_fixes.py
 ```
 
 **链路验证顺序**（真实模式）：
@@ -805,7 +843,7 @@ CAMWATCH_STUB=1 python tests/test_api.py   # HTTP：CRUD / probe / 启停 / 落�
 - 本地 Ollama 让截图不出户；云端 VLM 会把图发到第三方，家庭场景优先本地。
 - 卫生间建议只开摔倒/漏水规则，不要开陌生人等 VLM 描述类规则。
 - 定期备份 `data/camwatch.db` 和 `.env`。
-- 应用当前不负责 7×24 录像，只存事件证据截图；需要连续录像时在 MediaMTX 开启并务必设 `recordDeleteAfter` 保留时长（见 MediaMTX 指南）。
+- 应用默认只录**事件片段**（触发前后各若干秒，写入 `CAMWATCH_CLIPS_DIR`，按保留天数/总量自动清理），不做 7×24 连续录像；需要连续录像时在 MediaMTX 开启并务必设 `recordDeleteAfter` 保留时长（见 MediaMTX 指南）。
 
 ---
 

@@ -1,32 +1,26 @@
-"""sampler 及其 mixin 共享的顶层符号（机械拆分，行为不变）。
+"""sampler 及其 mixin 共享的类型化基类与顶层符号。
 
 从 sampler.py 原样搬出：RuleRuntime、顶层函数、_EvidenceSnapshot。
 sampler.py 会 re-export 这些符号，外部 import 路径不变。
+WorkerBase 作为各 mixin 的共同基类，集中声明共享实例属性的类型，
+避免 mixin 里用 getattr(self.settings, ...) 绕过类型检查。
 """
 
 from __future__ import annotations
 
 import logging
 import threading
-import time
-from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, replace
+from concurrent.futures import Future
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
 from ..config import Settings
 from ..db import Database
-from ..models import (
-    Camera, CameraStatus, EventRule, Incident, PipelineState, ReviewStatus, TriggerMode, now_iso,
-)
-from ..rule_specs import (
-    stranger_confirmed_prompt, stranger_uncertain_prompt, strip_stranger_misleading,
-)
+from ..models import Camera, CameraStatus, EventRule, Incident, PipelineState
 from ..vision.detector import Detector
-from ..vision.identity import IdentityDecision, IdentityTracker
-from ..timeutil import mono_to_local_iso
-from ..vision.vlm import VlmAnalyzer, VlmVerdict, classify_vlm_error, trim_frames
-from ..vision.vlm_executor import priority_for_severity
+from ..vision.identity import IdentityTracker
+from ..vision.vlm import VlmAnalyzer, VlmVerdict
 from .ring import FrameItem, FrameRing
 
 # 关键：mixin 与原 sampler 共享同一 logger 实例。原方法都在 sampler.py 里，
@@ -110,7 +104,7 @@ def _pick_pose_frames(
     return [items[i].frame for i in sorted(chosen)]
 
 
-def resolve_track_enabled(camera: Any, settings: Any) -> bool:
+def resolve_track_enabled(camera: Camera, settings: Settings) -> bool:
     """跨帧身份跟踪开关的最终取值：单路覆盖优先，全局默认兜底。
 
     三态与默认不开：
@@ -121,8 +115,8 @@ def resolve_track_enabled(camera: Any, settings: Any) -> bool:
     例：全局=0、大门=None → 关；全局=0、大门=True → 开；全局=1、客厅=False → 关。
     这样 ``CAMWATCH_TRACK_ENABLED`` 仍是全局默认值，但可在单路「高级配置」里覆盖。
     """
-    override = getattr(camera, "track_enabled", None)
-    return bool(getattr(settings, "track_enabled", False) if override is None else override)
+    override = camera.track_enabled
+    return bool(settings.track_enabled if override is None else override)
 
 
 class RuleRuntime:
@@ -164,8 +158,10 @@ class RuleRuntime:
         # 块①：重试对同一帧窗口重提交，不重走门控/不重发候选。
         self.retry_frames: list[Any] = []      # 首次送 VLM 的帧，重试复用
         self.retry_pending: bool = False       # 冷却到期后是否要重试同一帧窗口
-        # D1：本轮触发对应的事件录像句柄（门控通过即开始录，事件落库后绑定 incident id）
+        # D1：本轮触发对应的事件录像句柄。OBJECT 规则门控通过即开始录；
+        # schedule 规则不预录，VLM 命中/状态翻转真正要发事件时才补录。
         self.recording: Any = None
+        self.recording_bound: bool = False   # 句柄是否已绑定到事件（粗判不绑定时保持 False）
         # 全局 VLM 队列繁忙属于跨摄像头资源竞争，不是本摄像头的事件冷却。
         # 单独记录等待截止，保留事件窗口重试，避免 A 的请求让 B 进入 COOLDOWN。
         self.resource_wait_until: float = 0.0
@@ -175,4 +171,44 @@ class RuleRuntime:
         self.probe_pending: bool = False    # 冷却到期后是否要探测 VLM 是否恢复
         self.probe_inflight: bool = False   # 当前在途的 VLM 调用是不是一次降级探测
         self.fallback_incident_id: str = "" # 降级告警事件 id，探测成功后复核它而非重复告警
+
+
+class WorkerBase:
+    """CameraWorker 各 mixin 共享状态的类型声明（仅类注解，不含运行逻辑）。
+
+    拆分后的 mixin 通过继承本类获得 self.settings/self.camera/self.db 等的
+    完整类型信息，无需再用 getattr(self.settings, "...", default) 猜测字段。
+    """
+
+    camera: Camera
+    settings: Settings
+    db: Database
+    detector: Detector | None
+    vlm: VlmAnalyzer
+    pose: Any
+    face: Any
+    on_incident: Callable[[Incident], None] | None
+    recorder: Any
+    runtimes: dict[str, RuleRuntime]
+    motion_rules: list[EventRule]
+    ring: FrameRing
+    thumb_ring: FrameRing
+    prefetch_enabled: bool
+    prefetch_fps: float
+    prefetch_width: int
+    identity: IdentityTracker
+    track_enabled: bool
+    _status: CameraStatus
+    _status_lock: Any
+    _cooldown_lock: Any
+    _probe_lock: Any
+    _last_probe_ts: float
+    _last_keepalive_ts: float
+    _stop: threading.Event
+    _thread: threading.Thread | None
+    _frame_source: Any
+    _stream: Any
+    _track_detector: Any
+    _executor: Any
+    _evidence_executor: Any
 

@@ -1,45 +1,29 @@
-"""证据落地 / 录像 / 落库相关方法（从 CameraWorker 机械拆出）。"""
+"""证据落地 / 录像 / 落库相关方法。"""
 
 from __future__ import annotations
 
-import logging
-import threading
 import time
-from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
-from ...config import Settings
-from ...db import Database
-from ...models import (
-    Camera, CameraStatus, EventRule, Incident, PipelineState, ReviewStatus, TriggerMode, now_iso,
-)
-from ...rule_specs import (
-    stranger_confirmed_prompt, stranger_uncertain_prompt, strip_stranger_misleading,
-)
-from ...vision.detector import Detector
-from ...vision.identity import IdentityDecision, IdentityTracker
+from ...models import Incident, ReviewStatus, now_iso
 from ...timeutil import mono_to_local_iso
-from ...vision.vlm import VlmAnalyzer, VlmVerdict, classify_vlm_error, trim_frames
-from ...vision.vlm_executor import priority_for_severity
-from ..ring import FrameItem, FrameRing
-
-
+from ...vision.vlm import VlmVerdict
 from .._worker_common import (
-    RuleRuntime, _EvidenceSnapshot, _strip_local_paths, _pick_frames, _pick_pose_frames,
-    resolve_track_enabled, logger,
+    RuleRuntime, WorkerBase, _EvidenceSnapshot, _strip_local_paths, logger,
 )
 
 
-class EvidenceMixin:
+class EvidenceMixin(WorkerBase):
     """按职责从 CameraWorker 拆出的 mixin；共享 self 状态，无独立实例状态。"""
 
     def _start_recording(self, rt: RuleRuntime, trigger_ts: float) -> None:
-        """D1：门控通过/定时规则提交时启动事件录像；任何失败都不影响主链路。"""
+        """D1：门控通过/定时规则命中时启动事件录像；任何失败都不影响主链路。"""
+        rt.recording = None
+        rt.recording_bound = False
         if self.recorder is None:
             return
-        pre_s = float(getattr(self.settings, "clip_pre_s", 5.0) or 0.0)
+        pre_s = float(self.settings.clip_pre_s or 0.0)
         pre_frames: list[Any] = []
         if pre_s > 0:
             # 优先主环全尺寸帧（640px，时间对齐好）；没有时才用预取小图兜底
@@ -59,6 +43,26 @@ class EvidenceMixin:
             return
         if handle is not None:
             rt.recording = handle
+
+    def _ensure_recording(self, rt: RuleRuntime) -> None:
+        """schedule 规则等 VLM 判定命中后，才按触发时刻补启录像（未命中零编码）。"""
+        if rt.recording is None:
+            self._start_recording(rt, rt.trigger_ts)
+
+    def _cancel_unbound_recording(self, rt: RuleRuntime) -> None:
+        """本轮确认不产生（或不告警的）事件时，取消未绑定的录像，避免白录到 max_s。"""
+        handle = rt.recording
+        if handle is None or rt.recording_bound:
+            return
+        rt.recording = None
+        if self.recorder is None:
+            return
+        cancel = getattr(self.recorder, "cancel", None)
+        if callable(cancel):
+            try:
+                cancel(handle)
+            except Exception as exc:  # noqa: BLE001 - 取消失败不影响主链路
+                logger.warning("事件录像取消失败: %s", exc)
 
 
     def _emit(
@@ -147,10 +151,17 @@ class EvidenceMixin:
             incident.review_status = review_status
         incident.coarse_notified = bool(notify)
         self.db.add_incident(incident)
-        # D1/D2：把本轮门控通过时启动的录像绑定到事件（编码完成后改名并回填 clip_path）
-        if self.recorder is not None and rt.recording is not None:
+        # D1/D2：把本轮门控通过时启动的录像绑定到事件（编码完成后改名并回填 clip_path）。
+        # 粗判本地记录（COARSE_ONLY，不告警）不绑定：句柄留给 VLM 命中后的正式事件，
+        # 否则正式告警事件永远拿不到 clip；未命中时由调用方取消该句柄。
+        if (
+            self.recorder is not None
+            and rt.recording is not None
+            and review_status != ReviewStatus.COARSE_ONLY.value
+        ):
             try:
                 self.recorder.bind(rt.recording, incident.id)
+                rt.recording_bound = True
             except Exception as exc:  # noqa: BLE001 - 绑定失败不影响事件落库/告警
                 logger.warning("事件录像绑定失败: %s", exc)
         if evidence_pending:

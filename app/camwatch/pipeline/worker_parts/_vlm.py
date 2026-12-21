@@ -1,34 +1,19 @@
-"""VLM 提交 / 轮询 / 判定 / 降级 / 候选复核相关方法（从 CameraWorker 机械拆出）。"""
+"""VLM 提交 / 轮询 / 判定 / 降级 / 候选复核相关方法。"""
 
 from __future__ import annotations
 
-import logging
-import threading
 import time
-from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, replace
-from pathlib import Path
-from typing import Any, Callable
+from dataclasses import replace
+from typing import Any
 
-from ...config import Settings
-from ...db import Database
-from ...models import (
-    Camera, CameraStatus, EventRule, Incident, PipelineState, ReviewStatus, TriggerMode, now_iso,
-)
+from ...models import PipelineState, ReviewStatus, TriggerMode
 from ...rule_specs import (
     stranger_confirmed_prompt, stranger_uncertain_prompt, strip_stranger_misleading,
 )
-from ...vision.detector import Detector
-from ...vision.identity import IdentityDecision, IdentityTracker
-from ...timeutil import mono_to_local_iso
-from ...vision.vlm import VlmAnalyzer, VlmVerdict, classify_vlm_error, trim_frames
+from ...vision.vlm import VlmVerdict, classify_vlm_error, trim_frames
 from ...vision.vlm_executor import priority_for_severity
-from ..ring import FrameItem, FrameRing
-
-
 from .._worker_common import (
-    RuleRuntime, _EvidenceSnapshot, _strip_local_paths, _pick_frames, _pick_pose_frames,
-    resolve_track_enabled, logger,
+    RuleRuntime, WorkerBase, _pick_frames, _pick_pose_frames, logger,
 )
 
 
@@ -69,7 +54,7 @@ def _pose_gate_text(pose_note: dict) -> str:
     )
 
 
-class VlmMixin:
+class VlmMixin(WorkerBase):
     """按职责从 CameraWorker 拆出的 mixin；共享 self 状态，无独立实例状态。"""
 
     def _submit_vlm(self, rt: RuleRuntime) -> None:
@@ -316,13 +301,13 @@ class VlmMixin:
             )
             # 块①：错误分类 + 有限重试。确定性错误或重试耗尽 → 直接硬失败，
             # 不重走门控、不重发候选，候选记录标记 failed，避免 pending 悬挂与刷屏。
-            classify = bool(getattr(self.settings, "vlm_error_classify", True))
+            classify = bool(self.settings.vlm_error_classify)
             if classify and not verdict.error_class:
                 # 直接构造的 verdict（如测试/重试提交失败）没有分类信息，现场补分类。
                 retryable, eclass = classify_vlm_error(verdict.error)
                 verdict.retryable, verdict.error_class = retryable, eclass
             retryable = (not classify) or verdict.retryable
-            max_retries = int(getattr(self.settings, "vlm_max_retries", 2))
+            max_retries = int(self.settings.vlm_max_retries)
             if retryable and rt.vlm_errors <= max_retries:
                 # 有缓存帧 → 到期对同一窗口重试；无缓存帧（如测试直接构造失败）→
                 # 仍走短 COOLDOWN 兼容旧行为，到期回巡检。
@@ -426,6 +411,9 @@ class VlmMixin:
                 + ("（候选已升级 confirmed）" if rule.candidate_first else ""),
             )
         else:
+            # 未命中/无事件：若录像仍未绑定（候选粗判或普通 OBJECT 规则），立即取消，
+            # 避免继续编码到 max_s 留下无主临时文件。
+            self._cancel_unbound_recording(rt)
             # 未命中冷却/退避（2026-12-17）："未命中不冷却"会让常驻画面反复叫 VLM。
             #  - 人脸不确定带由 VLM 仲裁判未命中：同一张脸还在带内时不加冷却会
             #    每 ~30~60s 重复提交，近似占满全局单并发队列 → 至少按规则冷却退避；
@@ -433,7 +421,7 @@ class VlmMixin:
             #    压住"人持续躺地 / 宠物常驻 / YOLO 误检"造成的调用放大器。
             uncertain_miss = face_note.get("_decision") == "uncertain"
             backoff = (
-                float(getattr(self.settings, "vlm_miss_backoff_s", 0.0))
+                float(self.settings.vlm_miss_backoff_s)
                 if rule.trigger_mode != TriggerMode.SCHEDULE else 0.0
             )
             if uncertain_miss:
@@ -493,7 +481,7 @@ class VlmMixin:
         # VLM 失败降级：仅 use_pose 规则 + 开关开 + 有姿态门控快照。
         # 到这个函数即"确定性错误或瞬态重试耗尽"，两类都该降级。
         if (
-            bool(getattr(self.settings, "vlm_fallback_to_pose", False))
+            bool(self.settings.vlm_fallback_to_pose)
             and rule.use_pose
             and self.pose is not None
             and rt.gate_notes.get("pose")
@@ -509,6 +497,7 @@ class VlmMixin:
             )
             rt.candidate_incident_id = ""
             rt.candidate_is_cached = False
+        self._cancel_unbound_recording(rt)
         self._clear_cooldown(rt)
         self._set_rule_state(
             rt, PipelineState.IDLE,
@@ -529,11 +518,13 @@ class VlmMixin:
                     r.vlm_degraded for r in self.runtimes.values()
                 )
             self._emit_pose_fallback(rt, verdict, pose_note)
+        # 首次降级会落正式告警并绑定录像；已处于降级态时本轮没有事件，取消未绑定录像。
+        self._cancel_unbound_recording(rt)
 
         # 探测帧：优先复用本轮缓存窗口，至少留一帧，保证探测能真正调用 VLM。
         rt.probe_frames = list(rt.window[-2:]) if rt.window else []
         rt.probe_pending = True
-        interval = max(1.0, float(getattr(self.settings, "vlm_probe_interval_s", 30.0)))
+        interval = max(1.0, float(self.settings.vlm_probe_interval_s))
         self._set_cooldown(rt, interval, now=now, persist=False)
         self._set_rule_state(
             rt, PipelineState.COOLDOWN,
@@ -610,7 +601,7 @@ class VlmMixin:
     def _start_probe(self, rt: RuleRuntime, now: float) -> None:
         """发起一次降级恢复探测：复用缓存帧调一次 VLM，结果走 _finish_vlm 的探测分支。"""
         rule = rt.rule
-        interval = max(1.0, float(getattr(self.settings, "vlm_probe_interval_s", 30.0)))
+        interval = max(1.0, float(self.settings.vlm_probe_interval_s))
         allowed, _ = self._probe_due(now, interval)
         if not allowed:
             # 本轮让给别的规则，短顺延后重试；这是资源等待，不是事件冷却。
@@ -650,7 +641,7 @@ class VlmMixin:
             return
         # 探测失败：保持降级，安静地再约一次，不重复发降级告警。
         rt.probe_pending = True
-        interval = max(1.0, float(getattr(self.settings, "vlm_probe_interval_s", 30.0)))
+        interval = max(1.0, float(self.settings.vlm_probe_interval_s))
         self._set_cooldown(rt, interval, now=now, persist=False)
         self._update_status(error=f"降级探测仍失败: {verdict.error}", vlm_failure=True)
         self._set_rule_state(
@@ -721,14 +712,17 @@ class VlmMixin:
             rt.last_verdict = verdict.is_event
             if prev is None:
                 if verdict.is_event:
+                    self._ensure_recording(rt)
                     self._emit(rt, verdict, rule.id, rule.severity, f"{rule.name}：{rule.description[:40]}")
                     emitted = True
             elif prev != verdict.is_event:
                 if verdict.is_event:
+                    self._ensure_recording(rt)
                     self._emit(rt, verdict, rule.id, rule.severity, f"{rule.name}（状态翻转）")
                     emitted = True
                 else:
                     # 恢复通知要发，但不该因此进入长冷却（状态类事件需要继续巡检）
+                    self._ensure_recording(rt)
                     self._emit(
                         rt, verdict, f"{rule.id}_recovered", "info",
                         f"{rule.name} 已恢复正常",

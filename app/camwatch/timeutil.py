@@ -144,6 +144,35 @@ def to_local_iso(value: Any) -> Any:
     return dt.astimezone(_tz).isoformat()
 
 
+def iso_to_epoch(value: Any) -> float | None:
+    """把 ISO 8601 时间串（或数值 epoch）转成 Unix 秒；非法/空返回 None。
+
+    与 ``to_local_iso`` 的朴素串语义一致：无时区按 UTC 解释；带偏移按绝对时刻。
+    供 SQLite 数值时间列排序/范围索引使用，避免对文本 ts 做 julianday()。
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).strip()
+    if not text:
+        return None
+    candidate = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+    try:
+        dt = datetime.fromisoformat(candidate)
+    except ValueError:
+        try:
+            return float(text)
+        except ValueError:
+            return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=_dt_timezone.utc)
+    try:
+        return dt.timestamp()
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
 def epoch_to_local_iso(ts: Any) -> str:
     """把 Unix 时间戳（秒，``time.time()``）转成配置时区的 ISO 8601；非法值返回空串。"""
     try:
@@ -158,6 +187,7 @@ __all__ = [
     "epoch_to_local_iso",
     "get_timezone",
     "get_timezone_name",
+    "iso_to_epoch",
     "now_local",
     "now_iso",
     "mono_to_local_iso",

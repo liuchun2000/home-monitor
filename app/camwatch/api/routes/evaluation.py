@@ -1,52 +1,27 @@
-"""路由域：evaluation（阶段1 从 routes.py 机械拆出）。"""
+"""路由域：evaluation（漏报报告、分层评估汇总与评估集导出）。"""
 from __future__ import annotations
 
 import csv
 import io
 import json
 import logging
-import time
 from datetime import datetime
-from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query, Request
-from fastapi.responses import FileResponse, Response
+from fastapi import APIRouter, HTTPException, Query
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
-from ...db import DASHBOARD_MAX_CAMERAS
-from ...discovery import (
-    DEFAULT_PORTS as ONVIF_DEFAULT_PORTS,
-    discover as onvif_discover,
-    get_stream_uris as onvif_get_stream_uris,
-)
 from ...evaluation import (
     EVAL_EXPORT_COLUMNS,
-    INCIDENT_EXPORT_COLUMNS,
+    EvaluationAccumulator,
     evaluation_export_row,
-    incident_export_row,
     miss_report_export_row,
-    summarize,
 )
-from ...models import (
-    AnnotationEvent,
-    AnnotationLabel,
-    Camera,
-    CameraBase,
-    EventRule,
-    EventRuleBase,
-    Incident,
-    MissReport,
-    MissReportKind,
-    Space,
-    SpaceBase,
-)
-from ...recording import resolve_clip_path
-from ...rule_specs import DEFAULT_PROMPT, DEFAULT_VLM_SCHEMA, PRESET_RULES
-from ...streaming.source import VideoStream, resolve_url
-from ...timeutil import get_timezone_name, normalize_time_bound, now_local
-from ..deps import AppState, get_state
-from ._common import _time_bound, _check_time_range
+from ...models import MissReport, MissReportKind
+from ...timeutil import now_local
+from ..deps import get_state
+from ._common import _check_time_range, _time_bound
 
 router = APIRouter(prefix="/api")
 logger = logging.getLogger(__name__)
@@ -139,29 +114,20 @@ def evaluation_summary(
     to_ts = _time_bound(to, end_of_day=True)
     _check_time_range(from_ts, to_ts)
     st = get_state()
-    incidents, _ = st.db.search_incidents(
-        from_ts=from_ts or None,
-        to_ts=to_ts or None,
-        page=1,
-        page_size=1_000_000,
-        sort="ts_desc",
+    acc = EvaluationAccumulator(
+        group_by=group_by, from_ts=from_ts or "", to_ts=to_ts or ""
     )
-    misses = st.db.list_miss_reports(from_ts=from_ts or None, to_ts=to_ts or None)
+    for inc in st.db.iter_incidents(from_ts=from_ts or None, to_ts=to_ts or None):
+        acc.add_incident(inc)
+    for report in st.db.list_miss_reports(from_ts=from_ts or None, to_ts=to_ts or None):
+        acc.add_miss_report(report)
     statuses: list[dict[str, Any]] = []
     try:
         statuses = [s.model_dump() for s in st.supervisor.all_status()]
     except Exception as exc:  # noqa: BLE001 - 运行态快照失败不影响历史指标
         logger.warning("评估汇总读取运行态失败: %s", exc)
     queue = st.vlm_executor.stats() if st.vlm_executor is not None else None
-    return summarize(
-        incidents,
-        misses,
-        group_by=group_by,
-        from_ts=from_ts,
-        to_ts=to_ts,
-        statuses=statuses,
-        queue=queue,
-    )
+    return acc.result(statuses=statuses, queue=queue)
 
 
 

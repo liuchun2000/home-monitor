@@ -21,13 +21,14 @@ import threading
 import time
 from typing import Any, Callable
 
+from .config import Settings
 from .timeutil import epoch_to_local_iso
 
 
 class HealthMonitor:
     """按需评估的健康告警器（线程安全；now_fn 可注入便于测试）。"""
 
-    def __init__(self, settings: Any, now_fn: Callable[[], float] = time.time) -> None:
+    def __init__(self, settings: Settings, now_fn: Callable[[], float] = time.time) -> None:
         self.settings = settings
         self._now_fn = now_fn
         self._lock = threading.Lock()
@@ -141,7 +142,7 @@ class HealthMonitor:
         """评估健康状态并返回 {alerts, pending, recovered, sustain_s, checked_at}。"""
         now_ts = float(now if now is not None else self._now_fn())
         conds = self._conditions(status_rows, health, storage)
-        sustain = max(0.0, float(getattr(self.settings, "health_sustain_s", 60.0) or 0.0))
+        sustain = max(0.0, float(self.settings.health_sustain_s or 0.0))
 
         with self._lock:
             for key, cond in conds.items():

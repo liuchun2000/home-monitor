@@ -261,34 +261,6 @@ def _group_key(inc_or_report: Any, group_by: str) -> str:
     return str(getattr(inc_or_report, "camera_id", "") or "")
 
 
-def _window_days(incidents: list[Incident], misses: list[MissReport], from_ts: str, to_ts: str) -> float:
-    """统计天数：显式时间范围优先；否则用数据最早/最晚时间跨度；至少 1 天。"""
-    start = _parse_dt(from_ts)
-    end = _parse_dt(to_ts)
-    if start is not None and end is not None:
-        try:
-            return max(1.0, (end - start).total_seconds() / 86400.0)
-        except TypeError:
-            return 1.0
-    stamps: list[datetime] = []
-    for inc in incidents:
-        dt = _parse_dt(inc.ts)
-        if dt is not None:
-            stamps.append(dt)
-    for m in misses:
-        for s in (m.start_ts, m.end_ts):
-            dt = _parse_dt(s)
-            if dt is not None:
-                stamps.append(dt)
-    if len(stamps) < 2:
-        return 1.0
-    try:
-        span = (max(stamps) - min(stamps)).total_seconds() / 86400.0
-    except TypeError:
-        return 1.0
-    return max(1.0, span)
-
-
 def _finalize(bucket: dict[str, Any], days: float) -> dict[str, Any]:
     confirmed = bucket["confirmed"]
     fp = bucket["false_positive"]
@@ -314,6 +286,105 @@ def _finalize(bucket: dict[str, Any], days: float) -> dict[str, Any]:
     }
 
 
+class EvaluationAccumulator:
+    """流式评估累加器：逐个事件/漏报报告累加，避免全量读入内存。"""
+
+    def __init__(
+        self,
+        *,
+        group_by: str = "camera",
+        from_ts: str = "",
+        to_ts: str = "",
+    ) -> None:
+        self.mode = "rule" if group_by == "rule" else "camera"
+        self.from_ts = from_ts or ""
+        self.to_ts = to_ts or ""
+        self.buckets: dict[str, dict[str, Any]] = {}
+        self._stamps: list[datetime] = []
+
+    def bucket_for(self, key: str) -> dict[str, Any]:
+        b = self.buckets.get(key)
+        if b is None:
+            b = _new_bucket(key)
+            self.buckets[key] = b
+        return b
+
+    def add_incident(self, inc: Incident) -> None:
+        b = self.bucket_for(_group_key(inc, self.mode))
+        b["events"] += 1
+        b[_annotation_label(inc)] += 1
+        if inc.is_candidate:
+            b["is_candidate"] += 1
+        if (inc.review_status or (inc.evidence or {}).get("review_status", "")) == "failed":
+            b["review_failed"] += 1
+        for k in LATENCY_KEYS:
+            value = _latency_value(inc, k)
+            if value is not None:
+                b[f"_lat_{k}"].append(value)
+        dt = _parse_dt(inc.ts)
+        if dt is not None:
+            self._stamps.append(dt)
+
+    def add_miss_report(self, report: MissReport) -> None:
+        b = self.bucket_for(_group_key(report, self.mode))
+        if report.kind == MissReportKind.NO_EVENT_INTERVAL.value:
+            b["no_event_intervals"] += 1
+        else:
+            b["missed"] += 1
+        for s in (report.start_ts, report.end_ts):
+            dt = _parse_dt(s)
+            if dt is not None:
+                self._stamps.append(dt)
+
+    def days(self) -> float:
+        """统计天数：显式时间范围优先；否则用数据最早/最晚时间跨度；至少 1 天。"""
+        start = _parse_dt(self.from_ts)
+        end = _parse_dt(self.to_ts)
+        if start is not None and end is not None:
+            try:
+                return max(1.0, (end - start).total_seconds() / 86400.0)
+            except TypeError:
+                return 1.0
+        if len(self._stamps) < 2:
+            return 1.0
+        try:
+            span = (max(self._stamps) - min(self._stamps)).total_seconds() / 86400.0
+        except TypeError:
+            return 1.0
+        return max(1.0, span)
+
+    def result(
+        self,
+        *,
+        statuses: list[dict[str, Any]] | None = None,
+        queue: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        days = self.days()
+        groups = [_finalize(b, days) for b in self.buckets.values()]
+        groups.sort(key=lambda g: (-g["events"], g["key"]))
+
+        totals_bucket = _new_bucket("__all__")
+        for b in self.buckets.values():
+            for key in (
+                "events", "confirmed", "false_positive", "ignored", "needs_review",
+                "unreviewed", "missed", "no_event_intervals", "is_candidate", "review_failed",
+            ):
+                totals_bucket[key] += b[key]
+            for k in LATENCY_KEYS:
+                totals_bucket[f"_lat_{k}"].extend(b[f"_lat_{k}"])
+        totals = _finalize(totals_bucket, days)
+        totals.pop("key", None)
+
+        return {
+            "range": {"from": self.from_ts, "to": self.to_ts, "days": round(days, 2)},
+            "group_by": self.mode,
+            "totals": totals,
+            "latency": totals["latency"],
+            "groups": groups,
+            "runtime": runtime_snapshot(statuses or [], queue),
+        }
+
+
 def summarize(
     incidents: list[Incident],
     miss_reports: list[MissReport],
@@ -325,60 +396,12 @@ def summarize(
     queue: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """按摄像头或规则分层汇总评估指标；只输出数字，不自动判定是否达标。"""
-    mode = "rule" if group_by == "rule" else "camera"
-    buckets: dict[str, dict[str, Any]] = {}
-
-    def bucket_for(key: str) -> dict[str, Any]:
-        b = buckets.get(key)
-        if b is None:
-            b = _new_bucket(key)
-            buckets[key] = b
-        return b
-
+    acc = EvaluationAccumulator(group_by=group_by, from_ts=from_ts, to_ts=to_ts)
     for inc in incidents:
-        b = bucket_for(_group_key(inc, mode))
-        b["events"] += 1
-        b[_annotation_label(inc)] += 1
-        if inc.is_candidate:
-            b["is_candidate"] += 1
-        if (inc.review_status or (inc.evidence or {}).get("review_status", "")) == "failed":
-            b["review_failed"] += 1
-        for k in LATENCY_KEYS:
-            value = _latency_value(inc, k)
-            if value is not None:
-                b[f"_lat_{k}"].append(value)
-
+        acc.add_incident(inc)
     for report in miss_reports:
-        b = bucket_for(_group_key(report, mode))
-        if report.kind == MissReportKind.NO_EVENT_INTERVAL.value:
-            b["no_event_intervals"] += 1
-        else:
-            b["missed"] += 1
-
-    days = _window_days(incidents, miss_reports, from_ts, to_ts)
-    groups = [_finalize(b, days) for b in buckets.values()]
-    groups.sort(key=lambda g: (-g["events"], g["key"]))
-
-    totals_bucket = _new_bucket("__all__")
-    for b in buckets.values():
-        for key in (
-            "events", "confirmed", "false_positive", "ignored", "needs_review",
-            "unreviewed", "missed", "no_event_intervals", "is_candidate", "review_failed",
-        ):
-            totals_bucket[key] += b[key]
-        for k in LATENCY_KEYS:
-            totals_bucket[f"_lat_{k}"].extend(b[f"_lat_{k}"])
-    totals = _finalize(totals_bucket, days)
-    totals.pop("key", None)
-
-    return {
-        "range": {"from": from_ts or "", "to": to_ts or "", "days": round(days, 2)},
-        "group_by": mode,
-        "totals": totals,
-        "latency": totals["latency"],
-        "groups": groups,
-        "runtime": runtime_snapshot(statuses or [], queue),
-    }
+        acc.add_miss_report(report)
+    return acc.result(statuses=statuses, queue=queue)
 
 
 def runtime_snapshot(

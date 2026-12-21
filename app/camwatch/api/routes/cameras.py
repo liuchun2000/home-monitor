@@ -1,53 +1,20 @@
-"""路由域：cameras（阶段1 从 routes.py 机械拆出）。"""
+"""路由域：cameras（摄像头 CRUD、取帧、启停、冷却重置与级联清理）。"""
 from __future__ import annotations
 
-import csv
-import io
-import json
 import logging
-import time
-from datetime import datetime
+import shutil
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query, Request
-from fastapi.responses import FileResponse, Response
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, HTTPException
+from fastapi.responses import Response
+from pydantic import BaseModel
 
-from ...db import DASHBOARD_MAX_CAMERAS
-from ...discovery import (
-    DEFAULT_PORTS as ONVIF_DEFAULT_PORTS,
-    discover as onvif_discover,
-    get_stream_uris as onvif_get_stream_uris,
-)
-from ...evaluation import (
-    EVAL_EXPORT_COLUMNS,
-    INCIDENT_EXPORT_COLUMNS,
-    evaluation_export_row,
-    incident_export_row,
-    miss_report_export_row,
-    summarize,
-)
-from ...models import (
-    AnnotationEvent,
-    AnnotationLabel,
-    Camera,
-    CameraBase,
-    EventRule,
-    EventRuleBase,
-    Incident,
-    MissReport,
-    MissReportKind,
-    Space,
-    SpaceBase,
-)
-from ...recording import resolve_clip_path
-from ...rule_specs import DEFAULT_PROMPT, DEFAULT_VLM_SCHEMA, PRESET_RULES
+from ...models import Camera, CameraBase
 from ...streaming.source import VideoStream, resolve_url
-from ...timeutil import get_timezone_name, normalize_time_bound, now_local
-from ..deps import AppState, get_state
-
+from ..deps import get_state
 from ._common import _merge, _touch
+from .incidents import _cleanup_evidence_files
 
 router = APIRouter(prefix="/api")
 logger = logging.getLogger(__name__)
@@ -138,13 +105,36 @@ def update_camera(camera_id: str, payload: dict[str, Any]) -> Camera:
 
 
 
+def _remove_camera_tree(base: str, camera_id: str) -> None:
+    """删除 base/<camera_id> 目录（clips 残留 / 证据图），严格限制在 base 内。"""
+    if not base or not camera_id:
+        return
+    try:
+        root = Path(base).resolve()
+        target = (root / camera_id).resolve()
+        if target.parent != root or not target.is_dir():
+            return
+        shutil.rmtree(target, ignore_errors=True)
+    except OSError as exc:
+        logger.warning("删除摄像头 %s 的目录 %s/%s 失败: %s", camera_id, base, camera_id, exc)
+
+
 @router.delete("/cameras/{camera_id}")
 def delete_camera(camera_id: str) -> dict[str, bool]:
+    """删除摄像头并级联清理其事件、标注、证据图、片段与冷却，避免隐私残留和存储泄漏。"""
     st = get_state()
-    if not st.db.delete_camera(camera_id):
+    if st.db.get_camera(camera_id) is None:
         raise HTTPException(404, "摄像头不存在")
+    # 先停 worker，避免删除过程中仍有事件/录像落库或写文件。
+    st.supervisor.stop_camera(camera_id)
+    removed = st.db.delete_camera_incidents(camera_id)
+    st.db.delete_camera(camera_id)
     # 清掉该路遗留的冷却记录，避免重建同 id 摄像头/重启进程后恢复出幽灵冷却。
     st.db.delete_camera_cooldowns(camera_id)
+    _cleanup_evidence_files(removed, st.settings.clips_dir)
+    # 目录里可能还有未绑定事件的临时片段 capture_*.mp4 与残留证据图，整目录清理。
+    _remove_camera_tree(st.settings.clips_dir, camera_id)
+    _remove_camera_tree(st.settings.evidence_dir, camera_id)
     st.supervisor.sync()
     return {"ok": True}
 

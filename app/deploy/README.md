@@ -34,7 +34,7 @@ docker compose -f deploy/docker-compose.yml logs -f camwatch ollama-init
 
 - `camwatch.db` — 配置/事件/标注
 - `evidence/` — 事件证据图
-- `clips/` — 事件触发录像片段（后续 D 组）
+- `clips/` — 事件触发录像片段（按保留天数/总量自动清理；删除事件/摄像头同步清理）
 - `known_faces/` — 家人人脸库
 - `models/` — YOLO/姿态权重（首次推理自动下载到此目录）
 - `recordings/` — 网关录像目录（预留）
@@ -60,7 +60,8 @@ docker compose -f deploy/docker-compose.yml --env-file .env --profile mqtt up -d
 
 - 当前版本**没有多用户/角色/HTTPS/CSRF**（本次范围未做安全合规大类），
   **不要把 8080 直接暴露到公网**；建议只在内网或 VPN 后使用。
-- 局域网访问：设置 `CAMWATCH_API_TOKEN` 并在请求里带 `Authorization: Bearer <token>`。
+- 局域网访问：设置 `CAMWATCH_API_TOKEN` 并在请求里带 `Authorization: Bearer <token>`；
+  Compose 健康检查会读取容器环境里的 `CAMWATCH_API_TOKEN` 自动携带 Bearer 头。
 - `emqx` 默认账号 `admin/public` 仅用于本地调试，启用后请修改或关闭 18083 端口。
 
 ## 常见问题

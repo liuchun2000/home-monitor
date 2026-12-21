@@ -1,12 +1,9 @@
-"""路由域：incidents（阶段1 从 routes.py 机械拆出）。"""
+"""路由域：incidents（事件检索、标注、复核、回放、导出与删除）。"""
 from __future__ import annotations
 
 import csv
 import io
-import json
 import logging
-import time
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -14,39 +11,12 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
-from ...db import DASHBOARD_MAX_CAMERAS
-from ...discovery import (
-    DEFAULT_PORTS as ONVIF_DEFAULT_PORTS,
-    discover as onvif_discover,
-    get_stream_uris as onvif_get_stream_uris,
-)
-from ...evaluation import (
-    EVAL_EXPORT_COLUMNS,
-    INCIDENT_EXPORT_COLUMNS,
-    evaluation_export_row,
-    incident_export_row,
-    miss_report_export_row,
-    summarize,
-)
-from ...models import (
-    AnnotationEvent,
-    AnnotationLabel,
-    Camera,
-    CameraBase,
-    EventRule,
-    EventRuleBase,
-    Incident,
-    MissReport,
-    MissReportKind,
-    Space,
-    SpaceBase,
-)
+from ...evaluation import INCIDENT_EXPORT_COLUMNS, incident_export_row
+from ...models import AnnotationEvent, AnnotationLabel, Incident
 from ...recording import resolve_clip_path
-from ...rule_specs import DEFAULT_PROMPT, DEFAULT_VLM_SCHEMA, PRESET_RULES
-from ...streaming.source import VideoStream, resolve_url
-from ...timeutil import get_timezone_name, normalize_time_bound, now_local
-from ..deps import AppState, get_state
-from ._common import _time_bound, _check_time_range
+from ...timeutil import now_local
+from ..deps import get_state
+from ._common import _check_time_range, _time_bound
 
 router = APIRouter(prefix="/api")
 logger = logging.getLogger(__name__)

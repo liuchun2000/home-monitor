@@ -11,7 +11,7 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from .models import (
     AnnotationEvent,
@@ -24,6 +24,10 @@ from .models import (
     now_iso,
 )
 from .rule_specs import PRESET_RULES
+from .timeutil import iso_to_epoch
+
+# SQLite schema 版本（PRAGMA user_version）：用于增量列/索引迁移，避免手工 ALTER。
+SCHEMA_VERSION = 2
 
 
 def _dump(obj: Any) -> str:
@@ -86,10 +90,13 @@ class Database:
                     incident_type TEXT NOT NULL,
                     severity TEXT,
                     ts TEXT,
+                    ts_epoch REAL,
+                    space_id TEXT DEFAULT '',
+                    annotation_label TEXT DEFAULT 'unreviewed',
+                    review_status TEXT DEFAULT '',
+                    is_candidate INTEGER DEFAULT 0,
                     data TEXT NOT NULL
                 );
-                CREATE INDEX IF NOT EXISTS idx_incidents_camera ON incidents(camera_id);
-                CREATE INDEX IF NOT EXISTS idx_incidents_ts ON incidents(ts DESC);
                 CREATE TABLE IF NOT EXISTS cooldowns (
                     camera_id TEXT NOT NULL,
                     rule_id TEXT NOT NULL,
@@ -117,16 +124,119 @@ class Database:
                     rule_id TEXT DEFAULT '',
                     start_ts TEXT NOT NULL,
                     end_ts TEXT NOT NULL,
+                    start_epoch REAL,
+                    end_epoch REAL,
                     kind TEXT NOT NULL,
                     reason TEXT DEFAULT '',
                     created_by TEXT DEFAULT '',
                     created_ts TEXT
                 );
-                CREATE INDEX IF NOT EXISTS idx_miss_reports_time
-                    ON miss_reports(start_ts, end_ts);
                 CREATE INDEX IF NOT EXISTS idx_miss_reports_camera
                     ON miss_reports(camera_id);
                 """
+            )
+            self._migrate()
+
+    def _migrate(self) -> None:
+        """按 PRAGMA user_version 做幂等迁移：补派生列、回填历史行、重建数值时间索引。
+
+        旧库所有事件塞在 data JSON 里，检索依赖 julianday(ts) 无法走索引；v2 把
+        时间/空间/标注/复核状态等查询字段落到普通列 + 数值 epoch 索引，JSON 保留
+        完整载荷供模型反序列化。全新库同样走这里（版本 0 → 2，无行可回填）。
+        """
+        version = int(self._conn.execute("PRAGMA user_version").fetchone()[0] or 0)
+        if version >= SCHEMA_VERSION:
+            return
+        additions = (
+            ("incidents", "ts_epoch", "REAL"),
+            ("incidents", "space_id", "TEXT DEFAULT ''"),
+            ("incidents", "annotation_label", "TEXT DEFAULT 'unreviewed'"),
+            ("incidents", "review_status", "TEXT DEFAULT ''"),
+            ("incidents", "is_candidate", "INTEGER DEFAULT 0"),
+            ("miss_reports", "start_epoch", "REAL"),
+            ("miss_reports", "end_epoch", "REAL"),
+        )
+        for table, column, ddl in additions:
+            cols = {
+                str(r["name"])
+                for r in self._conn.execute(f"PRAGMA table_info({table})").fetchall()
+            }
+            if column not in cols:
+                self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+        self._backfill_incident_columns()
+        self._backfill_miss_report_epochs()
+        # 旧的文本 ts 索引在偏移混存时排序/范围都不对，且 julianday(ts) 无法使用；删掉重建。
+        self._conn.execute("DROP INDEX IF EXISTS idx_incidents_ts")
+        self._conn.execute("DROP INDEX IF EXISTS idx_incidents_camera")
+        self._conn.execute("DROP INDEX IF EXISTS idx_miss_reports_time")
+        self._conn.executescript(
+            """
+            CREATE INDEX IF NOT EXISTS idx_incidents_ts_epoch
+                ON incidents(ts_epoch DESC, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_incidents_camera_epoch
+                ON incidents(camera_id, ts_epoch DESC);
+            CREATE INDEX IF NOT EXISTS idx_incidents_space_epoch
+                ON incidents(space_id, ts_epoch DESC);
+            CREATE INDEX IF NOT EXISTS idx_incidents_annotation_epoch
+                ON incidents(annotation_label, ts_epoch DESC);
+            CREATE INDEX IF NOT EXISTS idx_incidents_review_epoch
+                ON incidents(review_status, ts_epoch DESC);
+            CREATE INDEX IF NOT EXISTS idx_miss_reports_epoch
+                ON miss_reports(start_epoch, end_epoch);
+            """
+        )
+        self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+    def _backfill_incident_columns(self) -> None:
+        rows = self._conn.execute("SELECT id, ts, data FROM incidents").fetchall()
+        updates: list[tuple[Any, ...]] = []
+        for row in rows:
+            data = _load(row["data"], {})
+            if not isinstance(data, dict):
+                data = {}
+            epoch = iso_to_epoch(data.get("ts"))
+            if epoch is None:
+                epoch = iso_to_epoch(row["ts"])
+            space_id = str(data.get("space_id") or "")
+            ann = data.get("annotation")
+            label = "unreviewed"
+            if isinstance(ann, dict) and ann.get("label"):
+                label = str(ann["label"])
+            ev = data.get("evidence")
+            ev = ev if isinstance(ev, dict) else {}
+            review_status = str(data.get("review_status") or ev.get("review_status") or "")
+            is_candidate = 1 if data.get("is_candidate") else 0
+            updates.append((
+                epoch if epoch is not None else 0.0,
+                space_id,
+                label,
+                review_status,
+                is_candidate,
+                row["id"],
+            ))
+        if updates:
+            self._conn.executemany(
+                "UPDATE incidents SET ts_epoch=?, space_id=?, annotation_label=?, "
+                "review_status=?, is_candidate=? WHERE id=?",
+                updates,
+            )
+
+    def _backfill_miss_report_epochs(self) -> None:
+        rows = self._conn.execute(
+            "SELECT id, start_ts, end_ts FROM miss_reports"
+        ).fetchall()
+        updates: list[tuple[Any, ...]] = []
+        for row in rows:
+            start = iso_to_epoch(row["start_ts"])
+            end = iso_to_epoch(row["end_ts"])
+            updates.append((
+                start if start is not None else 0.0,
+                end if end is not None else 0.0,
+                row["id"],
+            ))
+        if updates:
+            self._conn.executemany(
+                "UPDATE miss_reports SET start_epoch=?, end_epoch=? WHERE id=?", updates
             )
 
     def seed_default_rules(self) -> None:
@@ -210,6 +320,22 @@ class Database:
                 self._conn.execute("DELETE FROM miss_reports WHERE camera_id=?", (camera_id,))
             return cur.rowcount > 0
 
+    def delete_camera_incidents(self, camera_id: str) -> list[Incident]:
+        """删除某摄像头全部事件及其标注时间线，返回原事件供调用方清理证据图/片段。"""
+        with self._lock, self._conn:
+            rows = self._conn.execute(
+                "SELECT id, data FROM incidents WHERE camera_id=?", (camera_id,)
+            ).fetchall()
+            if not rows:
+                return []
+            self._conn.execute(
+                "DELETE FROM annotations WHERE incident_id IN "
+                "(SELECT id FROM incidents WHERE camera_id=?)",
+                (camera_id,),
+            )
+            self._conn.execute("DELETE FROM incidents WHERE camera_id=?", (camera_id,))
+            return [Incident(**_load(r["data"], {})) for r in rows]
+
     def set_camera_status(self, camera_id: str, status: str) -> None:
         with self._lock, self._conn:
             self._conn.execute(
@@ -282,11 +408,17 @@ class Database:
 
     # ---------------------------------------------------------------- incidents
     def add_incident(self, incident: Incident) -> Incident:
+        epoch = iso_to_epoch(incident.ts)
+        ann = incident.annotation
+        annotation_label = str(ann.label) if ann is not None and ann.label else "unreviewed"
+        evidence = incident.evidence or {}
+        review_status = str(incident.review_status or evidence.get("review_status") or "")
         with self._lock, self._conn:
             self._conn.execute(
                 """INSERT OR REPLACE INTO incidents(
-                       id,camera_id,rule_id,incident_type,severity,ts,data)
-                   VALUES (?,?,?,?,?,?,?)""",
+                       id,camera_id,rule_id,incident_type,severity,ts,ts_epoch,
+                       space_id,annotation_label,review_status,is_candidate,data)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     incident.id,
                     incident.camera_id,
@@ -294,6 +426,11 @@ class Database:
                     incident.incident_type,
                     incident.severity,
                     incident.ts,
+                    epoch if epoch is not None else 0.0,
+                    incident.space_id or "",
+                    annotation_label,
+                    review_status,
+                    1 if incident.is_candidate else 0,
                     incident.model_dump_json(),
                 ),
             )
@@ -349,8 +486,8 @@ class Database:
             item.annotation = ann
             item.note = reason  # 兼容：旧字段与标注说明同步
             self._conn.execute(
-                "UPDATE incidents SET data=? WHERE id=?",
-                (item.model_dump_json(), incident_id),
+                "UPDATE incidents SET data=?, annotation_label=? WHERE id=?",
+                (item.model_dump_json(), str(value), incident_id),
             )
             self._conn.execute(
                 "INSERT INTO annotations(incident_id,label,reason,actor,ts) VALUES (?,?,?,?,?)",
@@ -513,8 +650,8 @@ class Database:
             # 一等字段与 evidence 副本同步；旧数据没有该字段时由默认值兜底。
             item.review_status = review_status
             self._conn.execute(
-                "UPDATE incidents SET data=? WHERE id=?",
-                (item.model_dump_json(), incident_id),
+                "UPDATE incidents SET data=?, review_status=? WHERE id=?",
+                (item.model_dump_json(), review_status, incident_id),
             )
             return item
 
@@ -568,7 +705,7 @@ class Database:
         if camera_id:
             sql += " WHERE camera_id=?"
             args.append(camera_id)
-        sql += " ORDER BY ts DESC, id DESC LIMIT ?"
+        sql += " ORDER BY ts_epoch DESC, id DESC LIMIT ?"
         args.append(int(limit))
         with self._lock:
             rows = self._conn.execute(sql, args).fetchall()
@@ -593,7 +730,7 @@ class Database:
             where.append("camera_id=?")
             args.append(camera_id)
         if space_id:
-            where.append("COALESCE(json_extract(data, '$.space_id'), '')=?")
+            where.append("space_id=?")
             args.append(space_id)
         if incident_type:
             where.append("incident_type=?")
@@ -602,26 +739,27 @@ class Database:
             where.append("severity=?")
             args.append(severity)
         if annotation_label:
-            expr = (
-                "COALESCE(NULLIF(json_extract(data, '$.annotation.label'), ''), 'unreviewed')"
-            )
-            if annotation_label == "unreviewed":
-                where.append(f"{expr}='unreviewed'")
-            else:
-                where.append(f"{expr}=?")
-                args.append(annotation_label)
+            where.append("annotation_label=?")
+            args.append(annotation_label)
         if review_status:
-            where.append(
-                "COALESCE(NULLIF(json_extract(data, '$.review_status'), ''), "
-                "NULLIF(json_extract(data, '$.evidence.review_status'), ''), '')=?"
-            )
+            where.append("review_status=?")
             args.append(review_status)
         if from_ts:
-            where.append("julianday(ts) >= julianday(?)")
-            args.append(from_ts)
+            epoch = iso_to_epoch(from_ts)
+            if epoch is None:
+                where.append("julianday(ts) >= julianday(?)")
+                args.append(from_ts)
+            else:
+                where.append("ts_epoch >= ?")
+                args.append(epoch)
         if to_ts:
-            where.append("julianday(ts) <= julianday(?)")
-            args.append(to_ts)
+            epoch = iso_to_epoch(to_ts)
+            if epoch is None:
+                where.append("julianday(ts) <= julianday(?)")
+                args.append(to_ts)
+            else:
+                where.append("ts_epoch <= ?")
+                args.append(epoch)
         return where, args
 
     def search_incidents(
@@ -651,7 +789,7 @@ class Database:
             to_ts=to_ts,
         )
         clause = (" WHERE " + " AND ".join(where)) if where else ""
-        order = "julianday(ts) ASC, id ASC" if sort == "ts_asc" else "julianday(ts) DESC, id DESC"
+        order = "ts_epoch ASC, id ASC" if sort == "ts_asc" else "ts_epoch DESC, id DESC"
         offset = max(0, (int(page) - 1) * int(page_size))
         with self._lock:
             total_row = self._conn.execute(
@@ -664,12 +802,57 @@ class Database:
         total = int(total_row["n"]) if total_row else 0
         return [Incident(**_load(r["data"], {})) for r in rows], total
 
+    def iter_incidents(
+        self,
+        *,
+        from_ts: str | None = None,
+        to_ts: str | None = None,
+        chunk_size: int = 500,
+    ) -> Iterator[Incident]:
+        """按时间倒序分块流式遍历事件（keyset 分页，内存只保留一块）。
+
+        供 /api/evaluation/summary 这类全量统计使用，替代 page_size=1_000_000 一次性
+        物化所有 Incident；每块查询独立加锁，块间释放锁，不长时间阻塞管道写库。
+        """
+        where, args = self._incident_where(from_ts=from_ts, to_ts=to_ts)
+        chunk = max(1, int(chunk_size))
+        cursor_epoch: float | None = None
+        cursor_id = ""
+        while True:
+            clauses = list(where)
+            params = list(args)
+            if cursor_epoch is not None:
+                clauses.append("(ts_epoch < ? OR (ts_epoch = ? AND id < ?))")
+                params.extend([cursor_epoch, cursor_epoch, cursor_id])
+            clause = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+            with self._lock:
+                rows = self._conn.execute(
+                    "SELECT ts_epoch, id, data FROM incidents" + clause
+                    + " ORDER BY ts_epoch DESC, id DESC LIMIT ?",
+                    [*params, chunk],
+                ).fetchall()
+            if not rows:
+                break
+            for row in rows:
+                yield Incident(**_load(row["data"], {}))
+            last = rows[-1]
+            cursor_epoch = float(last["ts_epoch"]) if last["ts_epoch"] is not None else 0.0
+            cursor_id = str(last["id"])
+            if len(rows) < chunk:
+                break
+
     def count_incidents(self, since_ts: str | None = None) -> int:
         with self._lock:
             if since_ts:
-                row = self._conn.execute(
-                    "SELECT COUNT(*) AS n FROM incidents WHERE ts >= ?", (since_ts,)
-                ).fetchone()
+                epoch = iso_to_epoch(since_ts)
+                if epoch is not None:
+                    row = self._conn.execute(
+                        "SELECT COUNT(*) AS n FROM incidents WHERE ts_epoch >= ?", (epoch,)
+                    ).fetchone()
+                else:
+                    row = self._conn.execute(
+                        "SELECT COUNT(*) AS n FROM incidents WHERE ts >= ?", (since_ts,)
+                    ).fetchone()
             else:
                 row = self._conn.execute("SELECT COUNT(*) AS n FROM incidents").fetchone()
         return int(row["n"]) if row else 0
@@ -690,17 +873,22 @@ class Database:
         )
 
     def add_miss_report(self, report: MissReport) -> MissReport:
+        start_epoch = iso_to_epoch(report.start_ts)
+        end_epoch = iso_to_epoch(report.end_ts)
         with self._lock, self._conn:
             self._conn.execute(
                 """INSERT OR REPLACE INTO miss_reports(
-                       id,camera_id,rule_id,start_ts,end_ts,kind,reason,created_by,created_ts)
-                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                       id,camera_id,rule_id,start_ts,end_ts,start_epoch,end_epoch,
+                       kind,reason,created_by,created_ts)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     report.id,
                     report.camera_id,
                     report.rule_id,
                     report.start_ts,
                     report.end_ts,
+                    start_epoch if start_epoch is not None else 0.0,
+                    end_epoch if end_epoch is not None else 0.0,
                     report.kind,
                     report.reason,
                     report.created_by,
@@ -723,15 +911,26 @@ class Database:
             where.append("camera_id=?")
             args.append(camera_id)
         if from_ts:
-            where.append("julianday(end_ts) >= julianday(?)")
-            args.append(from_ts)
+            epoch = iso_to_epoch(from_ts)
+            if epoch is None:
+                where.append("julianday(end_ts) >= julianday(?)")
+                args.append(from_ts)
+            else:
+                where.append("end_epoch >= ?")
+                args.append(epoch)
         if to_ts:
-            where.append("julianday(start_ts) <= julianday(?)")
-            args.append(to_ts)
+            epoch = iso_to_epoch(to_ts)
+            if epoch is None:
+                where.append("julianday(start_ts) <= julianday(?)")
+                args.append(to_ts)
+            else:
+                where.append("start_epoch <= ?")
+                args.append(epoch)
         clause = (" WHERE " + " AND ".join(where)) if where else ""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT * FROM miss_reports" + clause + " ORDER BY julianday(start_ts) DESC, id DESC",
+                "SELECT * FROM miss_reports" + clause
+                + " ORDER BY start_epoch DESC, id DESC",
                 args,
             ).fetchall()
         return [self._miss_report_from_row(r) for r in rows]
