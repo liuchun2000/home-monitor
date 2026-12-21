@@ -9,11 +9,16 @@
     .venv/bin/python scripts/calibrate_face_threshold.py \
         --face-dir data/known_faces --evidence-dir data/evidence
 
-输出三组数据：
+输出五组数据：
   1) 同人：同一姓名目录下注册照两两相似度（应偏高）
   2) 异人：不同姓名注册照两两相似度（应偏低）
   3) 现场：证据图与家人库每张注册照的最高相似度（暴露"本人被判陌生人"的样本）
+  4) 注册照人脸质量：每张注册照的人脸短边(face_px)与检测分(det_score)分布
+  5) 证据图人脸质量：每张证据图检出人脸的 face_px / det_score 分布
+     —— 供「锚点式跨帧身份跟踪」标定建锚门槛（ANCHOR_MIN_PX / ANCHOR_MIN_DET）。
 并给出建议 face_threshold / face_unknown_band，以及"每人至少 3~5 张不同角度照片"的提示。
+
+组 4/5 是阶段 0.2 新增：只读统计，不改配置、不改阈值建议逻辑。
 """
 
 from __future__ import annotations
@@ -30,8 +35,25 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from camwatch.vision.face import InsightFaceRecognizer, _IMG_EXT  # noqa: E402
 
 
+def _face_px(face: Any) -> float:
+    """人脸框短边像素。"""
+    try:
+        x1, y1, x2, y2 = (float(v) for v in face.bbox)
+        return float(min(x2 - x1, y2 - y1))
+    except (TypeError, ValueError, AttributeError):
+        return 0.0
+
+
 def _embeddings(app: Any, folder: Path, recursive: bool = False) -> list[tuple[str, Path, np.ndarray]]:
-    out: list[tuple[str, Path, np.ndarray]] = []
+    """兼容旧调用：返回 (name, path, emb)。质量统计请用 _embeddings_quality。"""
+    return [item[:3] for item in _embeddings_quality(app, folder, recursive)]
+
+
+def _embeddings_quality(
+    app: Any, folder: Path, recursive: bool = False
+) -> list[tuple[str, Path, np.ndarray, float, float]]:
+    """返回 (name, path, emb, face_px, det_score)，供质量分布统计。"""
+    out: list[tuple[str, Path, np.ndarray, float, float]] = []
     files = folder.rglob("*") if recursive else folder.glob("*")
     for path in sorted(files):
         if not path.is_file() or path.suffix.lower() not in _IMG_EXT:
@@ -48,13 +70,34 @@ def _embeddings(app: Any, folder: Path, recursive: bool = False) -> list[tuple[s
         if not faces:
             continue
         best = max(faces, key=lambda f: float(getattr(f, "det_score", 0.0)))
-        out.append((path.parent.name if recursive else folder.name, path,
-                    np.asarray(best.normed_embedding, dtype="float32")))
+        out.append((
+            path.parent.name if recursive else folder.name,
+            path,
+            np.asarray(best.normed_embedding, dtype="float32"),
+            _face_px(best),
+            float(getattr(best, "det_score", 0.0)),
+        ))
     return out
 
 
 def _pct(values: list[float], p: float) -> float:
     return float(np.percentile(values, p)) if values else 0.0
+
+
+def _print_quality(title: str, rows: list[tuple[str, Path, np.ndarray, float, float]]) -> None:
+    """打印一组人脸质量分布（face_px / det_score）。"""
+    px = [r[3] for r in rows]
+    det = [r[4] for r in rows]
+    print(f"\n{title}")
+    if not rows:
+        print("    无可用人脸")
+        return
+    print(f"    n={len(rows)}  脸短边 px: min={min(px):.0f} p5={_pct(px,5):.0f} "
+          f"median={_pct(px,50):.0f} max={max(px):.0f}")
+    print(f"    检测分 det:   min={min(det):.3f} p5={_pct(det,5):.3f} "
+          f"median={_pct(det,50):.3f} max={max(det):.3f}")
+    for name, path, _emb, p, d in rows[:8]:
+        print(f"    {name:8s} px={p:5.0f} det={d:.3f}  {path.name}")
 
 
 def main() -> int:
@@ -101,14 +144,30 @@ def main() -> int:
     print(f"    n={len(inter)}  min={_pct(inter,0):.3f}  p95={_pct(inter,95):.3f}  "
           f"max={_pct(inter,100):.3f}")
 
+    # [4] 注册照人脸质量分布（阶段 0.2）：建锚门槛的主要依据。
+    # 注册照在 <face_dir>/<姓名>/ 子目录里，逐目录取（recursive=False 只扫单层）。
+    gallery_quality: list[tuple[str, Path, np.ndarray, float, float]] = []
+    for person in sorted(p for p in face_dir.iterdir() if p.is_dir()):
+        gallery_quality.extend(_embeddings_quality(app, person, recursive=False))
+    _print_quality("[4] 家人库注册照人脸质量（face_px / det_score）", gallery_quality)
+
     ev_dir = Path(args.evidence_dir)
     scene: list[tuple[str, str, float]] = []
+    evidence_quality: list[tuple[str, Path, np.ndarray, float, float]] = []
     if ev_dir.exists():
-        for name, path, emb in _embeddings(app, ev_dir, recursive=True):
+        evidence_quality = _embeddings_quality(app, ev_dir, recursive=True)
+        for name, path, emb, _px, _det in evidence_quality:
             sims = [float(np.dot(emb, g[2])) for g in gallery]
             if sims:
                 i = int(np.argmax(sims))
                 scene.append((str(path), gallery[i][0], sims[i]))
+    # [5] 证据图人脸质量分布（阶段 0.2）：现场远景脸到底有多小。
+    _print_quality("[5] 现场证据图人脸质量（face_px / det_score）", evidence_quality)
+    _anchor_px = [r[3] for r in evidence_quality]
+    if _anchor_px:
+        _qualifiable = [p for p in _anchor_px if p >= 96]
+        print(f"    证据图达 96px 建锚门槛的比例: {len(_qualifiable)}/{len(_anchor_px)} "
+              f"—— 比例越低，越说明远景帧本身难建锚，需靠跨帧跟踪补齐")
     if scene:
         vals = [x[2] for x in scene]
         print("\n[3] 现场证据图 vs 家人库（每张证据图取最像家人）")

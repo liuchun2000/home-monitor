@@ -34,7 +34,7 @@ OVERRIDE_FIELDS: frozenset[str] = frozenset({
     "verdict_key", "verdict_value", "confidence_key",  # P2：VLM 输出契约一致性
     "cooldown_s", "severity", "save_evidence",
     "use_pose", "pose_fall_threshold", "pose_confirm_s",
-    "use_face", "face_threshold", "face_empty_as_stranger", "face_authoritative",
+    "use_face", "face_threshold", "face_min_px", "face_empty_as_stranger", "face_authoritative",
     "motion_hold_s", "motion_threshold", "candidate_first", "candidate_notify",  # C1/C2（trigger_mode 仍不可覆盖）
 })
 
@@ -68,6 +68,7 @@ class Supervisor:
         pose: Any = None,
         face: Any = None,
         on_incident: Callable[[Incident], None] | None = None,
+        recorder: Any = None,
     ) -> None:
         self.settings = settings
         self.db = db
@@ -77,6 +78,8 @@ class Supervisor:
         self.face = face
         self.stream_factory = stream_factory
         self.on_incident = on_incident
+        # D1：事件触发录像管理器（与 worker 共享；None=不录制）
+        self.recorder = recorder
 
         self.workers: dict[str, CameraWorker] = {}
         self._signatures: dict[str, str] = {}
@@ -118,6 +121,7 @@ class Supervisor:
                     pose=self.pose,
                     face=self.face,
                     on_incident=self.on_incident,
+                    recorder=self.recorder,
                 )
                 self.workers[cam.id] = worker
                 self._signatures[cam.id] = sig
@@ -201,6 +205,7 @@ class Supervisor:
                     pose=self.pose,
                     face=self.face,
                     on_incident=self.on_incident,
+                    recorder=self.recorder,
                 )
                 self.workers[camera_id] = worker
                 self._signatures[camera_id] = self._signature(cam, resolved)
@@ -234,6 +239,32 @@ class Supervisor:
             }
         return worker.reset_cooldown(rule_id)
 
+    def reset_camera_cooldowns(self, camera_id: str) -> dict[str, Any]:
+        """按摄像头重置全部规则冷却；worker 未运行时也只清该摄像头的库记录。"""
+        with self._lock:
+            worker = self.workers.get(camera_id)
+        if worker is not None:
+            return worker.reset_cooldowns()
+
+        # 停用/未启动的摄像头没有内存 runtime，但仍可能有历史库记录。
+        rule_ids = self.db.get_cooldown_rule_ids(camera_id)
+        for rule_id in rule_ids:
+            self.db.delete_cooldown(camera_id, rule_id)
+        return {
+            "camera_id": camera_id,
+            "reset": True,
+            "reset_count": len(rule_ids),
+            "was_cooling_count": 0,
+            "rules": [
+                {
+                    "camera_id": camera_id, "rule_id": rule_id,
+                    "was_cooling": False, "reset": True,
+                    "remaining_s": 0.0, "reason": "worker_not_running",
+                }
+                for rule_id in rule_ids
+            ],
+        }
+
     def stop_all(self) -> None:
         with self._lock:
             for cid in list(self.workers):
@@ -244,6 +275,14 @@ class Supervisor:
     def get_status(self, camera_id: str) -> CameraStatus | None:
         w = self.workers.get(camera_id)
         return w.get_status() if w else None
+
+    def latest_frame(self, camera_id: str) -> Any | None:
+        """实时监控取帧：复用运行中 worker 的共享帧源，不额外拉流。
+
+        worker 不存在（未启动/已停用）或还没出帧时返回 None。
+        """
+        w = self.workers.get(camera_id)
+        return w.latest_frame() if w is not None else None
 
     def all_status(self) -> list[CameraStatus]:
         """运行中的 worker 用实时状态；未启动的摄像头补一条 stopped。"""

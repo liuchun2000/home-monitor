@@ -121,7 +121,10 @@ def test_incident_note_and_delete_api():
 def test_incident_batch_delete_and_clear_api():
     with tempfile.TemporaryDirectory(prefix="camwatch-batch-") as raw:
         tmp = Path(raw)
-        settings = Settings(db_path=str(tmp / "api.db"), evidence_dir=str(tmp / "ev"), auto_start=False)
+        settings = Settings(
+            db_path=str(tmp / "api.db"), evidence_dir=str(tmp / "ev"),
+            clips_dir=str(tmp / "clips"), auto_start=False,
+        )
         state = build_state(settings)
         set_state(state)
         app = create_app(settings)
@@ -141,6 +144,22 @@ def test_incident_batch_delete_and_clear_api():
                 )
                 state.db.add_incident(inc)
                 incidents.append(inc)
+
+            # 片段：一批挂在事件上，外加孤儿片段与未绑定的临时 capture_*.mp4。
+            clips_root = tmp / "clips"
+            for n in range(4):
+                cdir = clips_root / "cam"
+                cdir.mkdir(parents=True, exist_ok=True)
+                clip = cdir / f"{incidents[n].id}.mp4"
+                clip.write_bytes(b"clip")
+                state.db.update_incident_clip(incidents[n].id, f"cam/{incidents[n].id}.mp4")
+            orphan_dir = clips_root / "cam_orphan"
+            orphan_dir.mkdir(parents=True, exist_ok=True)
+            orphan_clip = orphan_dir / "orphan.mp4"
+            orphan_clip.write_bytes(b"orphan")
+            tmp_clip = clips_root / "cam_capture" / "capture_deadbeef.mp4"
+            tmp_clip.parent.mkdir(parents=True, exist_ok=True)
+            tmp_clip.write_bytes(b"capturing")
 
             assert len(client.get("/api/incidents").json()) == 4
 
@@ -167,6 +186,9 @@ def test_incident_batch_delete_and_clear_api():
             assert r.json()["deleted"] == 2
             assert client.get("/api/incidents").json() == []
             assert all(not p.exists() for p in imgs), "清空应清理所有证据图"
+            assert list(clips_root.rglob("*.mp4")) == [], "清空应删除 clips_dir 下全部回放片段"
+            assert not orphan_clip.exists() and not tmp_clip.exists()
+            assert not (clips_root / "cam").exists(), "清空的空子目录应一并移除"
 
             # 清空后再清空：幂等，返回 0。
             assert client.delete("/api/incidents").json()["deleted"] == 0

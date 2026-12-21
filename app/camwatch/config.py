@@ -1,320 +1,45 @@
-"""全局配置：从 .env / 环境变量读取，提供合理默认值。"""
+"""全局配置：从 .env / 环境变量读取，提供合理默认值。
+
+Settings 按域拆为 config_parts/* 的 mixin，本模块聚合为唯一 Settings 类并保留
+load()/model_post_init() 与全部历史导出符号（外部只需 from camwatch.config import Settings）。
+"""
 
 from __future__ import annotations
 
 import os
+import socket  # noqa: F401  # 兼容 test_onvif 等对 camwatch.config.socket 的 patch
+
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, Field
-
 from .timeutil import configure_timezone
+from .config_parts._env import (  # noqa: F401  # 历史导出保持一致
+    _env_bool,
+    _env_float,
+    _env_int,
+    _env_str,
+    _load_dotenv,
+    detect_local_network,
+)
+from .config_parts._core import CoreSettings
+from .config_parts._media import MediaSettings
+from .config_parts._vision import VisionSettings
+from .config_parts._vlm import VlmSettings
+from .config_parts._pipeline import PipelineSettings
+from .config_parts._notify import NotifySettings
+from .config_parts._service import ServiceSettings
 
 
-def _load_dotenv(path: str | os.PathLike[str]) -> None:
-    """极简 .env 解析：仅覆盖尚未设置的环境变量。"""
-    p = Path(path)
-    if not p.exists():
-        return
-    for raw in p.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, _, val = line.partition("=")
-        key = key.strip()
-        val = val.strip().strip('"').strip("'")
-        if key and key not in os.environ:
-            os.environ[key] = val
-
-
-class Settings(BaseModel):
-    # 时区：所有墙上时间（事件发生时间、created_at/updated_at 等）按此时区显示，
-    # 存储为带偏移的 ISO 8601。默认 Asia/Shanghai，可用 CAMWATCH_TIMEZONE 覆盖。
-    timezone: str = Field(default_factory=lambda: os.getenv("CAMWATCH_TIMEZONE", "Asia/Shanghai"))
-
-    # 存储
-    db_path: str = Field(default_factory=lambda: os.getenv("CAMWATCH_DB", "data/camwatch.db"))
-    evidence_dir: str = Field(default_factory=lambda: os.getenv("CAMWATCH_EVIDENCE_DIR", "data/evidence"))
-
-    # 媒体接入：应用只做拉流；摄像头推流目标(mediamtx)的地址，用于生成 pull_url 提示
-    media_rtsp_base: str = Field(
-        default_factory=lambda: os.getenv("CAMWATCH_MEDIA_RTSP_BASE", "rtsp://127.0.0.1:8554")
-    )
-
-    # YOLO
-    yolo_model: str = Field(default_factory=lambda: os.getenv("CAMWATCH_YOLO_MODEL", "yolov8n.pt"))
-    yolo_conf: float = Field(default_factory=lambda: float(os.getenv("CAMWATCH_YOLO_CONF", "0.35")))
-    yolo_iou: float = Field(default_factory=lambda: float(os.getenv("CAMWATCH_YOLO_IOU", "0.45")))
-    yolo_device: str = Field(default_factory=lambda: os.getenv("CAMWATCH_YOLO_DEVICE", "cpu"))
-
-    # 姿态估计（摔倒初筛）：只用它判断"有没有倒地"，最终由 VLM 复核
-    pose_enabled: bool = Field(default_factory=lambda: os.getenv("CAMWATCH_POSE_ENABLED", "1") == "1")
-    pose_model: str = Field(
-        default_factory=lambda: os.getenv("CAMWATCH_POSE_MODEL", "yolov8n-pose.pt")
-    )
-    # 倒地目标的检测框置信度明显偏低（实测横躺人框约 0.47），0.5 会把倒地帧整帧漏掉。
-    pose_conf: float = Field(default_factory=lambda: float(os.getenv("CAMWATCH_POSE_CONF", "0.35")))
-    pose_device: str = Field(
-        default_factory=lambda: os.getenv("CAMWATCH_POSE_DEVICE")
-        or os.getenv("CAMWATCH_YOLO_DEVICE", "cpu")
-    )
-    pose_fall_threshold: float = Field(
-        default_factory=lambda: float(os.getenv("CAMWATCH_POSE_FALL_THRESHOLD", "0.6"))
-    )
-    # 姿态误报防护：assess_pose 在肩/髋关键点不可见时会丢掉 0.50 的躯干夹角权重，
-    # 分数退化成"只看 person 框"，站得靠下 + 框偏宽就可能 >= 阈值而白调一次 VLM。
-    # 要求躯干角度可算 + 至少 N 个有效关键点，才把该帧计入"疑似倒地"候选。
-    # 0/关闭可退回旧行为（用 CAMWATCH_POSE_REQUIRE_ANGLE=0 + CAMWATCH_POSE_MIN_KEYPOINTS=0）。
-    pose_require_angle: bool = Field(
-        default_factory=lambda: os.getenv("CAMWATCH_POSE_REQUIRE_ANGLE", "1") == "1"
-    )
-    pose_min_keypoints: int = Field(
-        default_factory=lambda: int(os.getenv("CAMWATCH_POSE_MIN_KEYPOINTS", "4"))
-    )
-
-    # 人脸比对（陌生人初筛）：家人照片放目录，按姓名分子目录
-    face_enabled: bool = Field(default_factory=lambda: os.getenv("CAMWATCH_FACE_ENABLED", "1") == "1")
-    face_dir: str = Field(
-        default_factory=lambda: os.getenv("CAMWATCH_FACE_DIR", "data/known_faces")
-    )
-    face_threshold: float = Field(
-        default_factory=lambda: float(os.getenv("CAMWATCH_FACE_THRESHOLD", "0.45"))
-    )
-    face_model: str = Field(default_factory=lambda: os.getenv("CAMWATCH_FACE_MODEL", "buffalo_l"))
-    face_det_size: int = Field(default_factory=lambda: int(os.getenv("CAMWATCH_FACE_DET_SIZE", "640")))
-    face_min_px: int = Field(default_factory=lambda: int(os.getenv("CAMWATCH_FACE_MIN_PX", "48")))
-    # 检测置信度低于该值的人脸判为“不够清晰”，不参与比对（原来硬编码 0.5）
-    face_det_threshold: float = Field(
-        default_factory=lambda: float(os.getenv("CAMWATCH_FACE_DET_THRESHOLD", "0.5"))
-    )
-    # P3：人脸不确定带与跨帧投票。现场实测本人远景 sim=0.13~0.30、阈值 0.45，
-    # 单帧一次判定直接把本人当陌生人。低于阈值但差距在 UNKNOWN_BAND 内视为
-    # "不确定"，需要连续 VOTE_FRAMES 帧都明确低于 (阈值 - 不确定带) 才确认陌生人。
-    # 默认 0.24（2026-12-16 现场标定）：确认线 0.21，把 sim=0.24 纳入 [0.21,0.45)
-    # 不确定带。两条路线分层：face_authoritative=True 时不确定带不告警也不调 VLM，
-    # 靠多帧投票 + 补库/机位在人脸侧治理；False 时不确定带才交 VLM 参考照仲裁，
-    # 且仲裁未命中会进入冷却，避免同一张脸反复占用全局 VLM 单并发队列。
-    # 本人远景 sim(0.13~0.30) 与真陌生人 sim(0.18~0.30) 区间重叠，band 是折中，
-    # 再大会漏判真陌生人；治本靠补库多角度照片/改善机位让脸更大。
-    face_unknown_band: float = Field(
-        default_factory=lambda: float(os.getenv("CAMWATCH_FACE_UNKNOWN_BAND", "0.24"))
-    )
-    face_vote_frames: int = Field(
-        default_factory=lambda: int(os.getenv("CAMWATCH_FACE_VOTE_FRAMES", "2"))
-    )  # 1=关闭投票（旧行为）
-    face_vote_window_s: float = Field(
-        default_factory=lambda: float(os.getenv("CAMWATCH_FACE_VOTE_WINDOW_S", "8.0"))
-    )
-    # 是否允许人脸门控脱离通用 YOLO person 框独立运行（P3）：人远/背对/倒地导致
-    # YOLO 漏检 person 时，仍可在全图直接检出人脸。代价是画面无人时也会每
-    # idle_interval_s 跑一次全图 insightface 检测。设 0 可省掉这部分 CPU，
-    # 但会恢复"YOLO 漏检 person → 陌生人规则完全失效"的旧风险。
-    face_independent: bool = Field(
-        default_factory=lambda: os.getenv("CAMWATCH_FACE_INDEPENDENT", "1") == "1"
-    )
-    # 画面无人（YOLO 未检出 person 且人脸检测 0 张脸）时是否打印提示日志。
-    # 默认 0=静默：这类日志每巡检点一条，会把 camwatch.log 刷满且与事实不符
-    # （旧文案还写成"识别到人"）。设 1 可临时打开用于排查人脸检测为何不出脸。
-    face_no_face_log: bool = Field(
-        default_factory=lambda: os.getenv("CAMWATCH_FACE_NO_FACE_LOG", "0") == "1"
-    )
-
-    # VLM (OpenAI 兼容)
-    # 调试开关：默认不跳过 VLM；设为 0 时保留采样和 P1 门控，仅跳过 VLM 与事件判定。
-    vlm_enabled: bool = Field(default_factory=lambda: os.getenv("CAMWATCH_VLM_ENABLED", "1") == "1")
-    vlm_base_url: str = Field(
-        default_factory=lambda: os.getenv("CAMWATCH_VLM_BASE_URL", "http://127.0.0.1:11434/v1")
-    )
-    vlm_api_key: str = Field(default_factory=lambda: os.getenv("CAMWATCH_VLM_API_KEY", "ollama"))
-    vlm_model: str = Field(default_factory=lambda: os.getenv("CAMWATCH_VLM_MODEL", "qwen2.5vl:7b"))
-    # 7B 多图 VLM 实测单图 10~50s、6 图可达 85s，60s 会把正常请求判成失败
-    vlm_timeout_s: float = Field(default_factory=lambda: float(os.getenv("CAMWATCH_VLM_TIMEOUT", "180")))
-    # VLM 请求失败后的短重试间隔（不进入规则的长冷却，避免静默漏报）
-    vlm_error_retry_s: float = Field(
-        default_factory=lambda: float(os.getenv("CAMWATCH_VLM_ERROR_RETRY_S", "2.0"))
-    )
-    # 错误分类重试（块①）：只对瞬态错误（429/5xx/网络）有限重试，确定性错误（4xx/
-    # 缺依赖/JSON）直接判失败。重试对同一帧窗口重新提交，不重走门控、不重发候选。
-    vlm_error_classify: bool = Field(
-        default_factory=lambda: os.getenv("CAMWATCH_VLM_ERROR_CLASSIFY", "1") == "1"
-    )
-    vlm_max_retries: int = Field(
-        default_factory=lambda: int(os.getenv("CAMWATCH_VLM_MAX_RETRIES", "2"))
-    )  # 瞬态错误最多重试次数（不含首次）
-
-    # C3 全局 VLM 队列（P1 起默认开启）：
-    # 所有 worker 共享一个调度器，按 severity 优先级排队，并发上限对齐 Ollama。
-    # 不开时并发压在 Ollama 内部排队，客户端完全不可见、无上限、无超时。
-    vlm_global_queue_enabled: bool = Field(
-        default_factory=lambda: os.getenv("CAMWATCH_VLM_GLOBAL_QUEUE", "1") == "1"
-    )
-    vlm_max_concurrency: int = Field(
-        default_factory=lambda: int(os.getenv("CAMWATCH_VLM_MAX_CONCURRENCY", "1"))
-    )  # 全局在途 VLM 请求上限；1=对齐 Ollama 默认串行
-    vlm_queue_max: int = Field(
-        default_factory=lambda: int(os.getenv("CAMWATCH_VLM_QUEUE_MAX", "8"))
-    )  # 等待位容量，满时按优先级挤占/丢弃
-    # P1：排队等待超时（秒）。0=不限。避免 queue_max × 单次 VLM 耗时的不可见挂起。
-    vlm_queue_wait_timeout_s: float = Field(
-        default_factory=lambda: float(os.getenv("CAMWATCH_VLM_QUEUE_WAIT_TIMEOUT", "240"))
-    )
-    # 连续 N 次采样队列深度上升即判"积压且越来越多"，写进 stats / /api/status / 前端
-    vlm_backlog_streak: int = Field(
-        default_factory=lambda: int(os.getenv("CAMWATCH_VLM_BACKLOG_STREAK", "4"))
-    )
-    # Ollama OpenAI 兼容层按每张图固定约 1050 tokens 估算（与图片分辨率无关），
-    # 8 帧 ≈ 8400 tokens 超过默认 8192 上下文会直接 400。客户端据此裁帧，避免请求必失败。
-    vlm_context_tokens: int = Field(
-        default_factory=lambda: int(os.getenv("CAMWATCH_VLM_CONTEXT_TOKENS", "8192"))
-    )
-    vlm_tokens_per_image: int = Field(
-        default_factory=lambda: int(os.getenv("CAMWATCH_VLM_TOKENS_PER_IMAGE", "1100"))
-    )
-    # 指令/输出示例/帧标签的保守 token 预算（中文约 1 token/字）。运行期还会按
-    # 实际 prompt 长度动态取 max（见 VlmClient.frame_limit），长 prompt 自动少送一帧，
-    # 不再让 7×1100+400=8100 贴着 8192 上限被 400 拒掉。
-    vlm_prompt_tokens: int = Field(
-        default_factory=lambda: int(os.getenv("CAMWATCH_VLM_PROMPT_TOKENS", "800"))
-    )
-    # 未命中退避（秒）：OBJECT 规则 VLM 判未命中后短暂冷却，压住"人持续躺地 /
-    # 宠物常驻 / YOLO 误检"造成的周期性重复调用。0=关闭（旧行为，立即回巡检）。
-    # 人脸不确定带仲裁未命中不受此值限制（至少按规则 cooldown_s 退避）。
-    vlm_miss_backoff_s: float = Field(
-        default_factory=lambda: float(os.getenv("CAMWATCH_VLM_MISS_BACKOFF_S", "0"))
-    )
-
-    # 冷却持久化开关：默认关闭。无论开关，命中冷却都会写入 SQLite（记录完整）；
-    # 本开关只决定"启动时是否使用库里的冷却记录"，不影响写入。
-    #   0（默认）：worker 重建（配置热更新）时按 rule_id 内存迁移冷却；进程重启不使用库记录。
-    #   1：进程重启后从库恢复未到期冷却，避免刷屏重复告警。
-    # 故先以 0 记录、后改 1 重启，之前的冷却也能被恢复使用。
-    cooldown_persist: bool = Field(
-        default_factory=lambda: os.getenv("CAMWATCH_COOLDOWN_PERSIST", "0") == "1"
-    )
-
-    # schedule 规则（窗户/漏水）无变化门控：长周期定时快照在画面完全静止时
-    # 仍会每 idle_interval_s 调一次 VLM，属于纯空跑。只对长间隔规则生效，
-    # 短间隔快照（< SCHEDULE_GATE_MIN_INTERVAL_S）保持原语义。
-    schedule_change_threshold: float = Field(
-        default_factory=lambda: float(os.getenv("CAMWATCH_SCHEDULE_CHANGE_THRESHOLD", "0.01"))
-    )  # 缩略灰度帧差占比低于此值视为无变化；0=关闭门控
-    schedule_gate_min_interval_s: float = Field(
-        default_factory=lambda: float(os.getenv("CAMWATCH_SCHEDULE_GATE_MIN_INTERVAL_S", "60"))
-    )
-    schedule_max_interval_s: float = Field(
-        default_factory=lambda: float(os.getenv("CAMWATCH_SCHEDULE_MAX_INTERVAL_S", "600"))
-    )  # 即使画面一直不变，也最多隔这么久强制复核一次（防渐变漏水被长期漏掉）
-
-    # 采样与帧处理
-    frame_width: int = Field(default_factory=lambda: int(os.getenv("CAMWATCH_FRAME_WIDTH", "640")))
-    jpeg_quality: int = Field(default_factory=lambda: int(os.getenv("CAMWATCH_JPEG_QUALITY", "80")))
-    ring_max_frames: int = Field(default_factory=lambda: int(os.getenv("CAMWATCH_RING_MAX_FRAMES", "300")))
-    # P5：全部规则都在 VLM 时，主循环仍按此间隔低频把最新帧放进 ring（不跑 YOLO、
-    # 不计入 samples_total），保证 VLM 结束后时序窗口连续、不会留下时间空洞。
-    vlm_keepalive_interval_s: float = Field(
-        default_factory=lambda: float(os.getenv("CAMWATCH_VLM_KEEPALIVE_INTERVAL", "1.0"))
-    )
-
-    # P1-3 预触发小图缓存：巡检期(默认 5s/帧)太稀，触发瞬间触发前缓冲往往只有一帧。
-    # 后台以 prefetch_fps 持续抓小图进独立环形缓冲，触发时用它拼出"触发前"的连续画面。
-    # 只对用了 pre_buffer 的 object 规则有意义；关掉后行为完全退回 P1-2。
-    prefetch_enabled: bool = Field(
-        default_factory=lambda: os.getenv("CAMWATCH_PREFETCH_ENABLED", "1") == "1"
-    )
-    prefetch_fps: float = Field(default_factory=lambda: float(os.getenv("CAMWATCH_PREFETCH_FPS", "4.0")))
-    prefetch_width: int = Field(default_factory=lambda: int(os.getenv("CAMWATCH_PREFETCH_WIDTH", "320")))
-
-    # C1 分级触发：取帧线程用缩略帧帧差产生廉价运动信号，驱动 motion 模式规则的按需评估。
-    # 默认开启；只有存在 trigger_mode=motion 的规则时才真正计算帧差（零多余开销）。
-    motion_enabled: bool = Field(
-        default_factory=lambda: os.getenv("CAMWATCH_MOTION_ENABLED", "1") == "1"
-    )
-    motion_fps: float = Field(
-        default_factory=lambda: float(os.getenv("CAMWATCH_MOTION_FPS", "4.0"))
-    )  # 帧差检测节拍（复用预取缩略帧，不新增取帧）
-    motion_diff_width: int = Field(
-        default_factory=lambda: int(os.getenv("CAMWATCH_MOTION_DIFF_WIDTH", "160"))
-    )  # 帧差用缩略图宽度，越小越省 CPU
-
-    # 流缓冲延迟：摄像头链路延迟/抖动较大时，先把帧在内存缓冲几秒再送识别，
-    # 事件识别相应晚几秒（可接受），换取更稳的取帧与更完整的时序窗口。0 = 关闭。
-    stream_buffer_s: float = Field(
-        default_factory=lambda: float(os.getenv("CAMWATCH_STREAM_BUFFER_S", "0"))
-    )
-
-    # 长跑稳定性：RTSP 拉流跑几分钟后解码器会累积错误（灰块/卡帧），且不抛异常。
-    # 这里控制"什么时候判定连接已坏并重建"，0 = 关闭对应检测。
-    # 注意：连接寿命（主动周期重建）已下沉到每路摄像头的 Camera.stream_max_age_s，
-    # 管理页可逐路修改；本项仅作为"摄像头对象缺该字段时的兜底默认值"（兼容老数据/假对象），
-    # 正常路径下不再起决定作用。要关掉某路的周期重建，请改该摄像头字段而非这里。
-    stream_max_age_s: float = Field(
-        default_factory=lambda: float(os.getenv("CAMWATCH_STREAM_MAX_AGE_S", "180"))
-    )
-    stream_max_consecutive_failures: int = Field(
-        default_factory=lambda: int(os.getenv("CAMWATCH_STREAM_MAX_FAILURES", "3"))
-    )
-    stream_failure_burst: int = Field(
-        default_factory=lambda: int(os.getenv("CAMWATCH_STREAM_FAILURE_BURST", "5"))
-    )
-    stream_failure_window_s: float = Field(
-        default_factory=lambda: float(os.getenv("CAMWATCH_STREAM_FAILURE_WINDOW_S", "60"))
-    )
-    stream_frozen_timeout_s: float = Field(
-        default_factory=lambda: float(os.getenv("CAMWATCH_STREAM_FROZEN_S", "90"))
-    )
-
-    # P1-4 ROI 裁剪：远距离下人框很小，姿态关键点会抖。先把人框外扩裁出 ROI 再检测，
-    # 检测坐标映射回原帧后仍按原帧尺寸评分（hip_rel 不能用 ROI 高度算）。
-    # 只用于姿态/人脸识别，送 VLM 的仍是全幅窗口（保留环境上下文）。
-    roi_enabled: bool = Field(default_factory=lambda: os.getenv("CAMWATCH_ROI_ENABLED", "1") == "1")
-    roi_pad: float = Field(default_factory=lambda: float(os.getenv("CAMWATCH_ROI_PAD", "1.2")))
-    roi_min_gain_ratio: float = Field(
-        default_factory=lambda: float(os.getenv("CAMWATCH_ROI_MIN_GAIN", "0.5"))
-    )
-    # ROI 放大目标边长/最大倍数（原来 face 里硬编码 min_side=256、max_scale=4.0）
-    roi_min_side: int = Field(default_factory=lambda: int(os.getenv("CAMWATCH_ROI_MIN_SIDE", "256")))
-    roi_max_scale: float = Field(default_factory=lambda: float(os.getenv("CAMWATCH_ROI_MAX_SCALE", "4.0")))
-    # 增强放大：远景小脸在 ROI 内二次放大，让脸的像素更容易过 min_face_px。
-    # 默认开启；关掉即回退到原来的单次 ROI 放大行为。
-    roi_face_boost: bool = Field(
-        default_factory=lambda: os.getenv("CAMWATCH_ROI_FACE_BOOST", "1") == "1"
-    )
-    roi_face_boost_min_side: int = Field(
-        default_factory=lambda: int(os.getenv("CAMWATCH_ROI_FACE_BOOST_MIN_SIDE", "192"))
-    )
-    roi_face_boost_max_scale: float = Field(
-        default_factory=lambda: float(os.getenv("CAMWATCH_ROI_FACE_BOOST_MAX_SCALE", "6.0"))
-    )
-    # 二次放大前，脸框短边小于该像素才值得再放大（避免对清晰大脸做无意义重采样）
-    roi_face_boost_trigger_px: int = Field(
-        default_factory=lambda: int(os.getenv("CAMWATCH_ROI_FACE_BOOST_TRIGGER_PX", "96"))
-    )
-
-    # MQTT 通知（P2：把落库事件发布到 emqx 等 broker，可选）
-    mqtt_enabled: bool = Field(
-        default_factory=lambda: os.getenv("CAMWATCH_MQTT_ENABLED", "0") == "1"
-    )
-    mqtt_host: str = Field(default_factory=lambda: os.getenv("CAMWATCH_MQTT_HOST", "127.0.0.1"))
-    mqtt_port: int = Field(default_factory=lambda: int(os.getenv("CAMWATCH_MQTT_PORT", "1883")))
-    mqtt_username: str = Field(default_factory=lambda: os.getenv("CAMWATCH_MQTT_USERNAME", ""))
-    mqtt_password: str = Field(default_factory=lambda: os.getenv("CAMWATCH_MQTT_PASSWORD", ""))
-    mqtt_topic_prefix: str = Field(
-        default_factory=lambda: os.getenv("CAMWATCH_MQTT_TOPIC_PREFIX", "camwatch/incident")
-    )
-    mqtt_qos: int = Field(default_factory=lambda: int(os.getenv("CAMWATCH_MQTT_QOS", "1")))
-
-    # 服务
-    # D11：默认只监听本机，避免家人库/证据图/RTSP 地址直接暴露到局域网；
-    # 需要局域网访问时显式设置 CAMWATCH_HOST 并配置 CAMWATCH_API_TOKEN。
-    host: str = Field(default_factory=lambda: os.getenv("CAMWATCH_HOST", "127.0.0.1"))
-    # 非空时启用令牌鉴权：所有 /api 与 API 文档都要带 Authorization: Bearer <token>
-    api_token: str = Field(default_factory=lambda: os.getenv("CAMWATCH_API_TOKEN", ""))
-    port: int = Field(default_factory=lambda: int(os.getenv("CAMWATCH_PORT", "8080")))
-    auto_start: bool = Field(default_factory=lambda: os.getenv("CAMWATCH_AUTO_START", "1") == "1")
-    log_level: str = Field(default_factory=lambda: os.getenv("CAMWATCH_LOG_LEVEL", "INFO"))
-    # 日志文件：非空时除终端外也写入该文件；留空则只打印到终端。
-    # 默认 data/camwatch.log，可用 CAMWATCH_LOG_FILE 覆盖（相对路径基于工作目录）。
-    log_file: str = Field(default_factory=lambda: os.getenv("CAMWATCH_LOG_FILE", "data/camwatch.log"))
+class Settings(
+    CoreSettings,
+    MediaSettings,
+    VisionSettings,
+    VlmSettings,
+    PipelineSettings,
+    NotifySettings,
+    ServiceSettings,
+):
+    """聚合全部配置域；字段定义见 config_parts/ 对应 mixin。"""
 
     def model_post_init(self, __context: Any) -> None:
         """Settings 一构造就固化全局时区，避免 only-load 路径遗漏（测试直接实例化也要生效）。"""
@@ -326,7 +51,7 @@ class Settings(BaseModel):
         _load_dotenv(env_path)
         s = cls()
         # 确保数据目录存在
-        dirs = [os.path.dirname(s.db_path), s.evidence_dir, s.face_dir]
+        dirs = [os.path.dirname(s.db_path), s.evidence_dir, s.face_dir, s.clips_dir]
         if s.log_file:
             dirs.append(os.path.dirname(s.log_file))
         for d in dirs:

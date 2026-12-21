@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # 把本地视频推流到 mediamtx，供 camwatch 拉流测试（无真实摄像头时的替代方案）。
+# 本脚本可独立运行，不依赖 start_all.sh 是否启用 --push / --loop（默认只播一遍，--loop 循环）。
 #
 # 用法：
 #   ./scripts/push_to_mediamtx.sh                          # 默认：推一遍 fall_mix_input.mp4 -> cam_front_door
@@ -20,7 +21,13 @@
 set -euo pipefail
 
 APP_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-VIDEO_DIR="/Users/chunliu/work/github/video"
+# 视频目录：CAMWATCH_VIDEO_DIR（环境变量/.env）优先，默认 app/data/test_videos
+if [ -z "${CAMWATCH_VIDEO_DIR:-}" ] && [ -f "$APP_DIR/.env" ]; then
+  _vdir="$(grep -E '^CAMWATCH_VIDEO_DIR=' "$APP_DIR/.env" | tail -1 | cut -d= -f2- || true)"
+  _vdir="${_vdir%\"}"; _vdir="${_vdir#\"}"; _vdir="${_vdir%\'}"; _vdir="${_vdir#\'}"
+  [ -n "$_vdir" ] && CAMWATCH_VIDEO_DIR="$_vdir"
+fi
+VIDEO_DIR="${CAMWATCH_VIDEO_DIR:-$APP_DIR/data/test_videos}"
 # 参数 1 支持纯文件名（自动在 VIDEO_DIR 下查找）或含 / 的路径（原样使用）
 resolve_video() {
   case "$1" in
@@ -46,7 +53,7 @@ for arg in "$@"; do
     --no-loop) LOOP=0 ;;
     --loop)    LOOP=1 ;;
     -h|--help)
-      sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,/^set -euo/p' "$0" | sed 's/^# \{0,1\}//' | sed '$d'
       exit 0 ;;
     -*) echo "未知参数: $arg（可用：--loop / --no-loop）" >&2; exit 2 ;;
     *)

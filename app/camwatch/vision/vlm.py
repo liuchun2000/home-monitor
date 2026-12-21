@@ -81,6 +81,69 @@ _KEY_ALIASES: dict[str, tuple[str, ...]] = {
 }
 
 
+# 上下文超限的 400 正文（llama.cpp / Ollama 纯文本格式）：
+#   "request (12605 tokens) exceeds the available context size (8192 tokens)"
+# 仅用于识别文案；不再从正文抽 token 数字——TokenHub/vLLM 等网关的错误体不带数字。
+_CONTEXT_OVERFLOW_RE = re.compile(
+    r"request\s*\(\d+\s*tokens?\)\s*exceeds the available context size\s*\(\d+\s*tokens?\)",
+    re.I,
+)
+
+# OpenAI 兼容网关常见"输入 token 超限"错误码。TokenHub: 400003（输入 Token 数超出限制）。
+_CONTEXT_OVERFLOW_CODES = {"400003", "context_length_exceeded", "context_length"}
+# 超限语义关键词：需同时出现 context/上下文/token 与下列之一，避免把
+# "context cancelled" 之类无关错误误判成可自愈的超限。
+_OVERFLOW_HINTS = (
+    "exceed", "too long", "maximum", "max length", "max context", "limit",
+    "overflow", "truncat", "超出", "超过", "过长", "上限", "限制",
+)
+
+
+def _looks_like_context_overflow(text: str) -> bool:
+    """文本里是否有明确的"上下文 / 输入 token 超限"语义。"""
+    if not text:
+        return False
+    if _CONTEXT_OVERFLOW_RE.search(text):
+        return True
+    low = text.lower()
+    if not ("context" in low or "上下文" in text or "token" in low):
+        return False
+    return any(hint in low or hint in text for hint in _OVERFLOW_HINTS)
+
+
+def is_context_overflow(body: str) -> bool:
+    """判断服务端 400 错误体是否为"上下文 / 输入 token 超限"。
+
+    覆盖三类网关，且不依赖错误体里带 token 数字：
+      1. TokenHub / OpenAI 兼容 JSON：error.code=400003 或 message 含超限语义；
+      2. vLLM / 通用网关 JSON：message "maximum context length ..."；
+      3. llama.cpp / Ollama 纯文本：request (N tokens) exceeds ... (M tokens)。
+    """
+    text = (body or "").strip()
+    if not text:
+        return False
+    data: Any = None
+    try:
+        data = json.loads(text)
+    except (ValueError, TypeError):
+        pass
+    if isinstance(data, dict):
+        err = data.get("error")
+        codes: list[str] = []
+        if isinstance(err, dict):
+            codes.append(str(err.get("code", "")))
+        codes.append(str(data.get("code", "")))
+        if any(c.strip().lower() in _CONTEXT_OVERFLOW_CODES for c in codes):
+            return True
+        if isinstance(err, dict):
+            msg = " ".join(str(err.get(k, "")) for k in ("message", "message_zh", "msg"))
+            if _looks_like_context_overflow(msg):
+                return True
+        if _looks_like_context_overflow(str(data.get("message", ""))):
+            return True
+    return _looks_like_context_overflow(text)
+
+
 def _alias_keys(key: str) -> set[str]:
     """为一个规范字段名生成可接受的别名集合（含自定义 verdict_key 的宽松形式）。"""
     low = (key or "").strip().lower()
@@ -463,43 +526,70 @@ class VlmClient:
         context_tokens: int = 8192,
         tokens_per_image: int = 1100,
         prompt_tokens: int = 800,
+        output_reserve_tokens: int = 512,
+        context_overflow_retries: int = 1,
+        response_format: bool = False,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.model = model
         self.timeout_s = timeout_s
         self.jpeg_quality = jpeg_quality
-        # 上下文预算：Ollama 对每张图按固定 token 估算，超了直接 400
+        # 上下文预算（模型配置参数，见 config.py 的 CAMWATCH_VLM_*）：
+        # context_tokens 为模型上下文窗口，output_reserve_tokens 给模型输出预留，
+        # 输入预算 = context - output_reserve；超了服务端直接 400。
         self.context_tokens = context_tokens
         self.tokens_per_image = max(1, tokens_per_image)
         self.prompt_tokens = max(0, prompt_tokens)
+        self.output_reserve_tokens = max(0, int(output_reserve_tokens))
+        # 自适应参数只影响"本次请求怎么重试"，不写回 context/tokens 预算：
+        # VlmClient 是全局单例，改预算会让一次超限污染所有摄像头的后续请求。
+        self.context_overflow_retries = max(0, int(context_overflow_retries))
+        self.response_format = bool(response_format)
         self._client: Any = None
+
+    @property
+    def input_budget_tokens(self) -> int:
+        """请求输入 token 预算 = 模型上下文窗口 − 输出预留（至少留 256）。"""
+        return max(256, self.context_tokens - self.output_reserve_tokens)
 
     @property
     def max_frames(self) -> int:
         """按配置的静态 prompt 预算能送的最大帧数（至少 1 帧）。"""
-        return max(1, (self.context_tokens - self.prompt_tokens) // self.tokens_per_image)
+        return max(1, (self.input_budget_tokens - self.prompt_tokens) // self.tokens_per_image)
+
+    def _overflow_retry_frames(self, body: str, current: int) -> int:
+        """上下文超限（400）时给出重试帧数：当前实际帧数减半，最低 1 帧。
+
+        返回 0 表示"本次错误不是上下文超限，或已减到 1 帧无可再减"，调用方应直接
+        失败。纯判断 + 计算，不改实例级预算（context_tokens / tokens_per_image），
+        避免一个摄像头的超限污染所有 worker 共享的客户端。
+        """
+        if current <= 1 or not is_context_overflow(body):
+            return 0
+        return max(1, current // 2)
 
     def _prompt_budget_tokens(self, prompt: str) -> int:
         """本次请求的 prompt token 预算：配置下限与实际内容估算取大者。
 
         客户端还要拼格式指令、扁平输出示例、每张图的 [帧 n/N] 标签，中文约
         1 token/字。按 0.8 系数保守估算文本长度，另计固定开销，避免长 prompt
-        （不确定带注入的比对指令 + 参考照说明）把帧预算顶到 8192 边界而返回 400。
+        （不确定带注入的比对指令 + 参考照说明）把帧预算顶到边界而返回 400。
         """
         fixed_overhead = 400
         estimated = math.ceil((len(prompt or "") + fixed_overhead) * 0.8)
         return max(self.prompt_tokens, estimated)
 
     def frame_limit(self, prompt: str = "", references: int = 0) -> int:
-        """本次实际可送的监控帧数（已扣除参考照占用的图片预算）。
+        """本次实际可送的监控帧数（已扣除参考照占用的图片预算与输出预留）。
 
         sampler 用它在提交前主动抽帧，VlmClient 内部再用同一结果兜底一次，
         避免"选 8 帧再被裁成 7 帧"每次刷 WARNING、且真实 token 超估算时 400。
         """
         budget = max(
             1,
-            (self.context_tokens - self._prompt_budget_tokens(prompt)) // self.tokens_per_image,
+            (self.input_budget_tokens - self._prompt_budget_tokens(prompt))
+            // self.tokens_per_image,
         )
         return max(1, budget - max(0, int(references)))
 
@@ -556,47 +646,70 @@ class VlmClient:
             )
         status_code: int | None = None
         try:
-            header = (
-                f"{prompt}\n\n"
-                "只输出一个 JSON 对象，不要任何解释文字。字段名用英文，"
-                f"必须包含 {verdict_key} 和 {confidence_key}。\n"
-                "每个字段直接给出【值本身】（true/false、数字或文字字符串），"
-                "不要写成 {\"type\":..., \"value\":...} 这种带类型包装的结构，"
-                "也不要回显字段的定义/说明。\n"
-                f"输出示例（仅示意结构，值按你的判断填写）：{_flat_example(schema, verdict_key, verdict_value, confidence_key)}"
-            )
-            if refs:
-                header += f"\n\n以下为家人库参考照片（共 {len(refs)} 张，用于与监控帧中的人脸比对）："
-            content: list[dict[str, Any]] = [{"type": "text", "text": header}]
-            for idx, ref in enumerate(refs, 1):
-                content.append({"type": "text", "text": f"[家人参考照 {idx}/{len(refs)}]"})
-                content.append(
-                    {
-                        "type": "image_url",
-                        "image_url": {"url": f"data:image/jpeg;base64,{self._encode(ref)}"},
-                    }
+            for attempt in range(self.context_overflow_retries + 1):
+                header = (
+                    f"{prompt}\n\n"
+                    "只输出一个 JSON 对象，不要任何解释文字。字段名用英文，"
+                    f"必须包含 {verdict_key} 和 {confidence_key}。\n"
+                    "每个字段直接给出【值本身】（true/false、数字或文字字符串），"
+                    "不要写成 {\"type\":..., \"value\":...} 这种带类型包装的结构，"
+                    "也不要回显字段的定义/说明。\n"
+                    f"输出示例（仅示意结构，值按你的判断填写）：{_flat_example(schema, verdict_key, verdict_value, confidence_key)}"
                 )
-            content.append(
-                {"type": "text", "text": f"以下为按时间顺序排列的连续帧（共 {len(used)} 帧）："}
-            )
-            for idx, frame in enumerate(used, 1):
-                content.append({"type": "text", "text": f"[帧 {idx}/{len(used)}]"})
+                if refs:
+                    header += f"\n\n以下为家人库参考照片（共 {len(refs)} 张，用于与监控帧中的人脸比对）："
+                content: list[dict[str, Any]] = [{"type": "text", "text": header}]
+                for idx, ref in enumerate(refs, 1):
+                    content.append({"type": "text", "text": f"[家人参考照 {idx}/{len(refs)}]"})
+                    content.append(
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"data:image/jpeg;base64,{self._encode(ref)}"},
+                        }
+                    )
                 content.append(
-                    {
-                        "type": "image_url",
-                        "image_url": {"url": f"data:image/jpeg;base64,{self._encode(frame)}"},
-                    }
+                    {"type": "text", "text": f"以下为按时间顺序排列的连续帧（共 {len(used)} 帧）："}
                 )
+                for idx, frame in enumerate(used, 1):
+                    content.append({"type": "text", "text": f"[帧 {idx}/{len(used)}]"})
+                    content.append(
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"data:image/jpeg;base64,{self._encode(frame)}"},
+                        }
+                    )
 
-            payload = {
-                "model": self.model,
-                "messages": [{"role": "user", "content": content}],
-                "temperature": temperature,
-                "response_format": {"type": "json_object"},
-            }
-            resp = self._http().post("/chat/completions", json=payload)
-            status_code = resp.status_code
-            if resp.status_code >= 400:
+                payload = {
+                    "model": self.model,
+                    "messages": [{"role": "user", "content": content}],
+                    "temperature": temperature,
+                }
+                # 默认不发送 response_format：TokenHub 等网关回 400006 不支持该参数；
+                # 解析侧已有宽松 JSON + 字段别名 + Schema 校验兜底，不依赖强制 JSON 模式。
+                if self.response_format:
+                    payload["response_format"] = {"type": "json_object"}
+                resp = self._http().post("/chat/completions", json=payload)
+                status_code = resp.status_code
+                if resp.status_code < 400:
+                    break
+                # 上下文超限：帧数减半重试，不读服务端 token 数字、不改实例预算。
+                # 各网关 400 文案不同（Ollama 纯文本 / TokenHub 400003 / vLLM），
+                # 统一按错误码/文案识别；减到 1 帧仍超限则判失败。
+                next_n = (
+                    self._overflow_retry_frames(resp.text, len(used))
+                    if attempt < self.context_overflow_retries else 0
+                )
+                if next_n:
+                    old_n = len(used)
+                    used = _trim_frames(frames, next_n)
+                    dropped = max(0, len(frames) - len(used))
+                    logger.warning(
+                        "VLM 上下文超限（HTTP %d）：帧数减半重试 %d -> %d 帧"
+                        "（第 %d/%d 次自适应，参考照 %d 张）",
+                        resp.status_code, old_n, len(used),
+                        attempt + 1, self.context_overflow_retries, len(refs),
+                    )
+                    continue
                 # 把服务端错误正文带出来（如 "exceeds the available context size"），
                 # 否则 raise_for_status 只剩 "400 Bad Request"，无法定位原因。
                 raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:300]}")

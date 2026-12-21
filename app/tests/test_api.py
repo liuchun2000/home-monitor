@@ -33,6 +33,7 @@ def main() -> None:
         db_path=str(tmp / "api.db"),
         evidence_dir=str(tmp / "ev"),
         face_dir=str(tmp / "faces"),
+        clips_dir=str(tmp / "clips"),
         auto_start=True,
         # 显式关闭流缓冲：测试进程 import api.main 时会把本地 .env 灌进环境变量，
         # 不能让本机配置的缓冲秒数拖慢/影响端到端等待时间（缓冲行为由 test_stream_health 覆盖）。
@@ -49,8 +50,19 @@ def main() -> None:
     # --- 页面与健康检查
     r = client.get("/")
     assert r.status_code == 200 and "camwatch" in r.text, "管理页面应可打开"
-    assert "cameraModal" in r.text and "function editCam" in r.text, "摄像头编辑弹窗与脚本应随页面提供"
-    assert "tickCooldowns" in r.text and "reset-cooldown" in r.text, "冷却倒计时与重置入口应随页面提供"
+    # 阶段1/4：JS 从单页拆到 /static/app.js（ES module 入口），再拆到 /static/modules/*.js。
+    # 断言语义不变（脚本随页面提供），这里按模块分别验关键函数。
+    assert r.status_code == 200 and 'src="/static/app.js' in r.text, "首页应引用 app.js"
+    assert 'type="module"' in r.text, "app.js 应以 ES module 方式加载"
+    entry_js = client.get("/static/app.js").text
+    cameras_js = client.get("/static/modules/cameras.js").text
+    incidents_js = client.get("/static/modules/incidents.js").text
+    status_js = client.get("/static/modules/status.js").text
+    assert "cameraModal" in r.text and "function editCam" in cameras_js, "摄像头编辑弹窗与脚本应随页面提供"
+    assert "tickCooldowns" in status_js and "reset-cooldown" in status_js, "冷却倒计时与重置入口应随页面提供"
+    assert "api('/api/status')" in cameras_js and "resetCooldown" in cameras_js and "data-cooldown-until" in cameras_js, "冷却倒计时与重置应挂在摄像头列表的绑定规则上"
+    assert "/api/status" not in incidents_js and "resetCooldown" not in incidents_js and "cooldown-countdown" not in incidents_js, "事件记录页不应再展示或操作冷却"
+    assert entry_js.lstrip().startswith("/*") and "./modules/core.js" in entry_js, "入口应装配 ES modules"
     h = client.get("/api/health").json()
     assert h["stub"] is True, "应为演示模式"
     assert h["pose"] and h["face"], "演示模式应注入姿态与人脸 stub"
@@ -73,7 +85,7 @@ def main() -> None:
         },
     ).json()
     assert cam["pull_url"].endswith("cam_front_door"), "mediamtx 应自动拼出拉流地址"
-    assert cam["stream_max_age_s"] == 180, "新建摄像头连接寿命应默认 180s（老摄像头行为不变）"
+    assert cam["stream_max_age_s"] == 0, "新建摄像头连接寿命应默认 0（关闭周期重建）"
 
     # 参数覆盖生效：摄像头级把巡检周期压到 0.1s
     st = client.get("/api/status").json()
@@ -96,6 +108,15 @@ def main() -> None:
     assert first["incident_type"] == "fall", f"应为摔倒事件，实际 {first['incident_type']}"
     assert first["evidence"].get("gates", {}).get("pose"), "事件证据应包含姿态判断"
 
+    # --- 实时监控快照：复用运行中管道的帧源，返回 JPEG，不额外拉流
+    snap = client.get(f"/api/cameras/{cam['id']}/snapshot")
+    assert snap.status_code == 200, f"实时监控应能出帧: {snap.status_code} {snap.text[:200]}"
+    assert snap.headers["content-type"].startswith("image/jpeg"), "快照应为 JPEG"
+    assert snap.content[:2] == b"\xff\xd8", "快照内容应是合法 JPEG（SOI 头）"
+    assert "no-store" in snap.headers.get("cache-control", ""), "快照不应被浏览器缓存"
+    assert client.get("/api/cameras/no-such/snapshot").status_code == 404
+    passed.append("实时监控快照接口（运行中出帧 + 不存在报 404）")
+
     # --- 冷却倒计时字段 + 手动重置 API
     w = state.supervisor.workers.get(cam["id"])
     rt = w.runtimes["fall"]
@@ -112,6 +133,8 @@ def main() -> None:
     passed.append("冷却倒计时字段 + 手动重置 API")
 
     client.post(f"/api/cameras/{cam['id']}/stop")
+    # 停止后无实时画面：快照应明确 503，前端据此显示"等待画面"
+    assert client.get(f"/api/cameras/{cam['id']}/snapshot").status_code == 503
 
     # --- 摄像头全字段编辑（含事件规则绑定与参数覆盖）
     r = client.put(
@@ -278,6 +301,38 @@ def main() -> None:
     assert r.status_code == 400, "演示模式不允许改名"
     r = client.delete("/api/faces/person/爸爸")
     assert r.status_code == 400, "演示模式不允许删除家人"
+
+    # --- 综合监控看板：空初始 / 去重保序 / 上限 9 / 删除摄像头与幽灵条目清理
+    assert client.get("/api/dashboard").json() == [], "看板初始应为空"
+    db_cam_ids: list[str] = []
+    for i in range(10):
+        c = client.post("/api/cameras", json={
+            "space_id": space["id"], "name": f"看板{i}",
+            "source_type": "direct", "pull_url": f"rtsp://dash/{i}",
+            "enabled": False, "rules": [],   # 停用且无规则，不启动 worker
+        }).json()
+        db_cam_ids.append(c["id"])
+    # 不存在的摄像头 -> 400
+    assert client.put("/api/dashboard", json={"camera_ids": ["no-such"]}).status_code == 400, "看板应校验摄像头存在"
+    # 去重保序
+    r = client.put("/api/dashboard", json={"camera_ids": [db_cam_ids[0], db_cam_ids[1], db_cam_ids[0]]})
+    assert r.status_code == 200 and r.json() == [db_cam_ids[0], db_cam_ids[1]], "看板应去重保序"
+    assert client.get("/api/dashboard").json() == [db_cam_ids[0], db_cam_ids[1]]
+    # 超过 9 路 -> 400；正好 9 路 -> 200
+    assert client.put("/api/dashboard", json={"camera_ids": db_cam_ids[:10]}).status_code == 400, "看板最多 9 路"
+    r = client.put("/api/dashboard", json={"camera_ids": db_cam_ids[:9]})
+    assert r.status_code == 200 and len(r.json()) == 9, "9 路应放行"
+    # 删除看板上的摄像头 -> 自动从看板移除
+    assert client.delete(f"/api/cameras/{db_cam_ids[0]}").status_code == 200
+    assert db_cam_ids[0] not in client.get("/api/dashboard").json(), "删除摄像头应清理看板引用"
+    # GET 应剔除库里已不存在的幽灵 id 并回写
+    state.db.set_dashboard([db_cam_ids[1], "ghost-id"])
+    assert client.get("/api/dashboard").json() == [db_cam_ids[1]], "GET 应过滤幽灵 id"
+    # 清理本段创建的摄像头，保持后面 cameras==[] 的断言成立
+    for cid in db_cam_ids[1:]:
+        assert client.delete(f"/api/cameras/{cid}").status_code == 200
+    assert client.get("/api/dashboard").json() == [], "摄像头删完后看板应为空"
+    passed.append("综合监控看板：空初始/去重/上限9/删除与幽灵清理")
 
     # --- 更新与删除
     r = client.put(f"/api/rules/fall", json={"confidence_threshold": 0.75})

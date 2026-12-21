@@ -1,249 +1,119 @@
 # camwatch · 家庭监控应用
 
-带**空间管理 / 摄像头管理**的监控应用，核心是一条可动态调度的采样管道：
+> **完整总览、功能现状与部署运维请以 [`docs/OVERVIEW_AND_DEPLOY.md`](docs/OVERVIEW_AND_DEPLOY.md) 为准**（本文仅作入口与速查；旧 README 中与代码不符的内容已移除）。
+
+camwatch 是一个可自托管的家庭监控应用，按「空间 → 摄像头 → 事件规则」组织，核心是一条按业务事件动态调速的采样管道：
 
 ```
-OpenCV 周期取帧 ──> YOLO 检测关联物 ──命中──> 初筛(姿态/人脸) ──确认──> 加密采样 + 时序窗口 ──> VLM 判定 ──> 落库
-        ▲                  未命中                    │未确认                          ▲
-        └────── 巡检周期(默认 5s/帧) ──────┘          └────── 不叫 VLM，继续巡检 ──────┘
-                                                   触发周期(如 0.25s/帧)
+OpenCV 拉流取帧 → YOLO 关联物检测 → 确定性初筛（姿态 / 人脸） → 加密采样 + 时序窗口
+                                                       → VLM 多帧判定 → 事件落库
+                                                       → 证据图 / 事件片段 / 标注 / 评估 / MQTT 通知
 ```
 
-初筛是 P1 加的确定性一层：摔倒先由**姿态几何**确认"确实倒地了"，陌生人先由**人脸库比对**确认"确实不是家人"，
-确认之后才值得加密采样并调用 VLM。原理、参数与验证方法见 [P1 姿态与人脸增强](docs/P1_POSE_FACE.md)。
+- **平时低频巡检，命中后加密采样**：周期、窗口、送 VLM 帧数全部可在界面配置，保存即热更新。
+- **确定性初筛**：摔倒先用 `yolov8n-pose` 姿态几何确认倒地并持续确认；陌生人先与家人库人脸比对（需可选安装 insightface/onnxruntime），避免"有人就调 VLM"。
+- **本地优先**：VLM 走 OpenAI 兼容接口（推荐本地 Ollama `qwen2.5vl:7b`）；可启用预触发小图、ROI 裁剪、跨帧身份跟踪（默认关）、C1 运动触发、C2 候选先行（默认关）、C3 全局 VLM 队列（默认开）。
+- **事件闭环**：事件检索/分页/CSV 导出、人工标注与批量标注、证据图、事件片段录像（ffmpeg，默认开）、通知策略（静默时段/去重/摘要）与 MQTT 发布、评估与漏报汇总、系统健康告警接口。
+- **8 个管理页面**：运行状态、综合监控看板（最多 9 路）、空间管理、摄像头（含 ONVIF 发现与实时预览）、事件规则、事件记录、评估与漏报、家人库。
 
-## 为什么用 OpenCV 而不是 ffmpeg
+## 当前功能边界（速览）
 
-ffmpeg 的 `-vf fps=N` 是固定节奏，无法"先慢后快"。这里要的是**按业务事件动态改采样周期**：平时 5 秒取一帧省资源；一旦 YOLO 看到关联物（摔倒⇒必先有人），立刻切到 0.25 秒一帧，把接下来几秒的画面作为时序窗口送 VLM。周期、窗口长度、送 VLM 的帧数全部是界面上的可配置项，改完保存即生效，无需改代码。
+| 范围 | 状态 |
+|---|---|
+| 空间/摄像头/规则 CRUD、热更新、测试流、ONVIF 发现、实时预览（快照/HLS）、看板 | 已实现 |
+| 动态采样、预取小图、ROI、姿态初筛、人脸初筛、VLM 队列/重试/降级、故障重连 | 已实现（人脸/姿态/降级等按开关与依赖启用） |
+| 事件落库、证据图、片段录像、标注、检索/导出、评估与漏报、健康告警接口 | 已实现 |
+| MQTT 通知、静默/去重/摘要 | 已实现（默认关，需 broker） |
+| 跨帧身份跟踪 | 已实现（默认关，可逐路覆盖） |
+| 宠物丢失状态机、窗户/漏水专用 ROI 与传感器融合 | 未实现 / 部分实现（仅定时快照 + VLM + 静帧门控） |
+| 7×24 连续录像、多用户/角色/HTTPS/CSRF、凭据加密、人脸活体 | 未内置 / 未实现（连续录像可另开 MediaMTX 录像） |
 
-## 依赖与版本
-
-固定在 `requirements.txt`（Python 3.10+）：
-
-| 包 | 版本 | 用途 |
-|---|---|---|
-| fastapi | 0.115.6 | 管理 REST API + 静态页面 |
-| uvicorn[standard] | 0.34.0 | ASGI 服务器 |
-| pydantic | 2.10.4 | 配置与领域模型校验 |
-| opencv-python-headless | 4.10.0.84 | 拉流、取帧、JPEG 编码 |
-| numpy | 1.26.4 | 帧数组运算 |
-| ultralytics | 8.3.70 | YOLO 检测（会额外安装 torch/torchvision） |
-| httpx | 0.28.1 | 调 OpenAI 兼容 VLM |
-
-可选：`insightface==0.7.3` + `onnxruntime==1.20.1`（陌生人规则的家人库比对，见 P1 章节）。未安装时人脸组件会显式判为不可用，陌生人规则按文档承诺退回纯 VLM 判断，`/api/health` 与「家人库」页会给出提示。
-姿态模型 `yolov8n-pose.pt` 由 ultralytics 自动下载，不需要额外装包。
+完整状态表见 [docs/OVERVIEW_AND_DEPLOY.md §2](docs/OVERVIEW_AND_DEPLOY.md)。
 
 ## 快速开始
 
-### 1) 安装
+### 演示模式（无需摄像头与模型）
 
 ```bash
 cd app
-python3 -m venv .venv && source .venv/bin/activate
+python3.11 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env
-```
-
-### 2) 先跑演示模式（无需摄像头和模型）
-
-```bash
 CAMWATCH_STUB=1 python -m camwatch.cli
 ```
 
-打开 http://localhost:8080 。演示模式用合成视频源 + stub 检测器/VLM，会自动跑通"巡检→命中→加密采样→VLM→落库"整条链路，可在运行状态页看到采样帧数、YOLO 命中、VLM 调用增长，在事件记录页看到事件。用于先熟悉界面和链路。
+打开 http://127.0.0.1:8080 。合成视频源 + Stub 组件会自动跑通整条链路。
 
-### 3) 真实模式
-
-> **照做版指南**：从安装依赖、打通 RTSP、配置 MediaMTX/Ollama，到界面初始化和排错，见 [真实模式部署指南](docs/REAL_MODE_SETUP.md)。
->
-> **MediaMTX 详细配置**：摄像头推流、反向代理拉流、账号密码与路径授权、Docker、录像和排错，见 [MediaMTX 中转推流完整配置指南](docs/MEDIAMTX_GUIDE.md)。
-
-需要准备三样：媒体网关（mediamtx）、YOLO 权重、VLM 服务。
-
-**a. 启动 mediamtx**
+### 真实模式（本地 Python）
 
 ```bash
-# 下载 MediaMTX 后
-./mediamtx mediamtx.yml
+cd app
+source .venv/bin/activate
+ollama pull qwen2.5vl:7b                 # 或任意 OpenAI 兼容 VLM
+python -m camwatch.cli --check           # 依赖 / 权重 / 人脸组件 / VLM 可达性自检
+python -m camwatch.cli --port 8080       # 默认只监听 127.0.0.1
 ```
 
-摄像头侧把流推到 `rtsp://<mediamtx主机>:8554/<路径>`（如 `cam_front_door`）。例：
+最小 `.env` 与摄像头/模型准备见 [docs/OVERVIEW_AND_DEPLOY.md §6、§9](docs/OVERVIEW_AND_DEPLOY.md)。
+
+### 一键部署（Docker Compose：应用 + MediaMTX + Ollama + 可选 MQTT）
 
 ```bash
-ffmpeg -re -stream_loop -1 -i camera.mp4 -c copy -f rtsp -rtsp_transport tcp rtsp://127.0.0.1:8554/cam_front_door
+cd app
+cp deploy/.env.deploy.example .env
+docker compose -f deploy/docker-compose.yml --env-file .env up -d --build
 ```
 
-如果你的摄像头或 NVR 本身已经是 RTSP 服务端（海康、大华、Reolink 等），可以**不用 mediamtx**，在摄像头管理里 `source_type=direct`，`pull_url` 直接填它的 RTSP 地址。
+详见 [docs/OVERVIEW_AND_DEPLOY.md §7](docs/OVERVIEW_AND_DEPLOY.md) 与 [`deploy/README.md`](deploy/README.md)。
 
-**b. YOLO 权重**
+### 预置规则（代码初始默认值，来源 `camwatch/rule_specs.py`）
 
-首次运行会自动下载 `yolov8n.pt` 到当前目录；也可手动放好并在 `.env` 用 `CAMWATCH_YOLO_MODEL` 指定路径。有 GPU 可设 `CAMWATCH_YOLO_DEVICE=cuda`。
-
-**c. VLM 服务**
-
-推荐本地 Ollama，数据不出户：
-
-```bash
-ollama pull qwen2.5vl:7b
-# .env 保持默认：CAMWATCH_VLM_BASE_URL=http://127.0.0.1:11434/v1
-#              CAMWATCH_VLM_MODEL=qwen2.5vl:7b
-```
-
-也可用任何 OpenAI 兼容服务（vLLM、云端 API），改 `CAMWATCH_VLM_BASE_URL` / `CAMWATCH_VLM_API_KEY` / `CAMWATCH_VLM_MODEL` 即可。
-
-**d. 启动应用**
-
-```bash
-python -m camwatch.cli --port 8080        # 默认只监听 127.0.0.1（见下方安全说明）
-```
-
-## 管理界面使用
-
-| 页面 | 操作 |
-|---|---|
-| **空间管理** | 新增客厅大门、楼梯、走廊、卧室1、卧室2、卫生间等逻辑区域 |
-| **摄像头管理** | 绑定空间、选来源类型、填拉流地址、测试流、勾选启用的事件规则 |
-| **事件规则** | 编辑两阶段采样周期、关联物、VLM prompt 与判定阈值 |
-| **运行状态** | 看每个管道当前状态（巡检/触发中/送 VLM/冷却）、采样统计；启动/停止 |
-| **事件记录** | VLM 判定命中的事件、置信度、证据图 |
-
-典型流程：先建空间 → 建摄像头（填 `pull_url`，测试流按钮验证）→ 编辑规则参数 → 保存后系统自动同步管道。修改摄像头或规则保存时会热更新对应 worker。
-
-**新增事件类型**：事件规则页点"+ 新建规则"，填好关联物、采样周期和 VLM prompt 即可；预置的 5 类规则（摔倒、陌生人、宠物出现、窗户未关、漏水）参数也都能改。
-
-## 采样参数怎么调（核心）
-
-每个事件的 `EventRule` 决定采样行为：
-
-| 参数 | 含义 | 示例值 |
-|---|---|---|
-| `trigger_mode` | `object`=YOLO 命中关联物才加密采样；`schedule`=无关联物，定时快照直送 VLM | 摔倒=object，窗户=schedule |
-| `trigger_classes` | YOLO 关联物。摔倒必先有人 ⇒ `["person"]`；宠物 ⇒ `["cat","dog"]` | `["person"]` |
-| `object_min_confidence` | YOLO 关联物最低置信度 | 0.4 |
-| `idle_interval_s` | 巡检周期：未命中时每隔几秒取一帧 | 5.0 |
-| `active_interval_s` | 触发周期：命中后每隔几秒取一帧（加密） | 0.25 |
-| `pre_buffer_s` | 窗口包含触发前多少秒的帧 | 1.0 |
-| `window_s` | 触发后继续采样多少秒，构成送 VLM 的时序窗口 | 4.0 |
-| `vlm_max_frames` | 从窗口里均匀抽几帧送 VLM（控 token） | 8 |
-| `vlm_prompt` | 判定提示词 | — |
-| `verdict_key` / `verdict_value` | VLM JSON 中哪个字段等于什么算命中 | `is_event` / `true` |
-| `confidence_key` / `confidence_threshold` | 置信度字段与阈值 | `confidence` / 0.65 |
-| `cooldown_s` | **仅命中后**冷却，防重复告警；未命中立即回到巡检，VLM 请求失败改为短重试 | 20 |
-
-**要点**：一个摄像头的一帧只做一次 YOLO 推理，所有规则共享结果；各规则按自己的周期决定是否"消费"这一帧，因此多规则叠加也不会重复推理。`schedule` 模式不会重复告警——只有开/关状态翻转才产生事件。
-
-## P1 增强：初筛 + 预触发窗口 + ROI 裁剪
-
-摔倒/陌生人这两个规则原来都只靠"YOLO 看到 person 就送 VLM"，结果是有人就狂调 VLM、误报高、延迟长。现在多了一道便宜的确定性判断：
-
-| 规则 | 初筛方式 | 放行条件 | 关掉的方式 |
-|---|---|---|---|
-| 摔倒 `fall` | `yolov8n-pose.pt` 关键点 → 躯干角/框宽高比/髋部高度 → `score` | `score ≥ pose_fall_threshold` **且** 连续 `pose_confirm_s` 秒都判倒地 | `use_pose=false` 或 `CAMWATCH_POSE_ENABLED=0` |
-| 陌生人 `stranger` | `insightface(buffalo_l)` → 与家人库**逐脸**比余弦相似度 | 任一张脸相似度 < `face_threshold`（确认非家人） | `use_face=false`、`CAMWATCH_FACE_ENABLED=0` 或缺 insightface/onnxruntime 依赖 |
-
-三条刻意设定的"跳过"规则，用来压住刷屏（都可在文档里查到理由）：
-
-- 没检出人脸 → 跳过（家人也会背对镜头）
-- 人脸太小/太糊 → 跳过（比对的是噪声）
-- 家人库为空 → 跳过（没有参照就没有"陌生人"）
-
-家人库就是普通目录，一人一个子目录，也可以在「家人库」页直接上传照片：
-
-```bash
-mkdir -p data/known_faces/爸爸 data/known_faces/妈妈
-# 每人 3～5 张：正脸、侧脸、不同光线
-```
-
-事件证据里会留下判断依据，回看误报时能分清是几何判错还是 VLM 判错：
-
-```json
-{"gates": {"pose": {"score": 0.87, "angle_deg": 78.4, "held_s": 5.0}}}
-{"gates": {"face": {"similarity": 0.21, "threshold": 0.45, "faces": 1}}}
-```
-
-另外两项增强，专门解决"看不清"和"看不全"：
-
-- **预触发小图缓存（P1-3）**：巡检 5s/帧太稀，触发瞬间缓冲里往往只有一帧。后台用**独立的一条流**、4fps 只抓 320px 小图、不跑 YOLO；触发窗口 = 触发前的连续小图 + 触发后的全尺寸帧，VLM 终于能看到"从站到倒"的过程。证据里的 `window_prefetch_frames` 按帧来源标记统计，`window_main_frames` 是触发后全尺寸帧数；`pre_buffer_s=0` 的规则前者恒为 0。
-- **ROI 裁剪（P1-4）**：远处的人只有几十像素高，姿态关键点会抖。人框小于画面一半时，先外扩 1.2 倍裁出来放大再检测，关键点映射回原帧后按原帧尺寸评分；送 VLM 的仍是带环境的全幅画面。 assessment 的 `roi` 字段会写进证据。
-
-两者都可用 `CAMWATCH_PREFETCH_ENABLED=0` / `CAMWATCH_ROI_ENABLED=0` 关掉，行为退回 P1-2。
-
-安装、调参、验收指标全在 [docs/P1_POSE_FACE.md](docs/P1_POSE_FACE.md)；家人库的部署步骤在
-[真实模式部署指南 §6.5](docs/REAL_MODE_SETUP.md)。
-
-## 事件接入点（可扩展）
-
-- **通知 / 智能家居**：`camwatch/api/deps.py` 里给 `Supervisor` 传 `on_incident` 回调，事件落库时会调用，可在里面发 MQTT、推 Home Assistant、发邮件。
-- **精确人脸识别**：已接入 `vision/face.py`（insightface），家人库目录 + 界面录入；VLM 只做行为/外观辅助描述。
-- **姿态识别**：已接入 `vision/pose.py`（YOLO-pose），摔倒规则用它做倒地确认；也可给"久坐不起""异常姿态"等新事件复用。
-- **漏水传感器**：WaterLeak 用 `schedule` 模式做视觉复核；可靠方案仍建议水浸传感器走 MQTT，与视觉结果融合。
+| 规则 ID | 名称 | 触发 | 关联物 | 巡检 / 加密 / 窗口 | VLM 帧 | 冷却 | 级别 | 初筛 |
+|---|---|---|---|---|---:|---:|---|---|
+| `fall` | 摔倒 | object | person | 5s / 0.25s / 4s | 8 | 30s | critical | 姿态 0.6 / 确认 2s |
+| `stranger` | 陌生人 | object | person | 3s / 0.5s / 3s | 6 | 60s | high | 人脸 0.45，`face_authoritative=false`（可在规则/摄像头覆盖） |
+| `pet_appear` | 宠物出现 | object | cat,dog | 5s / 0.5s / 3s | 6 | 60s | medium | — |
+| `window_open` | 窗户未关 | schedule | 无 | 120s 快照 | 1 | 300s | medium | — |
+| `water_leak` | 漏水 | schedule | 无 | 180s 快照 | 1 | 600s | critical | — |
 
 ## 目录结构
 
 ```
 app/
-├── README.md             本说明
-├── requirements.txt      依赖与固定版本
-├── .env.example          环境变量模板
-├── mediamtx.yml          媒体网关示例配置
-├── docs/                 部署指南 / MediaMTX / 方案总结 / 容量评估 / P1 姿态与人脸
-├── tests/                test_pipeline（P0）/ test_pose_face（初筛）/ test_prefetch_roi（预取+ROI）/ test_stream_health（拉流重连）/ test_api（HTTP）
+├── README.md                本入口
+├── requirements.txt         固定依赖（Python 3.11/3.12 推荐）
+├── .env.example             全量配置模板（含注释）
+├── mediamtx.yml             MediaMTX 示例配置（RTSP + HLS）
+├── docs/                    统一总览与部署（OVERVIEW_AND_DEPLOY.md）及专题文档
+├── deploy/                  Dockerfile / Compose / 部署环境变量模板
+├── scripts/                 一键启动/停止、推流、探针、规则同步、人脸标定
+├── tests/                   pytest 测试（stub/合成流/临时目录，无需真实硬件）
 └── camwatch/
-    ├── config.py         配置读取（含 P1-3/P1-4 开关）
-    ├── models.py         空间/摄像头/规则/事件/运行时状态模型
-    ├── db.py             SQLite 存储 + 5 类预置规则
-    ├── streaming/        VideoStream(OpenCV 拉流/重连)、SyntheticStream(演示)
-    ├── vision/           YoloDetector / YoloPoseEstimator / InsightFaceRecognizer / VlmClient / roi(ROI裁剪)
-    ├── pipeline/         FrameRing(主ring+缩略ring) + CameraWorker 状态机 + 预取线程 + Supervisor
-    ├── api/              FastAPI 路由、依赖装配、入口
-    ├── web/index.html    单页管理界面
-    └── cli.py            启动器
+    ├── config.py + config_parts/   配置聚合与分片
+    ├── models.py / db.py / rule_specs.py   领域模型、SQLite schema v2、规则单一来源
+    ├── streaming/ vision/ pipeline/        拉流、检测/姿态/人脸/ROI/VLM 队列/跟踪、采样管道
+    ├── recording.py / notify.py / health.py / evaluation.py / discovery.py / logrotate.py
+    ├── api/                    FastAPI 入口、装配与按域路由
+    ├── web/                    单页界面（index.html + static/modules/*.js + hls.min.js）
+    └── cli.py                  启动器与 --check
 ```
 
 ## 自测
 
 ```bash
 cd app
-python tests/test_pipeline.py     # P0：采样周期切换 / object 端到端 / schedule 翻转 / supervisor 同步
-python tests/test_pose_face.py    # P1：姿态几何 / 持续确认 / 拦截与放行 / 缺组件降级
-python tests/test_prefetch_roi.py # P1：ROI 纯函数/坐标映射/大目标跳过、预取攒帧+窗口、关闭回退
-CAMWATCH_STUB=1 python tests/test_api.py   # HTTP：CRUD / probe / 启停 / 落库 / 家人库接口
-python tests/test_mqtt_notify.py          # MQTT：payload / topic / Noop（加 --live 测真实 broker）
-python tests/test_stream_health.py       # 拉流健康：连续失败/灰块/卡帧/寿命到期 -> 自动重连，坏帧不喂模型
-python tests/test_regressions.py         # 缺陷回归：D1/D2/D3-D8/D9-D12（见 ASSESSMENT_2026-12-13 §11）
+.venv/bin/python -m pytest -q
+# 当前基线（2026-12-21）：220 collected, 219 passed, 1 skipped（需要真实 MQTT broker 的 --live 用例）
 ```
 
-六个脚本都只用 stub 与临时目录，不需要摄像头、不需要模型权重、不需要 Ollama。
-另可用 `.venv/bin/python -m camwatch.cli --check` 自检真实模式的组件可用性与 VLM 服务可达性。
+## 相关文档
 
-## 常见问题
+- **[docs/OVERVIEW_AND_DEPLOY.md](docs/OVERVIEW_AND_DEPLOY.md)** — 统一项目总览、功能状态、部署/配置/运维/安全与验收（现行口径）
+- [docs/USER_GUIDE.md](docs/USER_GUIDE.md) — 使用手册：界面、规则参数、完整配置、REST API、排查
+- [docs/P1_POSE_FACE.md](docs/P1_POSE_FACE.md) — 姿态/人脸初筛原理与验证
+- [docs/TRACK_ENABLED_GUIDE.md](docs/TRACK_ENABLED_GUIDE.md) — 跨帧身份跟踪开关说明
+- [docs/MEDIAMTX_GUIDE.md](docs/MEDIAMTX_GUIDE.md) — MediaMTX 推流/拉流/认证/录像指南
+- [docs/CAPACITY_ASSESSMENT.md](docs/CAPACITY_ASSESSMENT.md) — 容量评估
+- [deploy/README.md](deploy/README.md) — Docker Compose 部署速查
 
-- **取到的帧总是几秒前**：RTSP 默认走 UDP 且 FFmpeg 有缓冲。本应用已设 TCP + `nobuffer` + `CAP_PROP_BUFFERSIZE=1`，并在取帧前 `grab()` 丢弃积压帧；若仍有延迟，调小 `active_interval_s`。
-- **没有 GPU 很慢**：用 `yolov8n.pt` + `CAMWATCH_YOLO_DEVICE=cpu`；VLM 选小模型或降低 `vlm_max_frames` / `frame_width`。
-- **误报多**：提高 `object_min_confidence`、`confidence_threshold`，增大 `window_s` 让 VLM 看更多连续帧，或加大 `cooldown_s`。
-- **家人被判成陌生人**：在界面「事件规则」里调低该规则的 `face_threshold`（如 0.38），并给这个人补几张侧脸/不同光线的照片；`/api/faces/reload` 重建索引。门控与识别器现在共用**规则级**阈值，改全局 `CAMWATCH_FACE_THRESHOLD` 不再影响门控判定。
-- **有人但没告警**：先看运行状态里的消息——"未检出人脸""家人库为空""姿态未倒地"都会写在那里，比翻日志快。
-- **姿态模型太慢**：`CAMWATCH_POSE_ENABLED=0` 暂时退回 P0；或换 `yolov8n-pose.pt` + `CAMWATCH_FRAME_WIDTH=480`。
-- **隐私 / 访问控制**：默认只监听 `127.0.0.1`，证据图不再静态挂载，只经 `/api/incidents/{id}/frame` 读取。需要局域网访问时显式设置 `CAMWATCH_HOST`，**并务必设置 `CAMWATCH_API_TOKEN`**（管理页首次会提示输入令牌，全部 `/api` 请求带 `Authorization: Bearer`）。卫生间建议只保留摔倒/漏水规则；VLM 指向本地 Ollama 即可数据不出户。
-- **误删数据**：SQLite 在 `CAMWATCH_DB` 指定的路径，备份该文件即可。
-
-## REST API 速查
-
-```
-GET/POST          /api/spaces           空间列表/创建
-PUT/DELETE        /api/spaces/{id}
-GET/POST          /api/cameras          摄像头列表/创建
-PUT/DELETE        /api/cameras/{id}
-POST              /api/cameras/{id}/probe          测试拉流
-POST              /api/cameras/{id}/start|stop     启停管道
-GET/POST          /api/rules            规则列表/创建
-PUT/DELETE        /api/rules/{id}
-GET               /api/incidents?camera_id=&limit=200
-GET               /api/incidents/{id}/frame     证据图
-GET               /api/status           各摄像头运行状态
-POST              /api/pipeline/sync    手动同步配置
-GET               /api/faces            家人库（姓名 → 有效照片数）
-POST              /api/faces            录入家人（JSON: name + image_b64）
-POST              /api/faces/reload     从目录重建人脸索引
-GET               /api/health           运行模式 / 组件真实可用性 / VLM 服务可达性
-```
+> 历史文档（`docs/PROJECT_SUMMARY.md`、`docs/USAGE.md`、`docs/REAL_MODE_SETUP.md` 等）仅作背景参考；与代码冲突时以统一文档和代码为准。

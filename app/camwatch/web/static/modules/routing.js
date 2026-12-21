@@ -1,0 +1,65 @@
+/* 视图路由：导航切换、TITLES、各视图加载调度。 */
+import { $, S } from './core.js';
+import { closeLiveModal } from './media.js';
+import { loadDashboard, releaseDashUrls } from './dashboard.js';
+import { loadStatus, tickCooldowns } from './status.js';
+import { loadSpaces } from './spaces.js';
+import { loadCameras, refreshCameraCooldowns } from './cameras.js';
+import { loadRules } from './rules.js';
+import { loadIncidents } from './incidents.js';
+import { loadFaces } from './faces.js';
+import { loadEvaluation } from './evaluation.js';
+
+/* ---------------- routing ---------------- */
+export const TITLES = {
+  status: ['运行状态', '每个摄像头一条管道：巡检 5s/帧 → 命中关联物切到加密采样 → 送智能判定'],
+  dashboard: ['综合监控看板', '把已有摄像头加到看板，最多九路九宫格实时播放；可随时移除任意一路或放大单路'],
+  spaces: ['空间管理', '按家里的物理区域划分，摄像头绑定到空间'],
+  cameras: ['摄像头', '拉流地址 + 启用哪些事件规则；保存后管道自动热更新'],
+  rules: ['事件规则', '两阶段采样周期、关联物、P1 姿态/人脸初筛都在这里调'],
+  incidents: ['事件记录', '按时间/类型/级别/标注筛选与分页；可批量标注、导出 CSV 或删除'],
+  evaluation: ['评估与漏报', '确认/误报/漏报统计、延迟分位与评估集导出；框选时间即可标记漏报或负样本区间'],
+  faces: ['家人库', '人脸比对是陌生人判定的确定性依据，VLM 只做辅助描述']
+};
+
+export function setView(view) {
+  if (!TITLES[view]) return;
+  document.querySelectorAll('#nav button').forEach(b => b.classList.toggle('on', b.dataset.view === view));
+  S.view = view;
+  document.querySelectorAll('main section').forEach(s => s.hidden = (s.id !== 'view-' + view));
+  const [t, h] = TITLES[view];
+  $('viewTitle').textContent = t;
+  $('viewHint').textContent = h;
+  loadView();
+}
+
+document.querySelectorAll('#nav button').forEach(btn => {
+  btn.onclick = () => setView(btn.dataset.view);
+});
+
+export function loadView() {
+  clearInterval(S.timer);
+  clearInterval(S.cooldownTimer);
+  clearInterval(S.dashTimer); S.dashTimer = null;
+  releaseDashUrls();
+  if ($('liveModal') && $('liveModal').classList.contains('on')) closeLiveModal();
+  if (S.view === 'dashboard') loadDashboard();
+  if (S.view === 'status') {
+    loadStatus();
+    S.timer = setInterval(loadStatus, 2000);
+    S.cooldownTimer = setInterval(tickCooldowns, 1000);
+  }
+  if (S.view === 'incidents') {
+    loadIncidents();
+    S.timer = setInterval(loadIncidents, 5000);
+  }
+  if (S.view === 'evaluation') loadEvaluation();
+  if (S.view === 'cameras') {
+    loadCameras();
+    S.timer = setInterval(refreshCameraCooldowns, 5000);
+    S.cooldownTimer = setInterval(tickCooldowns, 1000);  // 绑定规则旁冷却倒计时逐秒刷新
+  }
+  if (S.view === 'rules') loadRules();
+  if (S.view === 'spaces') loadSpaces();
+  if (S.view === 'faces') loadFaces();
+}

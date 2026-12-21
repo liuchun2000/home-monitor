@@ -149,7 +149,7 @@ app/camwatch/pipeline/ring.py   FrameRing：主 ring + 缩略图 ring 共用
 app/camwatch/pipeline/sampler.py  _pose_gate / _face_gate / _prefetch_loop / _build_window
 app/camwatch/models.py          EventRule 的 5 个 P1 字段 + CameraStatus.prefetch_frames
 app/camwatch/config.py          P1-3/P1-4 全局开关与参数（全部有默认值、可关）
-app/camwatch/api/routes.py      GET /api/faces、POST /api/faces、POST /api/faces/reload
+app/camwatch/api/routes/faces.py  GET /api/faces、POST /api/faces、POST /api/faces/reload
 app/camwatch/web/index.html     「家人库」页 + 规则编辑里的姿态/人脸参数
 app/tests/test_pose_face.py     7 项自测（几何、持续确认、拦截、放行、缺组件降级）
 app/tests/test_prefetch_roi.py  5 项自测（ROI 纯函数/坐标映射/大目标跳过、预取攒帧+窗口、关闭回退）

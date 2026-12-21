@@ -216,6 +216,92 @@ def stranger_uncertain_prompt(
     return directive + "\n" + strip_stranger_misleading(base_prompt)
 
 
+# --------------------------------------------------------------------------- 规则字段展示元数据
+# 通过 GET /api/schema/rules 暴露给前端/新客户端，作为「一个事件类型有哪些可配字段、
+# 各自类型/边界/联动」的权威来源。与 models.EventRule 的字段一一对应。
+#
+# 说明：当前前端 app.js 仍保留等价的硬编码（RULE_FIELDS / RULE_FIELD_LIMITS /
+# GATED_FIELDS），本 schema 是第一步——先建立权威端点，前端可渐进迁移；
+# 现在切换前端渲染会有回归风险，故保持一致但不改动前端。
+#
+# 每项：field=字段名，label=中文标签，type=控件类型，section=common/advanced，
+# limit=数值边界(可选)，gate=依赖开关/下拉(可选)。
+
+RULE_FIELD_SCHEMA: list[dict[str, Any]] = [
+    # 通用
+    {"field": "name", "label": "名称", "type": "text", "section": "common"},
+    {"field": "description", "label": "说明", "type": "text", "section": "common"},
+    {"field": "trigger_mode", "label": "触发方式", "type": "select:object,schedule,motion", "section": "common"},
+    {"field": "trigger_classes", "label": "关联物(逗号分隔)", "type": "csv", "section": "common"},
+    {"field": "severity", "label": "级别", "type": "select:info,low,medium,high,critical", "section": "common"},
+    {"field": "cooldown_s", "label": "冷却(s)", "type": "number", "section": "common",
+     "limit": {"min": 0, "max": 86400, "step": 0.01, "unit": "s"}, "tip": "合法 0~86400s（1天）。防重复告警的静默期，过长会漏报。"},
+    {"field": "use_face", "label": "启用人脸初筛", "type": "bool", "section": "common"},
+    {"field": "face_empty_as_stranger", "label": "家人库空时见到人即陌生人", "type": "bool",
+     "section": "common", "gate": "use_face"},
+    {"field": "face_authoritative", "label": "以人脸比对为准（不调用 VLM）", "type": "bool",
+     "section": "common", "gate": "use_face"},
+    {"field": "save_evidence", "label": "保存证据图", "type": "bool", "section": "common"},
+    # 高级
+    {"field": "idle_interval_s", "label": "巡检周期(s)", "type": "number", "section": "advanced",
+     "limit": {"min": 0.01, "max": 3600, "step": 0.01, "unit": "s"}, "tip": "合法 0.01~3600s，必须>0（为0会让取帧循环空转）。建议：实时事件 3~5s，状态类 120~180s。"},
+    {"field": "active_interval_s", "label": "触发后周期(s)", "type": "number", "section": "advanced",
+     "limit": {"min": 0.01, "max": 60, "step": 0.01, "unit": "s"}, "tip": "合法 0.01~60s，必须>0 且小于窗口时长。建议 0.2~1s。"},
+    {"field": "pre_buffer_s", "label": "触发前缓冲(s)", "type": "number", "section": "advanced",
+     "limit": {"min": 0, "max": 300, "step": 0.01, "unit": "s"}, "tip": "合法 0~300s。超过预取缓冲能力（ring_max_frames/prefetch_fps）会被截断。"},
+    {"field": "window_s", "label": "窗口时长(s)", "type": "number", "section": "advanced",
+     "limit": {"min": 0, "max": 3600, "step": 0.01, "unit": "s"}, "tip": "合法 0~3600s。object 模式必须>0；schedule 模式为 0（单帧快照）。"},
+    {"field": "vlm_max_frames", "label": "送 VLM 帧数", "type": "number", "section": "advanced",
+     "limit": {"min": 1, "max": 32, "step": 1, "unit": "帧"}, "tip": "合法 1~32 帧。实际送 VLM 还会按 token 预算再裁减。"},
+    {"field": "confidence_threshold", "label": "VLM 置信阈值", "type": "number", "section": "advanced",
+     "limit": {"min": 0, "max": 1, "step": 0.01, "unit": ""}, "tip": "合法 0~1，建议 0.6。"},
+    {"field": "object_min_confidence", "label": "关联物最低置信度", "type": "number", "section": "advanced",
+     "limit": {"min": 0, "max": 1, "step": 0.01, "unit": ""}, "tip": "合法 0~1，建议 0.35。"},
+    {"field": "use_pose", "label": "启用姿态初筛", "type": "bool", "section": "advanced"},
+    {"field": "pose_fall_threshold", "label": "倒地分阈值", "type": "number", "section": "advanced",
+     "limit": {"min": 0, "max": 1, "step": 0.01, "unit": ""}, "gate": "use_pose", "tip": "合法 0~1，建议 0.6。"},
+    {"field": "pose_confirm_s", "label": "持续确认(s)", "type": "number", "section": "advanced",
+     "limit": {"min": 0, "max": 60, "step": 0.01, "unit": "s"}, "gate": "use_pose", "tip": "合法 0~60s。在巡检节拍上累计，太小无意义（详见下方关联说明）。"},
+    {"field": "face_threshold", "label": "人脸相似度阈值", "type": "number", "section": "advanced",
+     "limit": {"min": 0, "max": 1, "step": 0.01, "unit": ""}, "gate": "use_face", "tip": "合法 0~1，建议 0.45。"},
+    {"field": "face_min_px", "label": "人脸最小像素(留空用全局)", "type": "number", "section": "advanced",
+     "limit": {"min": 4, "max": 4000, "step": 1, "unit": "px"}, "tip": "按 全局→规则→摄像头 逐级覆盖，以更精确层级为准（可放宽可收紧）。留空=沿用上一级（规则未设则用全局 CAMWATCH_FACE_MIN_PX）。顶装俯拍脸小调低、通道平拍脸大调高。"},
+    {"field": "motion_hold_s", "label": "运动保持(s)·C1", "type": "number", "section": "advanced",
+     "limit": {"min": 0.1, "max": 120, "step": 0.1, "unit": "s"}, "gate": "trigger_mode:motion", "tip": "合法 0.1~120s，默认 8s。一次运动信号保持多久算运动期，应覆盖\"持续确认+窗口\"时长。仅 motion 模式有意义。"},
+    {"field": "motion_threshold", "label": "运动帧差阈值·C1", "type": "number", "section": "advanced",
+     "limit": {"min": 0.001, "max": 1, "step": 0.001, "unit": ""}, "gate": "trigger_mode:motion", "tip": "合法 0.001~1，默认 0.02。缩略帧灰度差像素占比阈值，超过即判定有运动。仅 motion 模式有意义。"},
+    {"field": "candidate_first", "label": "候选先行告警·C2", "type": "bool", "section": "advanced"},
+    {"field": "candidate_notify", "label": "粗判立即发告警·C2增强", "type": "bool", "section": "advanced"},
+    {"field": "verdict_key", "label": "判定字段", "type": "text", "section": "advanced"},
+    {"field": "verdict_value", "label": "判定命中值", "type": "text", "section": "advanced"},
+    {"field": "confidence_key", "label": "置信字段", "type": "text", "section": "advanced"},
+    {"field": "vlm_schema", "label": "VLM 输出 Schema (JSON)", "type": "json", "section": "advanced"},
+    {"field": "vlm_prompt", "label": "VLM 提示词", "type": "textarea", "section": "advanced"},
+]
+
+# 表单顶部的字段关联提示（静态文案，与 models validator 口径一致）
+RULE_FIELD_HINTS: list[str] = [
+    "触发方式与窗口：`object`/`motion` 才有\"加密采样 + 时序窗口\"，要求「窗口时长」>0；`schedule` 是单帧快照，会忽略窗口时长/加密周期/前置缓冲，窗口时长保持 0 即可。",
+    "加密周期 < 窗口时长：否则窗口只剩 1 帧，VLM 看不到\"从直立到倒地\"的过程。建议加密周期 ≤ 窗口的 1/3。",
+    "C1 运动触发：`motion` 模式用帧差信号把发现节拍动态提到高频，静止后退回兜底巡检（静止倒地不漏检）。「运动保持」应 ≥ 持续确认+窗口时长；「运动帧差阈值」越小越敏感、也越易被光影误触发。需全局 `CAMWATCH_MOTION_ENABLED=1`。",
+    "持续确认 与 巡检周期：pose_confirm_s 在每个评估点上累计，不是连续采样；确认时长小于巡检周期时延迟≈2×巡检周期。motion 模式在运动期走高频节拍可缓解这一点。",
+    "C2 候选先行：开启后门控通过即先落一条候选事件（独立类型 `规则id_candidate`）。「粗判立即发告警」开=门控通过即告警（<3s），VLM 复核只更新状态、先发通知不撤回；关=粗判只落本地记录(coarse_only)不告警，VLM 命中才升级正式事件并补发告警、未命中静默标记误报（误报零打扰）。默认关闭。",
+    "前置缓冲 与 容量：pre_buffer_s 超过预取环形缓冲能力（ring_max_frames ÷ prefetch_fps 秒）后会被截断，多余部分不生效。",
+    "VLM 输出契约：「判定字段」「置信字段」必须出现在「VLM 输出 Schema」的 `properties` 里；「判定命中值」要与判定字段的 `type` 一致（boolean 用 true/false）。改判定字段时必须同步改 Schema，否则 VLM 仍按旧字段输出、判定永远不命中。",
+    "数值超界会被拒绝；鼠标悬停任一输入框可看单项合法范围与建议值。",
+]
+
+
+def rule_schema_payload() -> dict[str, Any]:
+    """组装 GET /api/schema/rules 的响应：字段元数据 + 预置规则 + 默认契约。"""
+    return {
+        "fields": RULE_FIELD_SCHEMA,
+        "hints": RULE_FIELD_HINTS,
+        "preset_rule_ids": [r["id"] for r in PRESET_RULES],
+        "vlm_schema": DEFAULT_VLM_SCHEMA,
+    }
+
+
 __all__ = [
     "DEFAULT_VLM_SCHEMA",
     "DEFAULT_PROMPT",
@@ -226,4 +312,7 @@ __all__ = [
     "strip_stranger_misleading",
     "stranger_confirmed_prompt",
     "stranger_uncertain_prompt",
+    "RULE_FIELD_SCHEMA",
+    "RULE_FIELD_HINTS",
+    "rule_schema_payload",
 ]

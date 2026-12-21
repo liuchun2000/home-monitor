@@ -25,7 +25,12 @@ rtspAddress: :8554
 protocols: [tcp]
 encryption: "no"
 rtmp: no
-hls: no
+# G 组：开启 HLS 给浏览器实时预览（camwatch 前端用 hls.js/原生 HLS 播放）。
+# 仅用于可信家庭局域网：hlsAllowOrigins '*' 允许管理页(8080)跨域取 HLS(8888)；
+# 需要更强边界时请改 authInternalUsers 只保留只读用户并限制来源（见 docs/MEDIAMTX_GUIDE.md）。
+hls: yes
+hlsAddress: :8888
+hlsAllowOrigins: ['*']
 webrtc: no
 srt: no
 

@@ -1,5 +1,8 @@
 # camwatch 使用说明（从零到告警）
 
+> **口径提示（2026-12-21）**：本文为历史专题/操作文档，部分内容可能滞后于代码。统一项目总览、功能状态与部署请以 [`OVERVIEW_AND_DEPLOY.md`](OVERVIEW_AND_DEPLOY.md) 为准。
+
+
 本文是**照做版**：从启动服务、在界面配置、更换视频/摄像头，到把告警对接到外部系统，每一步都给出命令和预期结果。
 
 > 环境前提（本机已具备，若换机器见下文「环境准备」）：
@@ -101,16 +104,19 @@ ls -lh /Users/chunliu/work/github/video/fall_mix_demo.mp4
 
 ### 方式一：一键启动（推荐）
 
-一条命令搞定全部：拉起容器 → 后台推流 → 启动应用。
+一条命令拉起依赖容器并启动应用。**推流默认关闭**，需要本地视频推流时显式加 `--push`（播一遍）或 `--loop`（循环推流）。
 
 ```bash
 cd /Users/chunliu/work/github/home-monitor-co/app
 
-# 真实模式（用视频推流模拟摄像头）
+# 真实模式（不推流，使用 .env 里已配置的摄像头/外部推流）
 ./scripts/start_all.sh
+
+# 真实模式 + 本地视频推流（用视频模拟摄像头，播一遍）
+./scripts/start_all.sh --push
 ```
 
-你会看到分四步的进度输出：
+启用推流（`--push` / `--loop`）时你会看到分四步的进度输出：
 
 ```
 === 1/4 依赖体检 ===
@@ -118,7 +124,7 @@ cd /Users/chunliu/work/github/home-monitor-co/app
 [OK] ffmpeg 已安装
 [OK] Python venv 就绪
 [OK] .env 已存在
-[OK] 推流视频存在
+[OK] 推流视频存在: .../data/test_videos/fall_mix_input.mp4 (12M)，循环: 否
 === 2/4 媒体与消息容器 ===
 [OK] emqx 容器运行中 (emqx10)
 [OK] MQTT 端口 60102 可连接
@@ -141,20 +147,26 @@ cd /Users/chunliu/work/github/home-monitor-co/app
 # 演示模式：不需要视频/容器/模型，用合成源跑通链路（最快熟悉界面）
 ./scripts/start_all.sh --stub
 
-# 换一个视频推流：纯文件名会在统一视频目录下查找
-./scripts/start_all.sh --video ice_3min.mp4
+# 启用本地视频推流（默认不推流；不带 --loop 时只播一遍，播完流断开）
+./scripts/start_all.sh --push
+
+# 换一个视频推流：纯文件名会在统一视频目录下查找（配合 --push / --loop）
+./scripts/start_all.sh --push --video ice_3min.mp4
 
 # 也可以用绝对路径指定任意视频
-./scripts/start_all.sh --video /path/to/your_camera.mp4
+./scripts/start_all.sh --push --video /path/to/your_camera.mp4
 
-# 换推流路径（对应界面摄像头的 ingest_path）
-./scripts/start_all.sh --path cam_backyard
+# 换推流路径（对应界面摄像头的 ingest_path，配合 --push / --loop）
+./scripts/start_all.sh --push --path cam_backyard
 
-# 已有推流/直连摄像头，不要再推视频
-./scripts/start_all.sh --no-push
-
-# 推流无限循环（默认只播一遍，播完流断开；演示要反复触发告警时加这个）
+# 推流并无限循环（--loop 隐含 --push；演示要反复触发告警时用）
 ./scripts/start_all.sh --loop
+
+# 等价写法：显式同时写 --push --loop
+./scripts/start_all.sh --push --loop
+
+# 显式关闭推流（默认即关闭，保留用于覆盖配置）
+./scripts/start_all.sh --no-push
 
 # 不接 MQTT（没有 emqx 时）
 ./scripts/start_all.sh --no-broker
@@ -166,7 +178,9 @@ cd /Users/chunliu/work/github/home-monitor-co/app
 ./scripts/start_all.sh --check
 ```
 
-参数可以组合，例如 `--video ice_3min.mp4 --path cam2 --port 9000`。`--video` 既接受纯文件名（自动在 `/Users/chunliu/work/github/video/` 下查找），也接受绝对路径；完整列表见 `./scripts/start_all.sh --help`。
+参数可以组合，例如 `--push --video ice_3min.mp4 --path cam2 --port 9000`。`--video` / `--path` 本身不开启推流，需配合 `--push` 或 `--loop`；`--video` 既接受纯文件名（自动在统一视频目录 `data/test_videos` 或 `CAMWATCH_VIDEO_DIR` 下查找），也接受绝对路径；完整列表见 `./scripts/start_all.sh --help`。
+
+`--push` 与 `--loop` 只决定 `start_all.sh` 启动时是否附带推流：`--push` 推一遍，`--loop` 隐含 `--push` 并循环（`--push --loop` 与 `--loop` 等价）。**单独控制推流不受影响**：`./scripts/push_ctl.sh`、`./scripts/push_to_mediamtx.sh` 仍可独立推流/停推，默认推流与循环行为保持不变（默认播一遍，`--loop` 或 `PUSH_LOOP=1` 循环）；`start_all.sh` 默认不推流也不会停止你手动启动的推流进程。
 
 #### 停止
 
@@ -317,15 +331,17 @@ cd /Users/chunliu/work/github/home-monitor-co/app
 > # 临时换视频/换路径（不启动整套应用）：
 > PUSH_VIDEO=ice_3min.mp4 PUSH_PATH=cam2 ./scripts/push_ctl.sh start
 > # 同样支持绝对路径：PUSH_VIDEO=/path/to/your_camera.mp4 ...
+> # 循环重播（默认只播一遍）：PUSH_LOOP=1 ./scripts/push_ctl.sh start
+> # 也可直接前台运行：./scripts/push_to_mediamtx.sh ice_3min.mp4 cam2 58554 --loop
 > ```
 >
-> 这是管理"模拟摄像头推流"的**独立开关**：只控制 ffmpeg 推流，不动 camwatch 应用和容器。日常最常用的是无参数 `./scripts/push_ctl.sh` 一键切换。
+> 这是管理"模拟摄像头推流"的**独立开关**：只控制 ffmpeg 推流，不动 camwatch 应用和容器。日常最常用的是无参数 `./scripts/push_ctl.sh` 一键切换。它和 `push_to_mediamtx.sh` 都不依赖 `start_all.sh` 是否带 `--push` / `--loop`，可随时单独推流或停止。
 
 **方式一（一股脑启动整套，含推流）**：启动时用 `--video` 指定，同时可用 `--path` 换路径：
 
 ```bash
 cd /Users/chunliu/work/github/home-monitor-co/app
-./scripts/start_all.sh --video ice_3min.mp4 --path cam2
+./scripts/start_all.sh --push --video ice_3min.mp4 --path cam2
 ```
 
 **方式二（手动）**：停掉旧推流，重新推：
@@ -513,7 +529,7 @@ cd /Users/chunliu/work/github/home-monitor-co/app
 | 家人被判陌生人 | 调低 `CAMWATCH_FACE_THRESHOLD`（如 0.38），补几张侧脸照片，`/api/faces/reload` 重建索引 |
 | MQTT 收不到告警 | ①`.env` 的 `CAMWATCH_MQTT_ENABLED=1` ②端口 60102 ③用第 6.2 节脚本先用命令行订阅验证 broker |
 | 推流脚本报 ffmpeg 错 | 确认视频文件存在、路径无中文空格问题；`--check` 体检 |
-| 跑一阵子画面出灰块/卡住 | 已内置自动重连：日志出现 `error while decoding MB` 后，健康判定会在巡检期重建连接。连接寿命按摄像头独立配置——管理页「摄像头 → 编辑 → 连接最大寿命（秒）」，默认 180s、设为 0 即关闭周期重建（一直用同一条连接）；每路视频质量不同可分别调。`/api/status` 看 `stream_reconnects` / `stream_reconnect_reason` / `stream_opened_age_s` 确认是否在重连 |
+| 跑一阵子画面出灰块/卡住 | 已内置自动重连：日志出现 `error while decoding MB` 后，健康判定会在巡检期重建连接。连接寿命按摄像头独立配置——管理页「摄像头 → 编辑 → 连接最大寿命（秒）」，默认 0（关闭周期重建，一直用同一条连接）、设为正数才按寿命周期重建；每路视频质量不同可分别调。`/api/status` 看 `stream_reconnects` / `stream_reconnect_reason` / `stream_opened_age_s` 确认是否在重连 |
 | 修改配置没生效 | 摄像头/规则保存会自动同步；若手动改了 `.env`，需重启应用 |
 
 ---
@@ -541,9 +557,12 @@ cd /Users/chunliu/work/github/home-monitor-co/app
 
 ```bash
 # 整套启停（应用 + 容器检查 + 推流）
-./scripts/start_all.sh                 # 真实模式 + 推流
+./scripts/start_all.sh                 # 真实模式，不推流
+./scripts/start_all.sh --push          # 真实模式 + 视频推流（播一遍）
+./scripts/start_all.sh --loop          # 真实模式 + 视频推流（循环，隐含 --push）
+./scripts/start_all.sh --push --loop   # 同上（--push --loop 等价 --loop）
 ./scripts/start_all.sh --stub          # 演示模式
-./scripts/start_all.sh --video ice_3min.mp4 --path cam2 --port 9000
+./scripts/start_all.sh --push --video ice_3min.mp4 --path cam2 --port 9000
 ./scripts/start_all.sh --check         # 体检
 ./scripts/stop_all.sh                  # 兜底清理
 

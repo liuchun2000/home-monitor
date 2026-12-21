@@ -1,0 +1,260 @@
+"""API 路由与响应结构契约快照（阶段0 安全网）。
+
+阶段1 要把 routes.py（1413 行 / 51 端点）拆成 api/routes/ 包。本文件固化两类契约：
+  1. 路由注册表快照：全部 (method, path) 集合。拆包后逐条比对，确保没有端点在
+     搬运中丢失、改名或改方法。这是拆分的真正风险点（函数签名会随函数原样搬走，
+     response_model 由签名决定，无需单独快照）。
+  2. 核心只读端点响应字段结构快照：字段集合稳定，前端与客户端依赖它。
+
+用 stub 模式 + 临时库驱动，不碰真实摄像头/网络。conftest 的 autouse fixture 会在
+每个测试前清掉 CAMWATCH_STUB，因此测试内部显式设置并在结束时恢复。
+
+运行：
+    cd app && .venv/bin/python -m pytest tests/test_api_contracts.py -q
+"""
+from __future__ import annotations
+
+import os
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, Iterator
+
+import pytest
+from fastapi.routing import APIRoute
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+
+# --------------------------------------------------------------------------- 路由清单快照
+# 51 个端点的 (method, /api/path)。拆分前后必须完全一致；新增/删改会让它失败，
+# 需人工确认后更新基线——这正是契约的意义。
+EXPECTED_ROUTES: set[tuple[str, str]] = {
+    ("GET", "/api/health"),
+    ("GET", "/api/health/alerts"),
+    ("GET", "/api/spaces"),
+    ("POST", "/api/spaces"),
+    ("PUT", "/api/spaces/{space_id}"),
+    ("DELETE", "/api/spaces/{space_id}"),
+    ("GET", "/api/cameras"),
+    ("POST", "/api/cameras"),
+    ("PUT", "/api/cameras/{camera_id}"),
+    ("DELETE", "/api/cameras/{camera_id}"),
+    ("POST", "/api/cameras/{camera_id}/probe"),
+    ("POST", "/api/onvif/discover"),
+    ("POST", "/api/onvif/stream-uri"),
+    ("GET", "/api/cameras/{camera_id}/snapshot"),
+    ("POST", "/api/cameras/{camera_id}/start"),
+    ("POST", "/api/cameras/{camera_id}/stop"),
+    ("POST", "/api/cameras/{camera_id}/reset-cooldown"),
+    ("POST", "/api/cameras/{camera_id}/rules/{rule_id}/reset-cooldown"),
+    ("GET", "/api/dashboard"),
+    ("PUT", "/api/dashboard"),
+    ("GET", "/api/meta/defaults"),
+    ("GET", "/api/schema/rules"),
+    ("GET", "/api/rules"),
+    ("POST", "/api/rules"),
+    ("PUT", "/api/rules/{rule_id}"),
+    ("DELETE", "/api/rules/{rule_id}"),
+    ("GET", "/api/incidents"),
+    ("GET", "/api/incidents/search"),
+    ("GET", "/api/incidents/export.csv"),
+    ("PATCH", "/api/incidents/{incident_id}/note"),
+    ("PATCH", "/api/incidents/{incident_id}/annotation"),
+    ("GET", "/api/incidents/{incident_id}/annotations"),
+    ("POST", "/api/incidents/batch-annotate"),
+    ("POST", "/api/incidents/batch-delete"),
+    ("DELETE", "/api/incidents"),
+    ("DELETE", "/api/incidents/{incident_id}"),
+    ("GET", "/api/incidents/{incident_id}/frame"),
+    ("GET", "/api/incidents/{incident_id}/clip"),
+    ("GET", "/api/faces"),
+    ("GET", "/api/faces/photo/{name}/{filename}"),
+    ("DELETE", "/api/faces/photo/{name}/{filename}"),
+    ("POST", "/api/faces"),
+    ("POST", "/api/faces/reload"),
+    ("PUT", "/api/faces/rename"),
+    ("DELETE", "/api/faces/person/{name}"),
+    ("GET", "/api/status"),
+    ("POST", "/api/pipeline/sync"),
+    ("POST", "/api/evaluation/miss-reports"),
+    ("GET", "/api/evaluation/miss-reports"),
+    ("DELETE", "/api/evaluation/miss-reports/{report_id}"),
+    ("GET", "/api/evaluation/summary"),
+    ("GET", "/api/evaluation/export"),
+}
+
+
+def _route_snapshot() -> set[tuple[str, str]]:
+    from camwatch.api.routes import router
+
+    snap: set[tuple[str, str]] = set()
+    for r in router.routes:
+        if not isinstance(r, APIRoute):
+            continue
+        for m in (r.methods or set()):
+            if m not in {"HEAD", "OPTIONS"}:
+                snap.add((m, r.path))
+    return snap
+
+
+def test_contract_route_registry() -> None:
+    """路由清单：52 个端点的 (method, path) 完整且不变。"""
+    snap = _route_snapshot()
+    missing = EXPECTED_ROUTES - snap
+    extra = snap - EXPECTED_ROUTES
+    assert not missing, f"拆分/改动中丢失的路由: {sorted(missing)}"
+    assert not extra, f"出现未登记的新路由（确认后更新基线）: {sorted(extra)}"
+    assert len(snap) == 52, f"端点总数应为 52，实际 {len(snap)}"
+
+
+# --------------------------------------------------------------------------- 响应结构快照
+@pytest.fixture
+def api_client() -> Iterator[Any]:
+    """stub 模式的 TestClient，自带临时目录；退出时清理全局 state 与目录。"""
+    from fastapi.testclient import TestClient
+
+    from camwatch.api.deps import build_state, set_state
+    from camwatch.api.main import create_app
+    from camwatch.config import Settings
+
+    old = os.environ.get("CAMWATCH_STUB")
+    os.environ["CAMWATCH_STUB"] = "1"
+    tmp = Path(tempfile.mkdtemp(prefix="camwatch-api-contract-"))
+    settings = Settings(
+        db_path=str(tmp / "api.db"),
+        evidence_dir=str(tmp / "ev"),
+        face_dir=str(tmp / "faces"),
+        auto_start=False,
+        mqtt_enabled=False,
+        stream_buffer_s=0.0,
+    )
+    state = build_state(settings)
+    set_state(state)
+    app = create_app(settings)
+    try:
+        with TestClient(app) as client:
+            yield client
+    finally:
+        state.shutdown()
+        set_state(None)
+        if old is None:
+            os.environ.pop("CAMWATCH_STUB", None)
+        else:
+            os.environ["CAMWATCH_STUB"] = old
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_contract_health_response_shape(api_client: Any) -> None:
+    """/api/health 字段集合稳定（前端健康检查依赖）。"""
+    body = api_client.get("/api/health").json()
+    assert isinstance(body, dict)
+    required = {
+        "ok", "stub", "version", "timezone", "pose", "face",
+        "pose_ready", "face_ready", "detector_ready", "vlm_reachable", "errors",
+    }
+    assert required <= set(body), f"/api/health 缺少字段: {required - set(body)}"
+
+
+def test_contract_rules_response_shape(api_client: Any) -> None:
+    """/api/rules 列表项字段集合稳定（规则编辑器依赖）。"""
+    body = api_client.get("/api/rules").json()
+    assert isinstance(body, list) and body
+    item = body[0]
+    required = {
+        "id", "name", "trigger_mode", "trigger_classes", "enabled",
+        "confidence_threshold", "cooldown_s", "vlm_max_frames",
+    }
+    assert required <= set(item), f"规则项缺少字段: {required - set(item)}"
+
+
+def test_contract_rule_schema_response_shape(api_client: Any) -> None:
+    """/api/schema/rules 暴露规则字段元数据（单一事实来源端点）。"""
+    body = api_client.get("/api/schema/rules").json()
+    assert {"fields", "hints", "preset_rule_ids", "vlm_schema"} <= set(body)
+    assert isinstance(body["fields"], list) and len(body["fields"]) >= 30
+    # 每项字段元数据至少含 field/label/type/section
+    for item in body["fields"]:
+        assert {"field", "label", "type", "section"} <= set(item), f"字段元数据缺项: {item}"
+    # 预置规则 id 与 /api/meta/defaults 一致
+    assert set(body["preset_rule_ids"]) == {"fall", "stranger", "pet_appear", "window_open", "water_leak"}
+    # 数值字段带合法边界 + 单项说明（前端 input title 直接用）
+    with_limits = [f for f in body["fields"] if "limit" in f]
+    assert any(f["field"] == "idle_interval_s" for f in with_limits)
+    assert all(f.get("tip") for f in with_limits), "数值字段应带 tip 说明"
+    assert any(f.get("gate") == "trigger_mode:motion" for f in body["fields"])
+    # 关联说明由后端提供，前端直接渲染
+    assert len(body["hints"]) >= 7 and all(isinstance(h, str) and h for h in body["hints"])
+
+
+def test_contract_status_response_shape(api_client: Any) -> None:
+    """/api/status 是每摄像头状态行列表，字段稳定（状态面板依赖）。"""
+    body = api_client.get("/api/status").json()
+    assert isinstance(body, list)
+    if body:  # auto_start=False 时可能无 worker，列表可为空；有则校验字段
+        required = {"camera_id", "camera_name", "state", "rules", "incidents", "notify"}
+        assert required <= set(body[0]), f"状态行缺少字段: {required - set(body[0])}"
+
+
+def test_contract_frontend_assets(api_client: Any) -> None:
+    """阶段1 前端拆分契约：首页引用 CSS/JS，且脚本资源可加载、关键函数齐全。"""
+    html_resp = api_client.get("/")
+    html = html_resp.text
+    assert 'href="/static/style.css' in html, "首页应引用 style.css"
+    assert 'src="/static/app.js' in html, "首页应引用 app.js"
+    assert "cameraModal" in html, "编辑弹窗 DOM 应留在首页"
+    css = api_client.get("/static/style.css")
+    js = api_client.get("/static/app.js")
+    # 旧缓存防护：首页/入口/CSS 均 no-cache，且首页引用的入口资源带 ?v=<mtime> 版本参数，
+    # 避免浏览器残留旧版经典脚本 app.js（与 type=module 首页混用时内联 onclick 会整体失效）。
+    assert "no-cache" in html_resp.headers.get("cache-control", ""), "首页应 no-cache"
+    assert "?v=" in html and "/static/app.js?v=" in html and "/static/style.css?v=" in html, \
+        "入口资源应带版本参数"
+    assert "no-cache" in css.headers.get("cache-control", ""), "style.css 应 no-cache"
+    assert "no-cache" in js.headers.get("cache-control", ""), "app.js 应 no-cache"
+    assert css.status_code == 200 and "text/css" in css.headers.get("content-type", "")
+    assert js.status_code == 200 and "javascript" in js.headers.get("content-type", "")
+    # 阶段4：入口为 ES module，按职责加载 static/modules/*.js；逐个验证可加载 + 关键脚本齐全
+    assert 'type="module"' in html, "app.js 应以 type=module 加载"
+    module_names = (
+        "core", "media", "dashboard", "routing", "status", "spaces",
+        "cameras", "onvif", "rules", "incidents", "faces", "evaluation",
+    )
+    bundle = js.text
+    for name in module_names:
+        resp = api_client.get(f"/static/modules/{name}.js")
+        assert resp.status_code == 200, f"模块加载失败: {name}.js"
+        assert "javascript" in resp.headers.get("content-type", ""), f"模块 MIME 不对: {name}.js"
+        assert f"./modules/{name}.js" in js.text, f"入口未装配模块: {name}.js"
+        bundle += "\n" + resp.text
+    for token in ("function editCam", "tickCooldowns", "reloadAll", "reset-cooldown"):
+        assert token in bundle, f"前端脚本缺少关键函数: {token}"
+    # 阶段4：规则字段元数据来自 /api/schema/rules，前端不再保留第二份硬编码字段表
+    rules_js = api_client.get("/static/modules/rules.js").text
+    assert "/api/schema/rules" in rules_js and "applyRuleSchema" in rules_js, \
+        "rules.js 应从 /api/schema/rules 派生字段元数据"
+    assert "const RULE_FIELDS = [" not in rules_js, "rules.js 不应再硬编码 RULE_FIELDS"
+    assert "const RULE_FIELD_LIMITS = {" not in rules_js, "rules.js 不应再硬编码 RULE_FIELD_LIMITS"
+    # 阶段4：交互现代化契约（统一确认/输入弹窗、防重复提交、懒加载、弹窗 a11y）
+    core_js = api_client.get("/static/modules/core.js").text
+    assert 'id="confirmModal"' in html, "缺少统一确认弹窗 DOM"
+    for token in ("uiConfirm", "uiPrompt", "wrapBusy", "lazyLoadImages", "installModalA11y"):
+        assert token in core_js, f"core.js 缺少交互组件: {token}"
+    assert "BUSY_ACTIONS" in js.text and "installModalA11y" in js.text, "入口应装配 busy 包装与弹窗可访问性"
+    assert ".btn.busy" in css.text, "缺少按钮忙碌态样式"
+    # 原生 confirm()/prompt() 不应再出现在业务模块（仅 core 的 DOM 缺失兜底允许）
+    for name in module_names:
+        if name == "core":
+            continue
+        mod_text = api_client.get(f"/static/modules/{name}.js").text
+        assert "confirm(" not in mod_text.replace("uiConfirm(", ""), f"{name}.js 仍有原生 confirm"
+        assert "window.prompt(" not in mod_text, f"{name}.js 仍有原生 prompt"
+    # 移动端宽表不外泄：容器横向滚动 + 网格项 min-width:0
+    assert "min-width:0" in css.text and "#camBody,#ruleBody" in css.text, "缺少移动端宽表约束样式"
+    # 模块路由只接受单层固定文件名：不存在/非法名称必须 404
+    assert api_client.get("/static/modules/nope.js").status_code == 404
+    assert api_client.get("/static/modules/..%2Findex.html").status_code == 404
+    # 阶段3-4：响应式断点存在（移动端 767px 卡片式 + 中屏 1024px 两列）
+    assert "@media (max-width: 767px)" in css.text, "缺少移动端断点"
+    assert "@media (min-width: 768px) and (max-width: 1024px)" in css.text, "缺少中屏断点"

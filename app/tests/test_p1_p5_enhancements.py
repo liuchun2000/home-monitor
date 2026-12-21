@@ -261,6 +261,90 @@ def test_p3_face_independent_vote_and_band():
     passed.append("P3 人脸独立通路 + 不确定带放行 VLM 仲裁 + 跨帧投票")
 
 
+def test_p3_skip_frame_keeps_stranger_votes():
+    """skip（未检出/过小脸）帧不得清空已投陌生人票，否则走得快即可规避检测。
+
+    回归现场问题：14:21:54 单帧判陌生人投 1 票，其后多帧"未检出人脸/脸过小"
+    把票洗成 0，face_vote_frames=2 永远凑不够 → 检不出陌生人事件。
+    """
+    s, db, space = make_env(face_vote_frames=2, face_vote_window_s=8.0)
+    rule = fast_rule(use_face=True, face_threshold=0.45)
+    w = make_worker(rule, db, space, s)
+    rt = w.runtimes["stranger"]
+
+    # 第1帧：明确陌生人 → 投第1票
+    rt.face_decision = "stranger"
+    voted, _ = w._face_vote_step(rt, 1.0, True)
+    assert not voted and len(rt.face_votes) == 1, "第1票不应放行，应留存1票"
+
+    # 第2帧：skip（背对/低头/脸过小），passed=False → 票必须保留
+    rt.face_decision = "skip"
+    voted, _ = w._face_vote_step(rt, 2.0, False)
+    assert not voted and len(rt.face_votes) == 1, "skip 帧不应清空已投陌生人票"
+
+    # 连续多帧 skip 仍不清票（模拟走得快、中间多帧看不到脸）
+    for t in (3.0, 4.0, 5.0):
+        rt.face_decision = "skip"
+        w._face_vote_step(rt, t, False)
+    assert len(rt.face_votes) == 1, "连续 skip 帧仍应保留票"
+
+    # 再一帧明确陌生人 → 第2票，跨帧确认放行
+    rt.face_decision = "stranger"
+    voted, _ = w._face_vote_step(rt, 6.0, True)
+    assert voted, "skip 帧保留票后，第2张陌生人票应放行"
+    assert rt.face_votes == [], "放行后票应清空"
+
+    # known 帧（明确家人）必须清票——这是唯一合法的作废条件
+    rt.face_decision = "stranger"; w._face_vote_step(rt, 7.0, True)
+    rt.face_decision = "known"; w._face_vote_step(rt, 7.5, False)
+    assert rt.face_votes == [], "家人出现应清空票"
+
+    # 窗口过期：8s 窗口外的旧票应被淘汰
+    rt.face_decision = "stranger"; w._face_vote_step(rt, 20.0, True)
+    rt.face_decision = "skip"; w._face_vote_step(rt, 29.0, False)
+    assert rt.face_votes == [], "skip 帧也应淘汰窗口外旧票"
+
+    db.close()
+    passed.append("P3 skip 帧不清票（走得快无法规避）+ known 清票 + 窗口过期")
+
+
+def test_p3_degenerate_single_effective_frame_when_no_anchor():
+    """无法建锚时（轨迹开但脸太小）单张有效陌生人帧即确认；能建锚/轨迹关时保持多票。"""
+    s, db, space = make_env(face_vote_frames=2, face_vote_window_s=8.0,
+                            track_enabled=True, track_anchor_min_px=96.0)
+    rule = fast_rule(use_face=True, face_threshold=0.45)
+    w = make_worker(rule, db, space, s)
+
+    def one_vote(worker, face_px, track_on):
+        worker.track_enabled = track_on
+        rt = worker.runtimes["stranger"]
+        rt.face_votes = []
+        rt.face_decision = "stranger"
+        rt.gate_notes = {"face": {"stranger": {"similarity": 0.12, "face_px": face_px}}}
+        return worker._face_vote_step(rt, 1.0, True)
+
+    # 轨迹开 + 脸 26px < 建锚 96px → 无法建锚，退化单票放行
+    voted, _ = one_vote(w, 26.0, True)
+    assert voted, "无法建锚时单张有效帧应即确认"
+    # 轨迹开 + 脸 150px >= 96 → 能建锚，保持 2 票，单票不放行
+    voted, _ = one_vote(w, 150.0, True)
+    assert not voted, "能建锚时应保持多票门槛"
+    # 轨迹关 + 脸 26px → 保持原多票语义，不退化
+    voted, _ = one_vote(w, 26.0, False)
+    assert not voted, "轨迹关闭时不应退化，仍按 face_vote_frames"
+    # 取不到质量信号 → 保持多票，不退化
+    w.track_enabled = True
+    rt = w.runtimes["stranger"]
+    rt.face_votes = []
+    rt.face_decision = "stranger"
+    rt.gate_notes = {"face": {"stranger": {"similarity": 0.12}}}
+    voted, _ = w._face_vote_step(rt, 1.0, True)
+    assert not voted, "无 face_px 信号时不应退化"
+
+    db.close()
+    passed.append("P3 无法建锚退化单帧确认 + 能建锚/轨迹关保持多票")
+
+
 def test_p3_roi_union():
     frame = np.zeros((360, 640, 3), dtype="uint8")
     a, b = (10, 10, 40, 80), (100, 100, 140, 180)
