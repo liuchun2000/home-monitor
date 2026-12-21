@@ -104,6 +104,31 @@ def valid_face_name(name: Any) -> bool:
     return bool(n) and n not in (".", "..") and "/" not in n and "\\" not in n and Path(n).name == n
 
 
+def _top_reference_photos(best_emb: Any, gallery: dict, top_k: int) -> list[dict[str, Any]]:
+    """用最像家人的向量与家人库每张原始照片比对，取全局 top-K。
+
+    纯计算，从 InsightFaceRecognizer.recognize 提取；numpy 延迟导入以保持
+    「无 insightface 环境仍可 import 本模块」的特性。
+    """
+    if top_k <= 0 or best_emb is None:
+        return []
+    import numpy as np
+
+    scored: list[tuple[float, str, str]] = []
+    for name, ref in gallery.items():
+        photos = ref.get("photos", []) if isinstance(ref, dict) else []
+        for ph in photos:
+            pemb = ph.get("emb")
+            if pemb is None:
+                continue
+            scored.append((float(np.dot(best_emb, pemb)), name, str(ph.get("path", ""))))
+    scored.sort(key=lambda t: t[0], reverse=True)
+    return [
+        {"name": n, "similarity": max(0.0, s), "path": p}
+        for s, n, p in scored[:top_k]
+    ]
+
+
 @dataclass
 class FaceAssessment:
     """一次人脸比对的结果。
@@ -650,21 +675,7 @@ class InsightFaceRecognizer:
 
         # 不确定带辅助：用"最像家人的那张脸"的向量，与家人库逐张原始 photo 向量比对，
         # 取全局 top-K（姓名/相似度/图片路径），供不确定带连同监控帧一起送 VLM 辅助比对。
-        reference_photos: list[dict[str, Any]] = []
-        if reference_top_k > 0 and best_emb is not None:
-            scored: list[tuple[float, str, str]] = []
-            for name, ref in gallery.items():
-                photos = ref.get("photos", []) if isinstance(ref, dict) else []
-                for ph in photos:
-                    pemb = ph.get("emb")
-                    if pemb is None:
-                        continue
-                    scored.append((float(np.dot(best_emb, pemb)), name, str(ph.get("path", ""))))
-            scored.sort(key=lambda t: t[0], reverse=True)
-            reference_photos = [
-                {"name": n, "similarity": max(0.0, s), "path": p}
-                for s, n, p in scored[:reference_top_k]
-            ]
+        reference_photos = _top_reference_photos(best_emb, gallery, reference_top_k)
 
         known = best_sim >= thr
         strangers = [p for p in per_face if not p["known"]]

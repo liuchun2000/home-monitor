@@ -151,3 +151,38 @@
   .adv-group[open]>summary::before{transform:rotate(90deg)}
   .adv-group>summary .muted{font-weight:400;font-size:11px}
   .adv-group>.formgrid{margin-top:10px}
+  /* ===== 响应式（阶段3-4）：纯布局断点，不涉及任何判定/交互逻辑 ===== */
+  @media (max-width: 767px){
+    /* 侧栏改顶部横排导航，主区占满整宽 */
+    #app{grid-template-columns:1fr}
+    aside{position:static;height:auto;display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;padding:10px 12px}
+    aside h1{margin:0;font-size:14px}
+    aside .sub{margin:0;flex:1 1 100%;order:9}
+    nav#nav{display:flex;flex-wrap:wrap;gap:4px;flex:1 1 100%}
+    nav button{display:inline-block;width:auto;margin:0;padding:6px 10px;font-size:13px}
+    main{padding:12px 12px 48px;max-width:100%}
+    header.top{flex-direction:column;align-items:flex-start;gap:6px}
+    .card{padding:12px}
+    .dash-grid,.dash-grid.cols-2,.dash-grid.cols-3{grid-template-columns:1fr}
+    .formgrid{grid-template-columns:1fr}
+    .field{min-width:100%}
+    .modal{padding:14px 8px}
+    .modal .box{padding:14px}
+    /* 事件列表：窄屏把表格行改成卡片式（隐藏表头、逐单元格纵向排布，保持横向可读） */
+    #incBody{overflow-x:visible}
+    .inc-table{min-width:0;table-layout:auto;display:block}
+    .inc-table thead{display:none}
+    .inc-table tbody{display:block}
+    .inc-table tr{display:block;border:1px solid var(--line);border-radius:10px;padding:8px 10px;margin-bottom:10px;background:#fff}
+    .inc-table td{display:block;width:auto;padding:3px 0;border:0}
+    .inc-table tr:last-child td{border-bottom:0}
+    .inc-table .inc-evid .thumb{width:100%;max-width:240px;height:auto}
+    /* 状态/管道表：窄屏允许内部横向滚动，避免列被压扁 */
+    .status-table{min-width:760px}
+  }
+  @media (min-width: 768px) and (max-width: 1024px){
+    /* 中等屏：看板两列，侧栏略收窄 */
+    #app{grid-template-columns:168px 1fr}
+    .dash-grid{grid-template-columns:repeat(2,1fr)}
+    .dash-grid.cols-1{grid-template-columns:1fr}
+  }

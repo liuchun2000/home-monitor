@@ -251,6 +251,108 @@ def test_contract_emit_candidate_review_fields(tmp_env: tuple[Any, Any, Any]) ->
         w.stop()
 
 
+# --------------------------------------------------------------------------- 阶段3：纯计算 helper
+def test_contract_face_note_summary_pure() -> None:
+    """_face_note_summary 从人脸快照算出逐脸名/相似度文案/一致性，纯函数无副作用。"""
+    from camwatch.pipeline.worker_parts._vlm import _face_note_summary
+
+    note = {
+        "best_name": "家人", "similarity": 0.72,
+        "per_face": [{"best_name": "家人"}, {"best_name": "访客"}, {"best_name": ""}],
+        "_decision": "stranger",
+    }
+    names, sim_text, agreement = _face_note_summary(note, is_event=False)
+    assert names == "家人、访客", "逐脸名应去重去空并排序"
+    assert "家人 sim=0.72" in sim_text
+    # agreement = (face_stranger == is_event)：人脸判陌生人、VLM 未命中 → 不一致
+    assert agreement == "不一致", "人脸陌生人 + VLM 未命中 = 不一致"
+    assert _face_note_summary(note, is_event=True)[2] == "一致"
+    assert _face_note_summary({}, False)[2] == "无人脸门控"
+
+
+def test_contract_pose_gate_text_pure() -> None:
+    """_pose_gate_text 只拼日志文案，空快照返回空串。"""
+    from camwatch.pipeline.worker_parts._vlm import _pose_gate_text
+
+    assert _pose_gate_text({}) == ""
+    text = _pose_gate_text({"score": 0.91, "angle_deg": 80.2, "aspect": 2.89})
+    assert "score=0.91" in text and "躯干=80°" in text and "宽高比=2.89" in text
+
+
+def test_contract_classify_per_face_pure() -> None:
+    """_classify_per_face 三档分类：sim<ceiling 陌生人，>=ceiling 不确定，known 跳过。"""
+    from camwatch.pipeline.worker_parts._gate import _classify_per_face
+
+    faces = [
+        {"best_name": "A", "similarity": 0.1, "known": False},
+        {"best_name": "B", "similarity": 0.3, "known": False},
+        {"best_name": "C", "similarity": 0.9, "known": True},
+    ]
+    strangers, uncertain, unmatched = _classify_per_face(faces, 0.2)
+    assert [p["best_name"] for p in strangers] == ["A"]
+    assert [p["best_name"] for p in uncertain] == ["B"]
+    assert [p["best_name"] for p in unmatched] == ["A", "B"]
+
+
+def test_contract_face_detail_lines_pure() -> None:
+    """_face_detail_lines 逐脸文案，空 best_name 用「未知」。"""
+    from camwatch.pipeline.worker_parts._gate import _face_detail_lines
+
+    text = _face_detail_lines([
+        {"best_name": "家人", "similarity": 0.72},
+        {"best_name": "", "similarity": 0.11},
+    ])
+    assert "家人(sim=0.72)" in text and "未知(sim=0.11)" in text
+
+
+def test_contract_top_reference_photos_pure() -> None:
+    """_top_reference_photos 按余弦相似度取全局 top-K，top_k<=0 返回空。"""
+    import numpy as np
+    from camwatch.vision.face import _top_reference_photos
+
+    emb = np.array([1.0, 0.0], dtype="float32")
+    gallery = {
+        "家人": {"photos": [
+            {"emb": np.array([1.0, 0.0], dtype="float32"), "path": "a.jpg"},
+            {"emb": np.array([0.9, 0.1], dtype="float32"), "path": "b.jpg"},
+        ]},
+        "邻居": {"photos": [
+            {"emb": np.array([0.2, 0.98], dtype="float32"), "path": "c.jpg"},
+        ]},
+    }
+    top = _top_reference_photos(emb, gallery, 2)
+    assert len(top) == 2
+    assert top[0]["name"] == "家人" and top[0]["similarity"] > 0.85
+    assert top[0]["path"] in ("a.jpg", "b.jpg")
+    assert _top_reference_photos(emb, gallery, 0) == []
+    assert _top_reference_photos(None, gallery, 3) == []
+
+
+def test_contract_gate_source_text_pure() -> None:
+    """_gate_source_text 算出触发来源与门控依据文案，纯计算。"""
+    from camwatch.pipeline.worker_parts._schedule import _gate_source_text
+
+    class _D:
+        def __init__(self, c): self.class_name = c
+
+    # YOLO 命中
+    src, gate = _gate_source_text([_D("person"), _D("person")], {}, False, False)
+    assert "YOLO 命中关联物 [person]" in src and gate == ""
+    # 姿态门控
+    src, gate = _gate_source_text([], {"pose": {"score": 0.9}}, True, False)
+    assert "姿态模型检出" in src and "姿态确认倒地(0.9)" in gate
+    # 人脸库空
+    _, gate = _gate_source_text([_D("person")], {"face": {"gallery_empty": True}}, False, False)
+    assert "家人库空" in gate
+    # 人脸确认陌生人
+    _, gate = _gate_source_text(
+        [_D("person")],
+        {"face": {"stranger": {"similarity": 0.12}, "vote_frames": 3, "unknown_band": 0.24}},
+        False, False,
+    )
+    assert "人脸确认陌生人(sim=0.12" in gate and "跨帧 3 票" in gate
+
+
 if __name__ == "__main__":
     # 也支持直接运行（与旧脚本习惯一致）；pytest 下由 fixture 注入 tmp_env。
     import pytest as _pytest

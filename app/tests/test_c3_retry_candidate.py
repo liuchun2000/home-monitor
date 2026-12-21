@@ -238,9 +238,15 @@ def test_c3_2_overflow_priority():
     for t in ts: t.start()
     for t in ts: t.join()
     st = ex.stats()
-    # 并发 1 + 队列 2 → 最多 3 个被接纳（1 在途 + 2 等待），其余溢出
-    assert 2 <= st["completed"] <= 3, f"并发1+队列2 应完成 2~3 个，实际 {st}"
+    # 容量约束是「瞬时」的：同刻最多 1 在途 + 2 等待。dispatcher 会不断取走任务
+    # 腾出队列位，因此完成总数可以 >3（实测常见 3~4）——不能用「总完成数」当容量。
+    # 真正的容量不变式是 max_inflight / max_queued（已由调度器记录）。
+    assert st["max_inflight"] <= 1, f"并发上限应为 1，实际 {st['max_inflight']}"
+    assert st["max_queued"] <= 2, f"等待位上限应为 2，实际 {st['max_queued']}"
+    assert st["completed"] >= 2, f"并发1+队列2 至少应完成 2 个，实际 {st}"
     assert any(v[1] == "queue_full" for v in results.values()), "溢出应返回 queue_full"
+    # 守恒：5 次提交 ∈ 完成 / 被高优先级挤占 / 队列满被丢弃
+    assert st["completed"] + st["displaced"] + st["dropped"] == 5, f"任务数不守恒: {st}"
     # 最高优先级 a/c 应被保留（不被低优先级挤掉）
     assert results["a"][0] and results["c"][0], f"高优先级应优先完成: {results}"
     ex.close()

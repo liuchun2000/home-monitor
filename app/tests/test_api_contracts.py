@@ -52,6 +52,7 @@ EXPECTED_ROUTES: set[tuple[str, str]] = {
     ("GET", "/api/dashboard"),
     ("PUT", "/api/dashboard"),
     ("GET", "/api/meta/defaults"),
+    ("GET", "/api/schema/rules"),
     ("GET", "/api/rules"),
     ("POST", "/api/rules"),
     ("PUT", "/api/rules/{rule_id}"),
@@ -99,13 +100,13 @@ def _route_snapshot() -> set[tuple[str, str]]:
 
 
 def test_contract_route_registry() -> None:
-    """路由清单：51 个端点的 (method, path) 完整且不变。"""
+    """路由清单：52 个端点的 (method, path) 完整且不变。"""
     snap = _route_snapshot()
     missing = EXPECTED_ROUTES - snap
     extra = snap - EXPECTED_ROUTES
     assert not missing, f"拆分/改动中丢失的路由: {sorted(missing)}"
     assert not extra, f"出现未登记的新路由（确认后更新基线）: {sorted(extra)}"
-    assert len(snap) == 51, f"端点总数应为 51，实际 {len(snap)}"
+    assert len(snap) == 52, f"端点总数应为 52，实际 {len(snap)}"
 
 
 # --------------------------------------------------------------------------- 响应结构快照
@@ -168,6 +169,22 @@ def test_contract_rules_response_shape(api_client: Any) -> None:
     assert required <= set(item), f"规则项缺少字段: {required - set(item)}"
 
 
+def test_contract_rule_schema_response_shape(api_client: Any) -> None:
+    """/api/schema/rules 暴露规则字段元数据（单一事实来源端点）。"""
+    body = api_client.get("/api/schema/rules").json()
+    assert {"fields", "hints", "preset_rule_ids", "vlm_schema"} <= set(body)
+    assert isinstance(body["fields"], list) and len(body["fields"]) >= 30
+    # 每项字段元数据至少含 field/label/type/section
+    for item in body["fields"]:
+        assert {"field", "label", "type", "section"} <= set(item), f"字段元数据缺项: {item}"
+    # 预置规则 id 与 /api/meta/defaults 一致
+    assert set(body["preset_rule_ids"]) == {"fall", "stranger", "pet_appear", "window_open", "water_leak"}
+    # 数值字段带合法边界
+    with_limits = [f for f in body["fields"] if "limit" in f]
+    assert any(f["field"] == "idle_interval_s" for f in with_limits)
+    assert any(f.get("gate") == "trigger_mode:motion" for f in body["fields"])
+
+
 def test_contract_status_response_shape(api_client: Any) -> None:
     """/api/status 是每摄像头状态行列表，字段稳定（状态面板依赖）。"""
     body = api_client.get("/api/status").json()
@@ -189,3 +206,6 @@ def test_contract_frontend_assets(api_client: Any) -> None:
     assert js.status_code == 200 and "javascript" in js.headers.get("content-type", "")
     for token in ("function editCam", "tickCooldowns", "reloadAll", "reset-cooldown"):
         assert token in js.text, f"app.js 缺少关键脚本: {token}"
+    # 阶段3-4：响应式断点存在（移动端 767px 卡片式 + 中屏 1024px 两列）
+    assert "@media (max-width: 767px)" in css.text, "缺少移动端断点"
+    assert "@media (min-width: 768px) and (max-width: 1024px)" in css.text, "缺少中屏断点"

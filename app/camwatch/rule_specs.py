@@ -216,6 +216,91 @@ def stranger_uncertain_prompt(
     return directive + "\n" + strip_stranger_misleading(base_prompt)
 
 
+# --------------------------------------------------------------------------- 规则字段展示元数据
+# 通过 GET /api/schema/rules 暴露给前端/新客户端，作为「一个事件类型有哪些可配字段、
+# 各自类型/边界/联动」的权威来源。与 models.EventRule 的字段一一对应。
+#
+# 说明：当前前端 app.js 仍保留等价的硬编码（RULE_FIELDS / RULE_FIELD_LIMITS /
+# GATED_FIELDS），本 schema 是第一步——先建立权威端点，前端可渐进迁移；
+# 现在切换前端渲染会有回归风险，故保持一致但不改动前端。
+#
+# 每项：field=字段名，label=中文标签，type=控件类型，section=common/advanced，
+# limit=数值边界(可选)，gate=依赖开关/下拉(可选)。
+
+RULE_FIELD_SCHEMA: list[dict[str, Any]] = [
+    # 通用
+    {"field": "name", "label": "名称", "type": "text", "section": "common"},
+    {"field": "description", "label": "说明", "type": "text", "section": "common"},
+    {"field": "trigger_mode", "label": "触发方式", "type": "select:object,schedule,motion", "section": "common"},
+    {"field": "trigger_classes", "label": "关联物(逗号分隔)", "type": "csv", "section": "common"},
+    {"field": "severity", "label": "级别", "type": "select:info,low,medium,high,critical", "section": "common"},
+    {"field": "cooldown_s", "label": "冷却(s)", "type": "number", "section": "common",
+     "limit": {"min": 0, "max": 86400, "step": 0.01, "unit": "s"}},
+    {"field": "use_face", "label": "启用人脸初筛", "type": "bool", "section": "common"},
+    {"field": "face_empty_as_stranger", "label": "家人库空时见到人即陌生人", "type": "bool",
+     "section": "common", "gate": "use_face"},
+    {"field": "face_authoritative", "label": "以人脸比对为准（不调用 VLM）", "type": "bool",
+     "section": "common", "gate": "use_face"},
+    {"field": "save_evidence", "label": "保存证据图", "type": "bool", "section": "common"},
+    # 高级
+    {"field": "idle_interval_s", "label": "巡检周期(s)", "type": "number", "section": "advanced",
+     "limit": {"min": 0.01, "max": 3600, "step": 0.01, "unit": "s"}},
+    {"field": "active_interval_s", "label": "触发后周期(s)", "type": "number", "section": "advanced",
+     "limit": {"min": 0.01, "max": 60, "step": 0.01, "unit": "s"}},
+    {"field": "pre_buffer_s", "label": "触发前缓冲(s)", "type": "number", "section": "advanced",
+     "limit": {"min": 0, "max": 300, "step": 0.01, "unit": "s"}},
+    {"field": "window_s", "label": "窗口时长(s)", "type": "number", "section": "advanced",
+     "limit": {"min": 0, "max": 3600, "step": 0.01, "unit": "s"}},
+    {"field": "vlm_max_frames", "label": "送 VLM 帧数", "type": "number", "section": "advanced",
+     "limit": {"min": 1, "max": 32, "step": 1, "unit": "帧"}},
+    {"field": "confidence_threshold", "label": "VLM 置信阈值", "type": "number", "section": "advanced",
+     "limit": {"min": 0, "max": 1, "step": 0.01, "unit": ""}},
+    {"field": "object_min_confidence", "label": "关联物最低置信度", "type": "number", "section": "advanced",
+     "limit": {"min": 0, "max": 1, "step": 0.01, "unit": ""}},
+    {"field": "use_pose", "label": "启用姿态初筛", "type": "bool", "section": "advanced"},
+    {"field": "pose_fall_threshold", "label": "倒地分阈值", "type": "number", "section": "advanced",
+     "limit": {"min": 0, "max": 1, "step": 0.01, "unit": ""}, "gate": "use_pose"},
+    {"field": "pose_confirm_s", "label": "持续确认(s)", "type": "number", "section": "advanced",
+     "limit": {"min": 0, "max": 60, "step": 0.01, "unit": "s"}, "gate": "use_pose"},
+    {"field": "face_threshold", "label": "人脸相似度阈值", "type": "number", "section": "advanced",
+     "limit": {"min": 0, "max": 1, "step": 0.01, "unit": ""}, "gate": "use_face"},
+    {"field": "face_min_px", "label": "人脸最小像素(留空用全局)", "type": "number", "section": "advanced",
+     "limit": {"min": 4, "max": 4000, "step": 1, "unit": "px"}},
+    {"field": "motion_hold_s", "label": "运动保持(s)·C1", "type": "number", "section": "advanced",
+     "limit": {"min": 0.1, "max": 120, "step": 0.1, "unit": "s"}, "gate": "trigger_mode:motion"},
+    {"field": "motion_threshold", "label": "运动帧差阈值·C1", "type": "number", "section": "advanced",
+     "limit": {"min": 0.001, "max": 1, "step": 0.001, "unit": ""}, "gate": "trigger_mode:motion"},
+    {"field": "candidate_first", "label": "候选先行告警·C2", "type": "bool", "section": "advanced"},
+    {"field": "candidate_notify", "label": "粗判立即发告警·C2增强", "type": "bool", "section": "advanced"},
+    {"field": "verdict_key", "label": "判定字段", "type": "text", "section": "advanced"},
+    {"field": "verdict_value", "label": "判定命中值", "type": "text", "section": "advanced"},
+    {"field": "confidence_key", "label": "置信字段", "type": "text", "section": "advanced"},
+    {"field": "vlm_schema", "label": "VLM 输出 Schema (JSON)", "type": "json", "section": "advanced"},
+    {"field": "vlm_prompt", "label": "VLM 提示词", "type": "textarea", "section": "advanced"},
+]
+
+# 表单顶部的字段关联提示（静态文案，与 models validator 口径一致）
+RULE_FIELD_HINTS: list[str] = [
+    "触发方式与窗口：object/motion 才有加密采样+时序窗口，要求窗口时长>0；schedule 是单帧快照。",
+    "加密周期 < 窗口时长：否则窗口只剩 1 帧，VLM 看不到过程；建议加密周期 ≤ 窗口的 1/3。",
+    "C1 运动触发：运动保持应 ≥ 持续确认+窗口时长；需全局 CAMWATCH_MOTION_ENABLED=1。",
+    "持续确认在巡检节拍上累计，不是连续采样；确认时长小于巡检周期时延迟≈2×巡检周期。",
+    "C2 候选先行：门控通过先落候选事件；粗判告警开=<3s 告警、VLM 复核只更新状态；关=只落本地不告警。",
+    "前置缓冲超过环形缓冲能力（ring_max_frames ÷ prefetch_fps）会被截断。",
+    "VLM 输出契约：判定字段/置信字段必须在 Schema.properties 内；判定命中值类型要与字段 type 一致。",
+]
+
+
+def rule_schema_payload() -> dict[str, Any]:
+    """组装 GET /api/schema/rules 的响应：字段元数据 + 预置规则 + 默认契约。"""
+    return {
+        "fields": RULE_FIELD_SCHEMA,
+        "hints": RULE_FIELD_HINTS,
+        "preset_rule_ids": [r["id"] for r in PRESET_RULES],
+        "vlm_schema": DEFAULT_VLM_SCHEMA,
+    }
+
+
 __all__ = [
     "DEFAULT_VLM_SCHEMA",
     "DEFAULT_PROMPT",
@@ -226,4 +311,7 @@ __all__ = [
     "strip_stranger_misleading",
     "stranger_confirmed_prompt",
     "stranger_uncertain_prompt",
+    "RULE_FIELD_SCHEMA",
+    "RULE_FIELD_HINTS",
+    "rule_schema_payload",
 ]

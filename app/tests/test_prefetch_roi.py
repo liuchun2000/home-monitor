@@ -19,6 +19,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -30,7 +31,7 @@ from camwatch.models import Camera, CameraRule, EventRule, Space, TriggerMode  #
 from camwatch.pipeline.sampler import CameraWorker           # noqa: E402
 from camwatch.streaming.synthetic import SyntheticStream     # noqa: E402
 from camwatch.vision import roi as R                         # noqa: E402
-from camwatch.vision.detector import StubDetector            # noqa: E402
+from camwatch.vision.detector import Detection, StubDetector  # noqa: E402
 from camwatch.vision.vlm import StubVlm                      # noqa: E402
 
 passed: list[str] = []
@@ -112,10 +113,30 @@ def test_roi_skipped_for_large_box():
 
 # --------------------------------------------------------------------------- 4/5. 预取攒帧 + 窗口
 def test_prefetch_window():
-    """巡检间隔很长(5s)，但预取线程在后台攒小图；触发时窗口应含触发前预取帧。"""
+    """巡检期预取线程在后台攒小图；触发时窗口应含触发前预取帧。
+
+    修复 flaky：触发时机改由「预取帧状态」驱动（攒够 PREFETCH_READY 才命中），
+    不再用固定次数的空检折算时间——消除对线程调度/CPU 负载的时间假设。
+    保留 calls<200 上限防死等：若预取真坏了，deadline 到、断言仍会失败暴露。
+    """
     s, db, space, tmp = make_env(prefetch=True)
-    # 前 20 次检测无命中，第 21 次命中——给预取线程足够时间攒帧
-    script = [[] for _ in range(20)] + [["person"]]
+    PREFETCH_READY = 6
+    holder: dict[str, Any] = {}
+
+    class _ReadyThenPersonDetector:
+        """预取帧攒到 PREFETCH_READY 前不命中，之后每帧都命中 person。"""
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def detect(self, frame: Any) -> list[Detection]:
+            self.calls += 1
+            w = holder.get("w")
+            if w is not None and self.calls < 200:
+                if w.get_status().prefetch_frames < PREFETCH_READY:
+                    return []
+            return [Detection("person", 0.9)]
+
     rule = EventRule(
         id="fall", name="摔倒", trigger_classes=["person"],
         idle_interval_s=0.15, active_interval_s=0.05, pre_buffer_s=0.4,
@@ -124,12 +145,13 @@ def test_prefetch_window():
     )
     cam = Camera(name="cam", space_id=space.id, rules=[CameraRule(rule_id="fall")])
     w = CameraWorker(
-        cam, [rule], s, db, StubDetector(script),
+        cam, [rule], s, db, _ReadyThenPersonDetector(),
         StubVlm([{"is_event": True, "confidence": 0.9, "reason": "ok"}]),
         stream_factory=lambda: SyntheticStream(fps=40),
     )
+    holder["w"] = w
     w.start()
-    deadline = time.time() + 8
+    deadline = time.time() + 10
     while time.time() < deadline:
         if w.get_status().incidents >= 1:
             break

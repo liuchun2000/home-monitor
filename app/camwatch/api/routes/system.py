@@ -42,7 +42,9 @@ from ...models import (
     SpaceBase,
 )
 from ...recording import resolve_clip_path
-from ...rule_specs import DEFAULT_PROMPT, DEFAULT_VLM_SCHEMA, PRESET_RULES
+from ...rule_specs import (
+    DEFAULT_PROMPT, DEFAULT_VLM_SCHEMA, PRESET_RULES, rule_schema_payload,
+)
 from ...streaming.source import VideoStream, resolve_url
 from ...timeutil import get_timezone_name, normalize_time_bound, now_local
 from ..deps import AppState, get_state
@@ -185,6 +187,15 @@ def get_defaults() -> dict[str, Any]:
         "preset_rule_ids": [r["id"] for r in PRESET_RULES],
     }
 
+
+@router.get("/schema/rules")
+def get_rule_schema() -> dict[str, Any]:
+    """规则字段元数据（唯一来源 rule_specs.py）：字段类型/边界/联动 + 预置规则 + 默认契约。
+
+    供前端/新客户端自动渲染规则配置表单，避免字段定义散落在前端硬编码两处。
+    当前前端仍用等价硬编码渲染（渐进迁移），本端点是权威来源。
+    """
+    return rule_schema_payload()
 
 
 @router.get("/status")
