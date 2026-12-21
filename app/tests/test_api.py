@@ -55,9 +55,12 @@ def main() -> None:
     assert 'type="module"' in r.text, "app.js 应以 ES module 方式加载"
     entry_js = client.get("/static/app.js").text
     cameras_js = client.get("/static/modules/cameras.js").text
+    incidents_js = client.get("/static/modules/incidents.js").text
     status_js = client.get("/static/modules/status.js").text
     assert "cameraModal" in r.text and "function editCam" in cameras_js, "摄像头编辑弹窗与脚本应随页面提供"
     assert "tickCooldowns" in status_js and "reset-cooldown" in status_js, "冷却倒计时与重置入口应随页面提供"
+    assert "api('/api/status')" in cameras_js and "resetCooldown" in cameras_js and "data-cooldown-until" in cameras_js, "冷却倒计时与重置应挂在摄像头列表的绑定规则上"
+    assert "/api/status" not in incidents_js and "resetCooldown" not in incidents_js and "cooldown-countdown" not in incidents_js, "事件记录页不应再展示或操作冷却"
     assert entry_js.lstrip().startswith("/*") and "./modules/core.js" in entry_js, "入口应装配 ES modules"
     h = client.get("/api/health").json()
     assert h["stub"] is True, "应为演示模式"

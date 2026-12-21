@@ -4,7 +4,7 @@ import { closeLiveModal } from './media.js';
 import { loadDashboard, releaseDashUrls } from './dashboard.js';
 import { loadStatus, tickCooldowns } from './status.js';
 import { loadSpaces } from './spaces.js';
-import { loadCameras } from './cameras.js';
+import { loadCameras, refreshCameraCooldowns } from './cameras.js';
 import { loadRules } from './rules.js';
 import { loadIncidents } from './incidents.js';
 import { loadFaces } from './faces.js';
@@ -52,10 +52,13 @@ export function loadView() {
   if (S.view === 'incidents') {
     loadIncidents();
     S.timer = setInterval(loadIncidents, 5000);
-    S.cooldownTimer = setInterval(tickCooldowns, 1000);  // 按钮旁冷却倒计时逐秒刷新
   }
   if (S.view === 'evaluation') loadEvaluation();
-  if (S.view === 'cameras') loadCameras();
+  if (S.view === 'cameras') {
+    loadCameras();
+    S.timer = setInterval(refreshCameraCooldowns, 5000);
+    S.cooldownTimer = setInterval(tickCooldowns, 1000);  // 绑定规则旁冷却倒计时逐秒刷新
+  }
   if (S.view === 'rules') loadRules();
   if (S.view === 'spaces') loadSpaces();
   if (S.view === 'faces') loadFaces();

@@ -2,10 +2,40 @@
 import { $, S, api, esc, maskUrlPassword, toast, togglePwd, uiConfirm } from './core.js';
 import { openLiveStream } from './media.js';
 import { fillSpaceSelect } from './spaces.js';
+import { cooldownRemaining, tickCooldowns } from './status.js';
 
 /* ---------------- cameras ---------------- */
+function boundRuleHtml(cameraId, ruleId, ruleName, untilWall) {
+  const remain = cooldownRemaining(untilWall);
+  return `<span class="rule-binding"><span class="tag">${esc(ruleName || ruleId)}</span>${remain > 0
+    ? `<span class="tag warn cooldown-countdown" data-cooldown-until="${untilWall}" data-cooldown-camera="${esc(cameraId)}" data-cooldown-rule="${esc(ruleId)}" title="该绑定规则仍在冷却，重置可立即恢复巡检">冷却 ${remain}s</span><button type="button" class="btn sm" title="仅重置该摄像头下此规则的冷却" onclick="resetCooldown('${esc(cameraId)}','${esc(ruleId)}')">重置</button>`
+    : ''}</span>`;
+}
+
+function cameraRulesHtml(camera, ruleName, cooldownByRule) {
+  return (camera.rules || []).map(r => boundRuleHtml(
+    camera.id, r.rule_id, ruleName[r.rule_id] || r.rule_id,
+    cooldownByRule.get(JSON.stringify([camera.id, r.rule_id])) || 0,
+  )).join(' ') || '<span class="muted">无</span>';
+}
+
+function cooldownMapFromStatus(statusRows) {
+  const cooldownByRule = new Map();
+  for (const row of statusRows || []) {
+    for (const rule of row.rules || []) {
+      if (rule.state !== 'cooldown') continue;
+      const key = JSON.stringify([row.camera_id, rule.rule_id]);
+      const until = Number(rule.cooldown_until_wall) || 0;
+      cooldownByRule.set(key, Math.max(cooldownByRule.get(key) || 0, until));
+    }
+  }
+  return cooldownByRule;
+}
+
 export async function loadCameras() {
-  [S.cameras, S.spaces, S.rules] = await Promise.all([api('/api/cameras'), api('/api/spaces'), api('/api/rules')]);
+  [S.cameras, S.spaces, S.rules, S.status] = await Promise.all([
+    api('/api/cameras'), api('/api/spaces'), api('/api/rules'), api('/api/status'),
+  ]);
   fillSpaceSelect();
   $('camRules').innerHTML = S.rules.map(r =>
     `<label class="chk"><input type="checkbox" value="${r.id}" ${['fall','stranger','pet_appear','window_open','water_leak'].includes(r.id) ? 'checked' : ''}/> ${esc(r.name)}</label>`
@@ -13,6 +43,7 @@ export async function loadCameras() {
 
   const spaceName = Object.fromEntries(S.spaces.map(s => [s.id, s.name]));
   const ruleName = Object.fromEntries(S.rules.map(r => [r.id, r.name]));
+  const cooldownByRule = cooldownMapFromStatus(S.status);
   $('camBody').className = S.cameras.length ? '' : 'empty';
   if (!S.cameras.length) { $('camBody').textContent = '还没有摄像头。'; return; }
   $('camBody').innerHTML = `<table><thead><tr><th>名称</th><th>空间</th><th>来源</th><th>拉流地址</th><th>连接寿命</th><th>规则</th><th></th></tr></thead><tbody>
@@ -22,7 +53,7 @@ export async function loadCameras() {
       <td><span class="tag">${esc(c.source_type)}</span></td>
       <td class="mono" style="max-width:280px;word-break:break-all">${esc(maskUrlPassword(c.pull_url) || '—')}</td>
       <td class="mono">${fmtMaxAge(c.stream_max_age_s)}</td>
-      <td>${(c.rules || []).map(r => `<span class="tag">${esc(ruleName[r.rule_id] || r.rule_id)}</span>`).join(' ') || '<span class="muted">无</span>'}</td>
+      <td data-camera-rules="${esc(c.id)}">${cameraRulesHtml(c, ruleName, cooldownByRule)}</td>
       <td style="white-space:nowrap">
         <button class="btn sm primary" onclick="openLiveStream('${c.id}')">实时监控</button>
         <button class="btn sm" onclick="editCam('${c.id}')">编辑</button>
@@ -30,6 +61,21 @@ export async function loadCameras() {
         <button class="btn sm" onclick="toggleCam('${c.id}', ${!c.enabled})">${c.enabled ? '停用' : '启用'}</button>
         <button class="btn sm danger" onclick="delCam('${c.id}')">删除</button>
       </td></tr>`).join('')}</tbody></table>`;
+  tickCooldowns();
+}
+
+/* 每 5 秒只刷新绑定规则的冷却状态，不重建整张表，避免冲掉新增表单里的未保存选择。 */
+export async function refreshCameraCooldowns() {
+  try {
+    S.status = await api('/api/status');
+    const ruleName = Object.fromEntries(S.rules.map(r => [r.id, r.name]));
+    const cooldownByRule = cooldownMapFromStatus(S.status);
+    document.querySelectorAll('[data-camera-rules]').forEach(cell => {
+      const camera = S.cameras.find(c => c.id === cell.dataset.cameraRules);
+      if (camera) cell.innerHTML = cameraRulesHtml(camera, ruleName, cooldownByRule);
+    });
+    tickCooldowns();
+  } catch (e) { /* 保留上次状态，下一次轮询再试。 */ }
 }
 
 /* 连接寿命：空串视为默认 0（关闭周期重建）；非法值回退默认。列表展示 0 显示为“不重建”。 */

@@ -89,6 +89,8 @@
   .tag.bad{color:var(--bad);border-color:#fecaca;background:#fef2f2}
   .tag.warn{color:var(--warn);border-color:#fed7aa;background:#fffbeb}
   .tag.info{color:var(--info);border-color:#a5f3fc;background:#ecfeff}
+  .rule-binding{display:inline-flex;align-items:center;flex-wrap:wrap;gap:4px;margin:2px 6px 2px 0}
+  .rule-binding .cooldown-countdown,.rule-binding .btn{white-space:nowrap}
   .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
   .cam-link{color:var(--accent);cursor:pointer;text-decoration:none;border-bottom:1px dashed var(--accent)}
   .cam-link:hover{color:#1d4ed8}

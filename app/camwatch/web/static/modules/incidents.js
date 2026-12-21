@@ -1,7 +1,6 @@
 /* 事件记录：筛选/分页/导出、批量勾选删除、标注弹窗与时间线。 */
 import { $, S, api, authHeaders, esc, toast, uiConfirm } from './core.js';
 import { fillEvidenceImages, openClipModal, openLiveStream, showEvidenceModal } from './media.js';
-import { cooldownRemaining, resetCameraCooldown, tickCooldowns } from './status.js';
 
 /* ---------------- incidents ---------------- */
 /* D3：筛选/分页/导出工具。时间输入转绝对时刻（ISO），后端按配置时区归一。 */
@@ -77,24 +76,14 @@ export async function loadIncidents() {
   if (S.editingNoteId) return;
   ensureIncidentFilters();
   const qs = incFilterParams(true).toString();
-  // 并行拉管道状态，取每个摄像头"最晚的一条冷却截止时间"用于按钮旁的倒计时。
-  // 倒计时本身由前端 tickCooldowns 按 Date.now() 计算，不新增后端接口。
-  const [res, cams, statusRows] = await Promise.all([
-    api('/api/incidents/search' + (qs ? '?' + qs : '')), api('/api/cameras'), api('/api/status'),
+  const [res, cams] = await Promise.all([
+    api('/api/incidents/search' + (qs ? '?' + qs : '')), api('/api/cameras'),
   ]);
   const items = (res && res.items) || [];
   const total = Number(res && res.total) || 0;
   S.incTotal = total;
   const pages = Math.max(1, Math.ceil(total / S.incPageSize));
   if (total > 0 && S.incPage > pages) { S.incPage = pages; return loadIncidents(); }
-  const cooldownUntil = {};
-  for (const s of (statusRows || [])) {
-    let until = 0;
-    for (const r of (s.rules || [])) {
-      if (r.state === 'cooldown') until = Math.max(until, Number(r.cooldown_until_wall) || 0);
-    }
-    cooldownUntil[s.camera_id] = until;
-  }
   S.incidents = items;
   // 自动刷新后剔除已不在列表中的选中项（被删除或翻出筛选范围），避免误删。
   const visible = new Set(items.map(i => i.id));
@@ -128,11 +117,6 @@ export async function loadIncidents() {
         : '';
       const frameInfo = i.evidence && i.evidence.evidence_frame;
       const frameTip = frameInfo ? `选帧: ${frameInfo.strategy}，触发后 ${frameInfo.after_trigger_s ?? 0}s，姿态分 ${frameInfo.pose_score ?? '—'}` : '';
-      const cdUntil = Number(cooldownUntil[i.camera_id]) || 0;
-      const cdRemain = cdUntil ? cooldownRemaining(cdUntil) : 0;
-      const cdTag = cdRemain > 0
-        ? ` <span class="tag cooldown-countdown" data-cooldown-until="${cdUntil}" title="该摄像头仍在冷却，重置可立即恢复巡检">冷却 ${cdRemain}s</span>`
-        : '';
       return `<tr>
         <td><input type="checkbox" class="inc-sel" value="${i.id}" ${S.selectedIds.has(i.id) ? 'checked' : ''} onchange="toggleIncSel('${i.id}', this.checked)"/></td>
         <td class="inc-time mono">${esc((i.ts || '').slice(0, 19).replace('T', ' '))}
@@ -146,7 +130,7 @@ export async function loadIncidents() {
           ${i.annotation && i.annotation.reason ? `<div style="white-space:pre-wrap;margin:4px 0">${esc(i.annotation.reason)}</div>` : '<div class="muted" style="font-size:12px;margin:4px 0">—</div>'}
           ${i.annotation && i.annotation.actor ? `<div class="muted" style="font-size:11px;margin-bottom:4px">处理人：${esc(i.annotation.actor)}</div>` : ''}
           <button class="btn sm" onclick="openAnnotationModal('${i.id}')">标注</button></td>
-        <td class="inc-act"><div class="inc-actions"><button class="btn sm" title="重置该摄像头全部规则的冷却，不影响其他摄像头" onclick="resetCameraCooldown('${i.camera_id}')">重置冷却</button>${cdTag}${i.clip_path ? `<button class="btn sm primary" title="回放事件触发前后片段" onclick="openClipModal('${i.id}')">回放</button>` : ''}<button class="btn sm" onclick="openLiveStream('${i.camera_id}')">实时监控</button><button class="btn sm danger" onclick="delIncident('${i.id}')">删除</button></div></td>
+        <td class="inc-act"><div class="inc-actions">${i.clip_path ? `<button class="btn sm primary" title="回放事件触发前后片段" onclick="openClipModal('${i.id}')">回放</button>` : ''}<button class="btn sm" onclick="openLiveStream('${i.camera_id}')">实时监控</button><button class="btn sm danger" onclick="delIncident('${i.id}')">删除</button></div></td>
       </tr>`;
     }).join('')}</tbody></table>`;
   fillEvidenceImages();

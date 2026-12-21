@@ -119,6 +119,9 @@ export async function resetCooldown(cameraId, ruleId) {
   try {
     const r = await api(`/api/cameras/${cameraId}/rules/${ruleId}/reset-cooldown`, { method: 'POST' });
     toast(r.was_cooling ? '冷却已重置，规则恢复巡检' : '当前不在冷却，已清理残留记录');
-    loadStatus();
+    if (S.view === 'cameras') {
+      const { refreshCameraCooldowns } = await import('./cameras.js');
+      await refreshCameraCooldowns();
+    } else loadStatus();
   } catch (e) { toast(e.message, true); }
 }
