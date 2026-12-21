@@ -139,6 +139,56 @@ def test_critical_blocked_when_window_disallows() -> None:
     print("PASS: 窗口禁止穿透时 critical 也被抑制")
 
 
+def test_suppressed_today_resets_on_new_day() -> None:
+    """今日抑制按本地日期清零；旧版是进程累计值，跨天会把累计当今日。"""
+    inner = RecordingNotifier()
+    pol = NotificationPolicy(quiet_windows=[QuietWindow(start="00:00", end="23:59")])
+    clock = {"day": fixed_now(2026, 12, 21, 10, 0)}
+    pn = PolicyNotifier(inner, lambda cid: pol, now_fn=lambda: clock["day"]())
+
+    assert pn.publish(make_incident()) is False
+    assert pn.publish(make_incident()) is False
+    assert pn.suppressed_count("cam1") == 2
+    assert pn.describe("cam1")["suppressed_today"] == 2
+
+    # 跨到次日：读数和下一次计数都从 0 / 1 重新开始
+    clock["day"] = fixed_now(2026, 12, 22, 10, 0)
+    assert pn.suppressed_count("cam1") == 0
+    assert pn.describe("cam1")["suppressed_today"] == 0
+    assert pn.publish(make_incident()) is False
+    assert pn.suppressed_count("cam1") == 1
+    print("PASS: 今日抑制跨天自动清零")
+
+
+def test_overlapping_windows_critical_passthrough() -> None:
+    """重叠静默窗口：任一窗口 allow_critical=True 即应放行 critical。"""
+    inner = RecordingNotifier()
+    # 不允许穿透的窗口排在前面，专门触发旧版"第一个命中就 return"的短路
+    pol = NotificationPolicy(quiet_windows=[
+        QuietWindow(start="00:00", end="07:00", allow_critical=False),
+        QuietWindow(start="22:00", end="02:00", allow_critical=True),
+    ])
+    # 01:00 同时命中两个窗口
+    pn = PolicyNotifier(inner, lambda cid: pol, now_fn=fixed_now(2026, 12, 21, 1, 0))
+    inc = make_incident(severity="critical")
+    assert pn.publish(inc) is True, "重叠窗口任一允许穿透即应放行 critical"
+    assert len(inner.published) == 1
+    d = inc.evidence["notify_decision"]
+    assert d["quiet"] is True and d["suppressed"] is False
+    # 普通事件仍被抑制：一个窗口允许穿透不等于无条件放行所有严重级别
+    assert pn.publish(make_incident(severity="warning")) is False
+
+    # 两个窗口都不允许时 critical 仍应被抑制（防止 OR 逻辑过度放行）
+    pol_deny = NotificationPolicy(quiet_windows=[
+        QuietWindow(start="00:00", end="07:00", allow_critical=False),
+        QuietWindow(start="22:00", end="02:00", allow_critical=False),
+    ])
+    pn_deny = PolicyNotifier(inner, lambda cid: pol_deny,
+                             now_fn=fixed_now(2026, 12, 21, 1, 0))
+    assert pn_deny.publish(make_incident(severity="critical")) is False
+    print("PASS: 重叠静默窗口 critical 穿透 + 全部禁止时仍抑制")
+
+
 def test_dedup_first_passes_rest_skipped() -> None:
     """去重窗口：首条放行、后续抑制，group_count 累计；窗口过后重新放行。"""
     inner = RecordingNotifier()
@@ -271,6 +321,8 @@ def main() -> None:
     test_days_filter()
     test_critical_passthrough()
     test_critical_blocked_when_window_disallows()
+    test_suppressed_today_resets_on_new_day()
+    test_overlapping_windows_critical_passthrough()
     test_dedup_first_passes_rest_skipped()
     test_dedup_scope_separates_rules()
     test_decision_db_writeback()

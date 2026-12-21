@@ -81,13 +81,67 @@ _KEY_ALIASES: dict[str, tuple[str, ...]] = {
 }
 
 
-# 上下文超限的 400 正文（llama.cpp / Ollama 格式）：
+# 上下文超限的 400 正文（llama.cpp / Ollama 纯文本格式）：
 #   "request (12605 tokens) exceeds the available context size (8192 tokens)"
-# 从服务端正文取真实请求 token 数与可用上下文，用来校准本地预算并自动裁帧重试。
+# 仅用于识别文案；不再从正文抽 token 数字——TokenHub/vLLM 等网关的错误体不带数字。
 _CONTEXT_OVERFLOW_RE = re.compile(
-    r"request\s*\((\d+)\s*tokens?\)\s*exceeds the available context size\s*\((\d+)\s*tokens?\)",
+    r"request\s*\(\d+\s*tokens?\)\s*exceeds the available context size\s*\(\d+\s*tokens?\)",
     re.I,
 )
+
+# OpenAI 兼容网关常见"输入 token 超限"错误码。TokenHub: 400003（输入 Token 数超出限制）。
+_CONTEXT_OVERFLOW_CODES = {"400003", "context_length_exceeded", "context_length"}
+# 超限语义关键词：需同时出现 context/上下文/token 与下列之一，避免把
+# "context cancelled" 之类无关错误误判成可自愈的超限。
+_OVERFLOW_HINTS = (
+    "exceed", "too long", "maximum", "max length", "max context", "limit",
+    "overflow", "truncat", "超出", "超过", "过长", "上限", "限制",
+)
+
+
+def _looks_like_context_overflow(text: str) -> bool:
+    """文本里是否有明确的"上下文 / 输入 token 超限"语义。"""
+    if not text:
+        return False
+    if _CONTEXT_OVERFLOW_RE.search(text):
+        return True
+    low = text.lower()
+    if not ("context" in low or "上下文" in text or "token" in low):
+        return False
+    return any(hint in low or hint in text for hint in _OVERFLOW_HINTS)
+
+
+def is_context_overflow(body: str) -> bool:
+    """判断服务端 400 错误体是否为"上下文 / 输入 token 超限"。
+
+    覆盖三类网关，且不依赖错误体里带 token 数字：
+      1. TokenHub / OpenAI 兼容 JSON：error.code=400003 或 message 含超限语义；
+      2. vLLM / 通用网关 JSON：message "maximum context length ..."；
+      3. llama.cpp / Ollama 纯文本：request (N tokens) exceeds ... (M tokens)。
+    """
+    text = (body or "").strip()
+    if not text:
+        return False
+    data: Any = None
+    try:
+        data = json.loads(text)
+    except (ValueError, TypeError):
+        pass
+    if isinstance(data, dict):
+        err = data.get("error")
+        codes: list[str] = []
+        if isinstance(err, dict):
+            codes.append(str(err.get("code", "")))
+        codes.append(str(data.get("code", "")))
+        if any(c.strip().lower() in _CONTEXT_OVERFLOW_CODES for c in codes):
+            return True
+        if isinstance(err, dict):
+            msg = " ".join(str(err.get(k, "")) for k in ("message", "message_zh", "msg"))
+            if _looks_like_context_overflow(msg):
+                return True
+        if _looks_like_context_overflow(str(data.get("message", ""))):
+            return True
+    return _looks_like_context_overflow(text)
 
 
 def _alias_keys(key: str) -> set[str]:
@@ -473,6 +527,8 @@ class VlmClient:
         tokens_per_image: int = 1100,
         prompt_tokens: int = 800,
         output_reserve_tokens: int = 512,
+        context_overflow_retries: int = 1,
+        response_format: bool = False,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
@@ -486,6 +542,10 @@ class VlmClient:
         self.tokens_per_image = max(1, tokens_per_image)
         self.prompt_tokens = max(0, prompt_tokens)
         self.output_reserve_tokens = max(0, int(output_reserve_tokens))
+        # 自适应参数只影响"本次请求怎么重试"，不写回 context/tokens 预算：
+        # VlmClient 是全局单例，改预算会让一次超限污染所有摄像头的后续请求。
+        self.context_overflow_retries = max(0, int(context_overflow_retries))
+        self.response_format = bool(response_format)
         self._client: Any = None
 
     @property
@@ -498,39 +558,16 @@ class VlmClient:
         """按配置的静态 prompt 预算能送的最大帧数（至少 1 帧）。"""
         return max(1, (self.input_budget_tokens - self.prompt_tokens) // self.tokens_per_image)
 
-    def _adapt_context_overflow(self, body: str, prompt: str, image_count: int) -> bool:
-        """按服务端 400 正文校准预算：解析真实请求/可用 token，收紧上下文与每图估算。
+    def _overflow_retry_frames(self, body: str, current: int) -> int:
+        """上下文超限（400）时给出重试帧数：当前实际帧数减半，最低 1 帧。
 
-        现场实测每图 token 随模型/分辨率变化（qwen2.5vl 远景窗口实际约 1900~2000，
-        远高于早期按 Ollama 常数写的 1100），静态估算偏保守不了时就靠这里兜底：
-        返回是否收紧了预算（调用方据此裁帧重试一次）。
+        返回 0 表示"本次错误不是上下文超限，或已减到 1 帧无可再减"，调用方应直接
+        失败。纯判断 + 计算，不改实例级预算（context_tokens / tokens_per_image），
+        避免一个摄像头的超限污染所有 worker 共享的客户端。
         """
-        m = _CONTEXT_OVERFLOW_RE.search(body or "")
-        if not m or image_count <= 0:
-            return False
-        request_tokens, available = int(m.group(1)), int(m.group(2))
-        if request_tokens <= 0 or available <= 0:
-            return False
-        changed = False
-        if available < self.context_tokens:
-            self.context_tokens = available
-            changed = True
-        prompt_est = self._prompt_budget_tokens(prompt)
-        per_image = math.ceil(max(0, request_tokens - prompt_est) / image_count)
-        if per_image > self.tokens_per_image:
-            self.tokens_per_image = per_image
-            changed = True
-        if changed:
-            logger.warning(
-                "VLM 上下文超限自适应: 服务端报告请求 %d tokens > 可用 %d tokens"
-                "（%d 张图）→ 收紧预算为 context=%d、每图=%d、输出预留=%d"
-                "（输入预算 %d）；如需持久化请同步模型配置 "
-                "CAMWATCH_VLM_CONTEXT_TOKENS / CAMWATCH_VLM_TOKENS_PER_IMAGE",
-                request_tokens, available, image_count,
-                self.context_tokens, self.tokens_per_image,
-                self.output_reserve_tokens, self.input_budget_tokens,
-            )
-        return changed
+        if current <= 1 or not is_context_overflow(body):
+            return 0
+        return max(1, current // 2)
 
     def _prompt_budget_tokens(self, prompt: str) -> int:
         """本次请求的 prompt token 预算：配置下限与实际内容估算取大者。
@@ -609,7 +646,7 @@ class VlmClient:
             )
         status_code: int | None = None
         try:
-            for attempt in (0, 1):
+            for attempt in range(self.context_overflow_retries + 1):
                 header = (
                     f"{prompt}\n\n"
                     "只输出一个 JSON 对象，不要任何解释文字。字段名用英文，"
@@ -646,28 +683,33 @@ class VlmClient:
                     "model": self.model,
                     "messages": [{"role": "user", "content": content}],
                     "temperature": temperature,
-                    "response_format": {"type": "json_object"},
                 }
+                # 默认不发送 response_format：TokenHub 等网关回 400006 不支持该参数；
+                # 解析侧已有宽松 JSON + 字段别名 + Schema 校验兜底，不依赖强制 JSON 模式。
+                if self.response_format:
+                    payload["response_format"] = {"type": "json_object"}
                 resp = self._http().post("/chat/completions", json=payload)
                 status_code = resp.status_code
                 if resp.status_code < 400:
                     break
-                # 上下文超限（400 "request (N tokens) exceeds ... (M tokens)"）：
-                # 按服务端真实数字校准预算并裁帧重试一次，避免整次事件白白失败。
-                if attempt == 0 and self._adapt_context_overflow(
-                    resp.text, prompt, len(used) + len(refs)
-                ):
-                    new_used = _trim_frames(frames, self.frame_limit(prompt, len(refs)))
-                    if len(new_used) < len(used):
-                        logger.info(
-                            "VLM 上下文超限：按校准预算自动裁帧重试（%d -> %d 帧，"
-                            "参考照 %d 张，输入预算 %d tokens，每图约 %d）",
-                            len(used), len(new_used), len(refs),
-                            self.input_budget_tokens, self.tokens_per_image,
-                        )
-                        used = new_used
-                        dropped = max(0, len(frames) - len(used))
-                        continue
+                # 上下文超限：帧数减半重试，不读服务端 token 数字、不改实例预算。
+                # 各网关 400 文案不同（Ollama 纯文本 / TokenHub 400003 / vLLM），
+                # 统一按错误码/文案识别；减到 1 帧仍超限则判失败。
+                next_n = (
+                    self._overflow_retry_frames(resp.text, len(used))
+                    if attempt < self.context_overflow_retries else 0
+                )
+                if next_n:
+                    old_n = len(used)
+                    used = _trim_frames(frames, next_n)
+                    dropped = max(0, len(frames) - len(used))
+                    logger.warning(
+                        "VLM 上下文超限（HTTP %d）：帧数减半重试 %d -> %d 帧"
+                        "（第 %d/%d 次自适应，参考照 %d 张）",
+                        resp.status_code, old_n, len(used),
+                        attempt + 1, self.context_overflow_retries, len(refs),
+                    )
+                    continue
                 # 把服务端错误正文带出来（如 "exceeds the available context size"），
                 # 否则 raise_for_status 只剩 "400 Bad Request"，无法定位原因。
                 raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:300]}")

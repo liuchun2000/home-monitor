@@ -195,8 +195,9 @@ class PolicyNotifier:
         self._lock = threading.Lock()
         # key -> (window_started_ts, count)；window 用单调时钟，避免系统时钟跳变。
         self._dedup: dict[tuple[str, str, str], tuple[float, int]] = {}
-        # 摄像头静默状态统计（今日抑制条数），供 /api/status 展示。
-        self._suppressed_today: dict[str, int] = {}
+        # 摄像头静默状态统计：camera_id -> (本地日期 YYYY-MM-DD, 当日抑制条数)，
+        # 供 /api/status 展示。按天自动清零——旧版是进程累计值却叫"今日"，跨天会严重误导。
+        self._suppressed_today: dict[str, tuple[str, int]] = {}
 
     # ---- 静默时段判定 ----
     @staticmethod
@@ -244,13 +245,21 @@ class PolicyNotifier:
         }
 
     def _in_quiet(self, policy: NotificationPolicy, now: Any) -> tuple[bool, bool]:
-        """返回 (是否静默, 窗口是否允许 critical 穿透)。"""
+        """返回 (是否静默, 命中的窗口里是否任一个允许 critical 穿透)。
+
+        必须遍历完所有命中窗口再返回：多个窗口重叠时，若第一个命中窗口不允许
+        穿透就提前 return，会吞掉另一个窗口的 allow_critical=True，导致摔倒/漏水
+        这类 critical 告警在静默时段被静默丢弃——最不能发生的静默失效。
+        """
         allow_critical = False
+        in_quiet = False
         for w in policy.quiet_windows:
-            if self._window_hits(w, now):
-                allow_critical = allow_critical or bool(getattr(w, "allow_critical", True))
-                return True, allow_critical
-        return False, allow_critical
+            if not self._window_hits(w, now):
+                continue
+            in_quiet = True
+            if bool(getattr(w, "allow_critical", True)):
+                allow_critical = True
+        return in_quiet, allow_critical
 
     # ---- 去重判定 ----
     def _dedup_key(self, incident: Incident, policy: NotificationPolicy) -> tuple[str, str, str] | None:
@@ -286,10 +295,7 @@ class PolicyNotifier:
             critical_passthrough = severity in self._passthrough
             if in_quiet and not (allow_critical and critical_passthrough):
                 decision["suppressed"] = True
-                with self._lock:
-                    self._suppressed_today[incident.camera_id] = (
-                        self._suppressed_today.get(incident.camera_id, 0) + 1
-                    )
+                self._bump_suppressed(incident.camera_id)
                 # 静默期不补发：只落库 + 计数，不发通知。
                 self._write_decision(incident, decision)
                 return False
@@ -334,9 +340,28 @@ class PolicyNotifier:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("通知决策回写失败: %s", exc)
 
-    def suppressed_count(self, camera_id: str) -> int:
+    def _today_key(self) -> str:
+        """当前本地日期，作为"今日抑制"的清零边界（now_fn 可注入以便测试跨天）。"""
+        now = self._now_fn()
+        try:
+            return now.date().isoformat()
+        except AttributeError:  # 注入的 now_fn 返回不带 date() 的对象时降级
+            return str(now)[:10]
+
+    def _bump_suppressed(self, camera_id: str) -> None:
+        """记一条当日抑制；跨天则从 1 重新计。"""
+        day = self._today_key()
         with self._lock:
-            return self._suppressed_today.get(camera_id, 0)
+            cur = self._suppressed_today.get(camera_id)
+            self._suppressed_today[camera_id] = (
+                (day, 1) if cur is None or cur[0] != day else (day, cur[1] + 1)
+            )
+
+    def suppressed_count(self, camera_id: str) -> int:
+        day = self._today_key()
+        with self._lock:
+            cur = self._suppressed_today.get(camera_id)
+            return cur[1] if cur is not None and cur[0] == day else 0
 
     def close(self) -> None:
         self._inner.close()

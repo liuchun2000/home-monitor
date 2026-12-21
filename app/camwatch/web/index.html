@@ -2077,7 +2077,11 @@ async function loadIncidents() {
     </colgroup>
     <thead><tr><th><input type="checkbox" id="incSelAll" title="选中/取消本页全部" ${allChecked} onchange="toggleIncSelAll(this.checked)"/></th><th>时间</th><th>摄像头</th><th>类型</th><th>标题 / 依据</th><th>置信度</th><th>证据</th><th>标注</th><th>操作</th></tr></thead><tbody>
     ${items.map(i => {
-      const gates = i.evidence && i.evidence.gates ? Object.keys(i.evidence.gates).join('+') : '';
+      // gates 里带下划线前缀的是内部字段（如 _face_vlm_agreement），不展示给用户，
+      // 否则列表会出现 "初筛: pose+_face_vlm_agreement" 这种误导性文案。
+      const gates = i.evidence && i.evidence.gates
+        ? Object.keys(i.evidence.gates).filter(k => !k.startsWith('_')).join('+')
+        : '';
       const frameInfo = i.evidence && i.evidence.evidence_frame;
       const frameTip = frameInfo ? `选帧: ${frameInfo.strategy}，触发后 ${frameInfo.after_trigger_s ?? 0}s，姿态分 ${frameInfo.pose_score ?? '—'}` : '';
       const cdUntil = Number(cooldownUntil[i.camera_id]) || 0;
@@ -2090,7 +2094,7 @@ async function loadIncidents() {
         <td class="inc-time mono">${esc((i.ts || '').slice(0, 19).replace('T', ' '))}
           ${i.created_ts && i.event_ts ? `<div class="muted" style="font-size:11px" title="事发 ${esc(i.event_ts)} · 落库 ${esc(i.created_ts)} · VLM 排队 ${Number((i.evidence||{}).vlm_queue_wait_s || 0).toFixed(1)}s / 推理 ${Number((i.evidence||{}).vlm_inference_s || 0).toFixed(1)}s">落库 ${esc(i.created_ts.slice(11, 19))} · <span style="white-space:nowrap">延迟 ${Number((i.evidence || {}).analysis_delay_s || 0).toFixed(1)}s</span></div>` : ''}</td>
         <td class="inc-cam"><a href="javascript:void(0)" class="cam-link" title="查看该摄像头实时监控" onclick="openLiveStream('${i.camera_id}')">${esc(camName[i.camera_id] || i.camera_id)}</a></td>
-        <td class="inc-type"><span class="tag ${i.severity === 'critical' ? 'bad' : i.severity === 'high' ? 'warn' : ''}">${esc(i.incident_type)}</span>${i.is_candidate ? `<div style="margin-top:4px"><span class="tag ${i.review_status === 'false_positive' ? 'bad' : i.review_status === 'confirmed' ? '' : 'warn'}" title="候选粗判复核状态">${i.review_status === 'confirmed' ? '已确认' : i.review_status === 'false_positive' ? '误报' : i.review_status === 'coarse_only' ? '粗判·本地' : i.review_status === 'failed' ? '复核失败' : i.review_status === 'superseded' ? '已被取代' : '复核中'}</span></div>` : ''}${gates ? `<div class="muted" style="font-size:11px">初筛: ${esc(gates)}</div>` : ''}</td>
+        <td class="inc-type"><span class="tag ${i.severity === 'critical' ? 'bad' : i.severity === 'high' ? 'warn' : ''}">${esc(i.incident_type)}</span>${i.is_candidate ? `<div style="margin-top:4px"><span class="tag ${i.review_status === 'false_positive' ? 'bad' : i.review_status === 'confirmed' ? '' : 'warn'}" title="候选粗判复核状态">${i.review_status === 'confirmed' ? '已确认' : i.review_status === 'false_positive' ? '误报' : i.review_status === 'coarse_only' ? '粗判·本地' : i.review_status === 'failed' ? '复核失败' : i.review_status === 'superseded' ? '已被取代' : '复核中'}</span></div>` : ''}${gates ? `<div class="muted" style="font-size:11px" title="判定前参与的确定性门控，不是事件状态">门控依据: ${esc(gates)}</div>` : ''}</td>
         <td class="inc-title"><b>${esc(i.title)}</b><div class="muted" style="font-size:12px">${esc(i.detail || '')}</div></td>
         <td class="inc-conf mono">${i.evidence && i.evidence.confidence != null ? Number(i.evidence.confidence).toFixed(2) : '—'}</td>
         <td class="inc-evid">${i.frame_path ? `<img class="thumb" data-frame="/api/incidents/${i.id}/frame" alt="证据，点击放大" title="${esc((frameTip ? frameTip + ' · ' : '') + '点击放大')}" onclick="showEvidenceModal('${i.id}')" onerror="this.style.display='none'"/>` : '<span class="muted">—</span>'}</td>

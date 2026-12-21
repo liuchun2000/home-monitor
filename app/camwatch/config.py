@@ -269,8 +269,8 @@ class Settings(BaseModel):
     # 客户端据此在提交前自动裁帧：上限 = (CONTEXT − OUTPUT_RESERVE − PROMPT) / TOKENS_PER_IMAGE
     # （再扣除家人参考照张数）。
     # 现场实测 qwen2.5vl 每图实际约 1900~2000 tokens（远高于早期按 1050 写的值），
-    # 估算偏低会放过超限请求直接 400；客户端收到 400 超限正文时还会按服务端报告的
-    # 真实 token 数自适应收紧并裁帧重试一次。
+    # 估算偏低会放过超限请求直接 400；客户端识别到 400 超限（错误码/文案，不依赖
+    # 服务端返回 token 数字）后会帧数减半重试，次数见 CAMWATCH_VLM_CONTEXT_OVERFLOW_RETRIES。
     vlm_context_tokens: int = Field(
         default_factory=lambda: int(os.getenv("CAMWATCH_VLM_CONTEXT_TOKENS", "8192"))
     )
@@ -284,6 +284,19 @@ class Settings(BaseModel):
     # 实际 prompt 长度动态取 max（见 VlmClient.frame_limit），长 prompt 自动少送一帧。
     vlm_prompt_tokens: int = Field(
         default_factory=lambda: int(os.getenv("CAMWATCH_VLM_PROMPT_TOKENS", "800"))
+    )
+    # 上下文超限（400）时的"帧数减半重试"次数（不含首次请求）。
+    # 不依赖服务端返回 token 数字：不同网关文案各异（Ollama 纯文本 / TokenHub
+    # 400003 JSON / vLLM maximum context length），识别到超限就把本次帧数减半重试，
+    # 最低 1 帧；减到 1 帧仍超限则判失败。0=关闭自愈；1（默认）= 最多减半一次。
+    vlm_context_overflow_retries: int = Field(
+        default_factory=lambda: int(os.getenv("CAMWATCH_VLM_CONTEXT_OVERFLOW_RETRIES", "1"))
+    )
+    # 是否向服务端发送 response_format=json_object（默认关）。
+    # TokenHub 等网关对该参数有 400006 CodeUnsupportedFormat，写死会导致稳定 400；
+    # 项目自身已有宽松 JSON 解析 + 字段别名 + Schema 校验兜底，不依赖它。
+    vlm_response_format: bool = Field(
+        default_factory=lambda: os.getenv("CAMWATCH_VLM_RESPONSE_FORMAT", "0") == "1"
     )
     # 未命中退避（秒）：OBJECT 规则 VLM 判未命中后短暂冷却，压住"人持续躺地 /
     # 宠物常驻 / YOLO 误检"造成的周期性重复调用。0=关闭（旧行为，立即回巡检）。

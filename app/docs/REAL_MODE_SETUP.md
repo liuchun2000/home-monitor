@@ -204,7 +204,7 @@ CAMWATCH_LOG_LEVEL=INFO
 | `CAMWATCH_VLM_BASE_URL` | Ollama 默认 `http://127.0.0.1:11434/v1`；其他服务必须包含 `/v1` |
 | `CAMWATCH_VLM_MODEL` | 必须是 VLM 服务里实际存在的模型名（Ollama 要带 tag） |
 | `CAMWATCH_VLM_TIMEOUT` | 7B 多图实测 10～113s，默认 180 秒；超时会被判成 VLM 失败并短重试 |
-| `CAMWATCH_VLM_CONTEXT_TOKENS` / `CAMWATCH_VLM_OUTPUT_RESERVE_TOKENS` / `CAMWATCH_VLM_TOKENS_PER_IMAGE` | 模型上下文/token 限制：输入预算 = CONTEXT − OUTPUT_RESERVE；现场 qwen2.5vl 每图实测约 1900~2000 tokens（与模型/分辨率有关），估小会 400。客户端按预算自动裁帧，并在收到 400 超限正文时按真实 token 数自适应收紧、裁帧重试一次 |
+| `CAMWATCH_VLM_CONTEXT_TOKENS` / `CAMWATCH_VLM_OUTPUT_RESERVE_TOKENS` / `CAMWATCH_VLM_TOKENS_PER_IMAGE` | 模型上下文/token 限制：输入预算 = CONTEXT − OUTPUT_RESERVE；现场 qwen2.5vl 每图实测约 1900~2000 tokens（与模型/分辨率有关），估小会 400。客户端按预算自动裁帧，收到 400 超限会帧数减半重试（`CAMWATCH_VLM_CONTEXT_OVERFLOW_RETRIES`，默认 1），不依赖服务端正文里的 token 数字 |
 | `CAMWATCH_FRAME_WIDTH` | 送 YOLO 的帧会缩到这个宽度，640 是速度/精度折中 |
 | `CAMWATCH_RING_MAX_FRAMES` | 帧缓冲上限，300 足够；过大更吃内存 |
 | `CAMWATCH_POSE_ENABLED` | 关闭它等于退回"命中 person 就送 VLM"，摔倒误报会明显上升；只在姿态模型跑不动时关 |
@@ -504,9 +504,9 @@ yolov8n.pt              # 首次检测时自动下载的权重（若尚未手动
 | MediaMTX 收不到推流 | 摄像头是否支持主动推流；目标 IP 是否 camwatch 主机；路径是否与 `ingest_path` 一致；8554 是否被防火墙挡 |
 | YOLO 首次很慢/报错 | 正在下载 `yolov8n.pt`；网络无法访问模型站；CPU 推理慢；离线环境需手动放权重 |
 | 一直 `idle`，YOLO 不命中 | 画面里确实没有目标；规则 `trigger_classes` 与模型类别名不一致；`object_min_confidence` 太高 |
-| VLM 返回 400 "exceeds the available context size" | 帧数 × 每图 token 超模型上下文；客户端按模型配置预算自动裁帧，并在 400 后按服务端真实 token 自适应收紧重试一次；仍复现时调大 `CAMWATCH_VLM_TOKENS_PER_IMAGE`（估小是主因）、减小 `vlm_max_frames`，或提高 `CAMWATCH_VLM_CONTEXT_TOKENS`（需服务端模型上下文实际支持） |
+| VLM 返回 400 "exceeds the available context size" / `400003` | 帧数 × 每图 token 超模型上下文；客户端按预算自动裁帧，400 后帧数减半重试；仍复现时调大 `CAMWATCH_VLM_TOKENS_PER_IMAGE`（估小是主因）、减小 `vlm_max_frames`，或提高 `CAMWATCH_VLM_CONTEXT_TOKENS`（需服务端模型上下文实际支持） |
 | VLM 调用超时 | 模型太大、内存不足；把 `CAMWATCH_VLM_TIMEOUT` 调到 180 以上；换小模型；减少 `vlm_max_frames` |
-| VLM 返回非 JSON | 确认模型支持 `response_format=json_object`；检查 prompt；换更遵循指令的模型 |
+| VLM 返回非 JSON | 应用默认不发 `response_format`（TokenHub 等网关回 `400006`），靠宽松解析兜底；本地 Ollama 可设 `CAMWATCH_VLM_RESPONSE_FORMAT=1`；仍异常则检查 prompt / 换更遵循指令的模型 |
 | 页面打不开 | 应用是否启动成功；`CAMWATCH_PORT` 是否改过；macOS 防火墙/局域网隔离 |
 | 改了 `.env` 没效果 | 需重启应用；检查是否有同名 shell 环境变量覆盖；相对路径是否基于正确工作目录 |
 | 修改摄像头后管道没更新 | 保存时应自动同步；点"同步管道配置"；仍不行就重启应用 |
