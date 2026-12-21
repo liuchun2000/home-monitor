@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import AsyncIterator
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
 from ..config import Settings
 from ..logrotate import SizeTotalRotatingFileHandler
@@ -144,13 +144,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     evidence_dir = Path((settings or Settings.load()).evidence_dir)
     evidence_dir.mkdir(parents=True, exist_ok=True)
 
+    # 首页与前端资源一律 no-cache（每次用 ETag 重校验），并给入口资源加 ?v=<mtime>：
+    # 阶段4 把 app.js 从经典脚本改成 ES module，若浏览器还留着旧的 app.js（旧响应带
+    # max-age=86400，不会重校验），新 HTML 以 type=module 加载旧脚本会因作用域变化导致
+    # 所有内联 onclick 失效；?v= 变化可强制越过这类旧缓存。
+    def _index_html() -> HTMLResponse:
+        html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
+        for url, rel in (("/static/app.js", "static/app.js"), ("/static/style.css", "static/style.css")):
+            try:
+                ver = int((WEB_DIR / rel).stat().st_mtime)
+            except OSError:
+                ver = 0
+            html = html.replace(f'"{url}"', f'"{url}?v={ver}"')
+        return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
+
     @app.get("/", include_in_schema=False)
-    def index() -> FileResponse:
-        return FileResponse(WEB_DIR / "index.html")
+    def index() -> HTMLResponse:
+        return _index_html()
 
     @app.get("/favicon.ico", include_in_schema=False)
-    def favicon() -> FileResponse:
-        return FileResponse(WEB_DIR / "index.html")
+    def favicon() -> HTMLResponse:
+        return _index_html()
 
     # 阶段1：前端 CSS/JS 从单页拆出为独立文件，显式路由 serve（与 vendor 同风格、无 StaticFiles
     # 依赖）。固定文件名映射，不接受路径参数，避免任意文件读取；静态资源不含数据，放行鉴权。
@@ -158,7 +172,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def style_css() -> FileResponse:
         return FileResponse(
             WEB_DIR / "static" / "style.css", media_type="text/css",
-            headers={"Cache-Control": "public, max-age=86400"},
+            headers={"Cache-Control": "no-cache"},
         )
 
     @app.get("/static/app.js", include_in_schema=False)

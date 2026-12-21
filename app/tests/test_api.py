@@ -51,7 +51,7 @@ def main() -> None:
     assert r.status_code == 200 and "camwatch" in r.text, "管理页面应可打开"
     # 阶段1/4：JS 从单页拆到 /static/app.js（ES module 入口），再拆到 /static/modules/*.js。
     # 断言语义不变（脚本随页面提供），这里按模块分别验关键函数。
-    assert r.status_code == 200 and 'src="/static/app.js"' in r.text, "首页应引用 app.js"
+    assert r.status_code == 200 and 'src="/static/app.js' in r.text, "首页应引用 app.js"
     assert 'type="module"' in r.text, "app.js 应以 ES module 方式加载"
     entry_js = client.get("/static/app.js").text
     cameras_js = client.get("/static/modules/cameras.js").text

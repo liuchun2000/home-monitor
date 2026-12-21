@@ -199,12 +199,20 @@ def test_contract_status_response_shape(api_client: Any) -> None:
 
 def test_contract_frontend_assets(api_client: Any) -> None:
     """阶段1 前端拆分契约：首页引用 CSS/JS，且脚本资源可加载、关键函数齐全。"""
-    html = api_client.get("/").text
-    assert 'href="/static/style.css"' in html, "首页应引用 style.css"
-    assert 'src="/static/app.js"' in html, "首页应引用 app.js"
+    html_resp = api_client.get("/")
+    html = html_resp.text
+    assert 'href="/static/style.css' in html, "首页应引用 style.css"
+    assert 'src="/static/app.js' in html, "首页应引用 app.js"
     assert "cameraModal" in html, "编辑弹窗 DOM 应留在首页"
     css = api_client.get("/static/style.css")
     js = api_client.get("/static/app.js")
+    # 旧缓存防护：首页/入口/CSS 均 no-cache，且首页引用的入口资源带 ?v=<mtime> 版本参数，
+    # 避免浏览器残留旧版经典脚本 app.js（与 type=module 首页混用时内联 onclick 会整体失效）。
+    assert "no-cache" in html_resp.headers.get("cache-control", ""), "首页应 no-cache"
+    assert "?v=" in html and "/static/app.js?v=" in html and "/static/style.css?v=" in html, \
+        "入口资源应带版本参数"
+    assert "no-cache" in css.headers.get("cache-control", ""), "style.css 应 no-cache"
+    assert "no-cache" in js.headers.get("cache-control", ""), "app.js 应 no-cache"
     assert css.status_code == 200 and "text/css" in css.headers.get("content-type", "")
     assert js.status_code == 200 and "javascript" in js.headers.get("content-type", "")
     # 阶段4：入口为 ES module，按职责加载 static/modules/*.js；逐个验证可加载 + 关键脚本齐全
