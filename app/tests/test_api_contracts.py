@@ -1,0 +1,177 @@
+"""API 路由与响应结构契约快照（阶段0 安全网）。
+
+阶段1 要把 routes.py（1413 行 / 51 端点）拆成 api/routes/ 包。本文件固化两类契约：
+  1. 路由注册表快照：全部 (method, path) 集合。拆包后逐条比对，确保没有端点在
+     搬运中丢失、改名或改方法。这是拆分的真正风险点（函数签名会随函数原样搬走，
+     response_model 由签名决定，无需单独快照）。
+  2. 核心只读端点响应字段结构快照：字段集合稳定，前端与客户端依赖它。
+
+用 stub 模式 + 临时库驱动，不碰真实摄像头/网络。conftest 的 autouse fixture 会在
+每个测试前清掉 CAMWATCH_STUB，因此测试内部显式设置并在结束时恢复。
+
+运行：
+    cd app && .venv/bin/python -m pytest tests/test_api_contracts.py -q
+"""
+from __future__ import annotations
+
+import os
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, Iterator
+
+import pytest
+from fastapi.routing import APIRoute
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+
+# --------------------------------------------------------------------------- 路由清单快照
+# 51 个端点的 (method, /api/path)。拆分前后必须完全一致；新增/删改会让它失败，
+# 需人工确认后更新基线——这正是契约的意义。
+EXPECTED_ROUTES: set[tuple[str, str]] = {
+    ("GET", "/api/health"),
+    ("GET", "/api/health/alerts"),
+    ("GET", "/api/spaces"),
+    ("POST", "/api/spaces"),
+    ("PUT", "/api/spaces/{space_id}"),
+    ("DELETE", "/api/spaces/{space_id}"),
+    ("GET", "/api/cameras"),
+    ("POST", "/api/cameras"),
+    ("PUT", "/api/cameras/{camera_id}"),
+    ("DELETE", "/api/cameras/{camera_id}"),
+    ("POST", "/api/cameras/{camera_id}/probe"),
+    ("POST", "/api/onvif/discover"),
+    ("POST", "/api/onvif/stream-uri"),
+    ("GET", "/api/cameras/{camera_id}/snapshot"),
+    ("POST", "/api/cameras/{camera_id}/start"),
+    ("POST", "/api/cameras/{camera_id}/stop"),
+    ("POST", "/api/cameras/{camera_id}/reset-cooldown"),
+    ("POST", "/api/cameras/{camera_id}/rules/{rule_id}/reset-cooldown"),
+    ("GET", "/api/dashboard"),
+    ("PUT", "/api/dashboard"),
+    ("GET", "/api/meta/defaults"),
+    ("GET", "/api/rules"),
+    ("POST", "/api/rules"),
+    ("PUT", "/api/rules/{rule_id}"),
+    ("DELETE", "/api/rules/{rule_id}"),
+    ("GET", "/api/incidents"),
+    ("GET", "/api/incidents/search"),
+    ("GET", "/api/incidents/export.csv"),
+    ("PATCH", "/api/incidents/{incident_id}/note"),
+    ("PATCH", "/api/incidents/{incident_id}/annotation"),
+    ("GET", "/api/incidents/{incident_id}/annotations"),
+    ("POST", "/api/incidents/batch-annotate"),
+    ("POST", "/api/incidents/batch-delete"),
+    ("DELETE", "/api/incidents"),
+    ("DELETE", "/api/incidents/{incident_id}"),
+    ("GET", "/api/incidents/{incident_id}/frame"),
+    ("GET", "/api/incidents/{incident_id}/clip"),
+    ("GET", "/api/faces"),
+    ("GET", "/api/faces/photo/{name}/{filename}"),
+    ("DELETE", "/api/faces/photo/{name}/{filename}"),
+    ("POST", "/api/faces"),
+    ("POST", "/api/faces/reload"),
+    ("PUT", "/api/faces/rename"),
+    ("DELETE", "/api/faces/person/{name}"),
+    ("GET", "/api/status"),
+    ("POST", "/api/pipeline/sync"),
+    ("POST", "/api/evaluation/miss-reports"),
+    ("GET", "/api/evaluation/miss-reports"),
+    ("DELETE", "/api/evaluation/miss-reports/{report_id}"),
+    ("GET", "/api/evaluation/summary"),
+    ("GET", "/api/evaluation/export"),
+}
+
+
+def _route_snapshot() -> set[tuple[str, str]]:
+    from camwatch.api.routes import router
+
+    snap: set[tuple[str, str]] = set()
+    for r in router.routes:
+        if not isinstance(r, APIRoute):
+            continue
+        for m in (r.methods or set()):
+            if m not in {"HEAD", "OPTIONS"}:
+                snap.add((m, r.path))
+    return snap
+
+
+def test_contract_route_registry() -> None:
+    """路由清单：51 个端点的 (method, path) 完整且不变。"""
+    snap = _route_snapshot()
+    missing = EXPECTED_ROUTES - snap
+    extra = snap - EXPECTED_ROUTES
+    assert not missing, f"拆分/改动中丢失的路由: {sorted(missing)}"
+    assert not extra, f"出现未登记的新路由（确认后更新基线）: {sorted(extra)}"
+    assert len(snap) == 51, f"端点总数应为 51，实际 {len(snap)}"
+
+
+# --------------------------------------------------------------------------- 响应结构快照
+@pytest.fixture
+def api_client() -> Iterator[Any]:
+    """stub 模式的 TestClient，自带临时目录；退出时清理全局 state 与目录。"""
+    from fastapi.testclient import TestClient
+
+    from camwatch.api.deps import build_state, set_state
+    from camwatch.api.main import create_app
+    from camwatch.config import Settings
+
+    old = os.environ.get("CAMWATCH_STUB")
+    os.environ["CAMWATCH_STUB"] = "1"
+    tmp = Path(tempfile.mkdtemp(prefix="camwatch-api-contract-"))
+    settings = Settings(
+        db_path=str(tmp / "api.db"),
+        evidence_dir=str(tmp / "ev"),
+        face_dir=str(tmp / "faces"),
+        auto_start=False,
+        mqtt_enabled=False,
+        stream_buffer_s=0.0,
+    )
+    state = build_state(settings)
+    set_state(state)
+    app = create_app(settings)
+    try:
+        with TestClient(app) as client:
+            yield client
+    finally:
+        state.shutdown()
+        set_state(None)
+        if old is None:
+            os.environ.pop("CAMWATCH_STUB", None)
+        else:
+            os.environ["CAMWATCH_STUB"] = old
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_contract_health_response_shape(api_client: Any) -> None:
+    """/api/health 字段集合稳定（前端健康检查依赖）。"""
+    body = api_client.get("/api/health").json()
+    assert isinstance(body, dict)
+    required = {
+        "ok", "stub", "version", "timezone", "pose", "face",
+        "pose_ready", "face_ready", "detector_ready", "vlm_reachable", "errors",
+    }
+    assert required <= set(body), f"/api/health 缺少字段: {required - set(body)}"
+
+
+def test_contract_rules_response_shape(api_client: Any) -> None:
+    """/api/rules 列表项字段集合稳定（规则编辑器依赖）。"""
+    body = api_client.get("/api/rules").json()
+    assert isinstance(body, list) and body
+    item = body[0]
+    required = {
+        "id", "name", "trigger_mode", "trigger_classes", "enabled",
+        "confidence_threshold", "cooldown_s", "vlm_max_frames",
+    }
+    assert required <= set(item), f"规则项缺少字段: {required - set(item)}"
+
+
+def test_contract_status_response_shape(api_client: Any) -> None:
+    """/api/status 是每摄像头状态行列表，字段稳定（状态面板依赖）。"""
+    body = api_client.get("/api/status").json()
+    assert isinstance(body, list)
+    if body:  # auto_start=False 时可能无 worker，列表可为空；有则校验字段
+        required = {"camera_id", "camera_name", "state", "rules", "incidents", "notify"}
+        assert required <= set(body[0]), f"状态行缺少字段: {required - set(body[0])}"
