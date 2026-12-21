@@ -217,6 +217,13 @@ def test_http_clip_range_and_delete() -> None:
         d = client.delete(f"/api/incidents/{inc.id}")
         assert d.status_code == 200 and d.json()["ok"] is True
         assert not clip_file.exists(), "删除事件应同步清理录像片段"
+
+        # clip_path 为空/丢失时，仍按 <camera_id>/<incident_id>.mp4 约定兜底清理
+        orphan_file = folder / f"{no_clip.id}.mp4"
+        orphan_file.write_bytes(b"orphan-clip")
+        d2 = client.delete(f"/api/incidents/{no_clip.id}")
+        assert d2.status_code == 200 and d2.json()["ok"] is True
+        assert not orphan_file.exists(), "clip_path 为空时也应按约定清理片段"
         print("PASS: HTTP 片段回放/Range/404/删除清理")
     finally:
         state.shutdown()

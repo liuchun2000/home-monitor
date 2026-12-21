@@ -164,7 +164,7 @@ export function updateIncSelInfo() {
 export async function batchDeleteIncidents() {
   const ids = [...S.selectedIds];
   if (!ids.length) { toast('请先勾选要删除的事件'); return; }
-  if (!(await uiConfirm(`确定删除选中的 ${ids.length} 条事件及其证据图？此操作不可恢复。`, { title: '批量删除', okText: '删除', danger: true }))) return;
+  if (!(await uiConfirm(`确定删除选中的 ${ids.length} 条事件及其证据图、回放片段？此操作不可恢复。`, { title: '批量删除', okText: '删除', danger: true }))) return;
   try {
     const r = await api('/api/incidents/batch-delete', { method: 'POST', body: JSON.stringify({ ids }) });
     S.selectedIds.clear();
@@ -174,7 +174,7 @@ export async function batchDeleteIncidents() {
 }
 
 export async function clearAllIncidents() {
-  if (!(await uiConfirm('确定清空全部事件记录及其证据图？此操作不可恢复。', { title: '清空全部', okText: '清空', danger: true }))) return;
+  if (!(await uiConfirm('确定清空全部事件记录及其证据图、回放片段？此操作不可恢复。', { title: '清空全部', okText: '清空', danger: true }))) return;
   try {
     const r = await api('/api/incidents', { method: 'DELETE' });
     S.selectedIds.clear();
@@ -264,7 +264,7 @@ export async function saveAnnotation() {
 }
 
 export async function delIncident(id) {
-  if (!(await uiConfirm('确定删除该事件及其证据图？此操作不可恢复。', { title: '删除事件', okText: '删除', danger: true }))) return;
+  if (!(await uiConfirm('确定删除该事件及其证据图、回放片段？此操作不可恢复。', { title: '删除事件', okText: '删除', danger: true }))) return;
   try {
     await api(`/api/incidents/${id}`, { method: 'DELETE' });
     if (S.editingNoteId === id) S.editingNoteId = null;

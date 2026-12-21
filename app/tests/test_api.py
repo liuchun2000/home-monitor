@@ -33,6 +33,7 @@ def main() -> None:
         db_path=str(tmp / "api.db"),
         evidence_dir=str(tmp / "ev"),
         face_dir=str(tmp / "faces"),
+        clips_dir=str(tmp / "clips"),
         auto_start=True,
         # 显式关闭流缓冲：测试进程 import api.main 时会把本地 .env 灌进环境变量，
         # 不能让本机配置的缓冲秒数拖慢/影响端到端等待时间（缓冲行为由 test_stream_health 覆盖）。

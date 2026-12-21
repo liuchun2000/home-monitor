@@ -593,7 +593,7 @@ VLM 置信阈值、关联物最低置信度、启用姿态初筛、倒地分阈�
 ### 6.9 事件录像与证据清理
 
 - 录像开关 `CAMWATCH_CLIPS_ENABLED`（默认开）：触发前后片段写入 `CAMWATCH_CLIPS_DIR/<camera_id>/<incident_id>.mp4`，回放 `GET /api/incidents/{id}/clip`（支持 `Range` 206）；保留策略 `CAMWATCH_CLIPS_RETENTION_DAYS` / `CAMWATCH_CLIPS_MAX_BYTES` 超限时最旧优先删除并回写事件 `clip_path`。
-- 删除事件会同步清理证据图与片段；**删除摄像头**会停止 worker 并级联清理该路事件、标注、漏报报告、证据图、片段与冷却；**删除空间**前会校验是否仍有关联摄像头（有则返回 400），避免悬空引用。
+- 删除事件会同步清理证据图与片段；**清空全部事件**会同时删除 `CAMWATCH_CLIPS_DIR` 下全部回放片段（含无事件引用的孤儿/临时片段）并移除空子目录；**删除摄像头**会停止 worker 并级联清理该路事件、标注、漏报报告、证据图、片段与冷却；**删除空间**前会校验是否仍有关联摄像头（有则返回 400），避免悬空引用。
 
 ---
 
@@ -768,6 +768,7 @@ CAMWATCH_VLM_KEEPALIVE_INTERVAL=0  # P5：VLM 期间不再续帧
 | POST | `/api/incidents/{id}/annotation` | 人工标注（确认/误报/忽略/待复核，带历史时间线） |
 | GET | `/api/incidents/{id}/frame` | 事件证据图（JPEG） |
 | GET | `/api/incidents/{id}/clip` | 事件录像片段（支持 Range 206 回放） |
+| DELETE | `/api/incidents` | 清空全部事件（清理证据图及 clips_dir 下全部回放片段） |
 | DELETE | `/api/incidents/{id}` | 删除事件（同步清理证据图/片段/标注） |
 | GET | `/api/incidents/export.csv` | 事件导出（CSV） |
 | POST / GET / DELETE | `/api/evaluation/miss-reports` | 漏报/负样本区间报告 |

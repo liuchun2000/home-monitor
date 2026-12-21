@@ -30,13 +30,54 @@ def _cleanup_evidence_files(items: list[Incident], clips_dir: str | None = None)
                 Path(item.frame_path).unlink(missing_ok=True)
             except OSError as exc:
                 logger.warning("事件已删除，但证据图清理失败 %s: %s", item.frame_path, exc)
-        if item.clip_path and clips_dir:
-            clip = resolve_clip_path(clips_dir, item.clip_path)
-            if clip is not None:
-                try:
-                    clip.unlink(missing_ok=True)
-                except OSError as exc:
-                    logger.warning("事件已删除，但录像片段清理失败 %s: %s", item.clip_path, exc)
+        if not clips_dir:
+            continue
+        # 先按 DB 记录的 clip_path 清理；再按 <camera_id>/<incident_id>.mp4 约定兜底，
+        # 避免 clip_path 为空/丢失时留下有文件无引用的孤儿片段。
+        targets: list[tuple[str, Path]] = []
+        if item.clip_path:
+            resolved = resolve_clip_path(clips_dir, item.clip_path)
+            if resolved is not None:
+                targets.append((item.clip_path, resolved))
+        if item.camera_id and item.id:
+            fallback_rel = f"{item.camera_id}/{item.id}.mp4"
+            fallback = resolve_clip_path(clips_dir, fallback_rel)
+            if fallback is not None and all(p != fallback for _, p in targets):
+                targets.append((fallback_rel, fallback))
+        for rel, clip in targets:
+            try:
+                clip.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning("事件已删除，但录像片段清理失败 %s: %s", rel, exc)
+
+
+def _clear_all_clips(clips_dir: str | None) -> None:
+    """清空全部事件时删除 clips_dir 下所有回放片段（含无事件引用的孤儿/临时片段）。"""
+    if not clips_dir:
+        return
+    base = Path(clips_dir)
+    if not base.is_dir():
+        return
+    try:
+        files = list(base.rglob("*.mp4"))
+    except OSError as exc:
+        logger.warning("清空事件时遍历录像片段失败 %s: %s", base, exc)
+        return
+    for path in files:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("清空事件时录像片段清理失败 %s: %s", path, exc)
+    # 顺手移除清理后空掉的摄像头子目录（保留 clips_dir 本身）。
+    try:
+        dirs = sorted((d for d in base.rglob("*") if d.is_dir()), key=lambda d: len(d.parts), reverse=True)
+    except OSError:
+        dirs = []
+    for d in dirs:
+        try:
+            d.rmdir()
+        except OSError:
+            pass
 
 
 
@@ -232,10 +273,11 @@ def batch_delete_incidents(payload: IncidentIdsIn) -> dict[str, Any]:
 
 @router.delete("/incidents")
 def clear_incidents() -> dict[str, Any]:
-    """清空全部事件并清理证据图/片段，返回实际删除条数。"""
+    """清空全部事件并清理证据图及 clips_dir 下全部回放片段，返回实际删除条数。"""
     st = get_state()
     removed = st.db.clear_incidents()
     _cleanup_evidence_files(removed, st.settings.clips_dir)
+    _clear_all_clips(st.settings.clips_dir)
     return {"ok": True, "deleted": len(removed)}
 
 

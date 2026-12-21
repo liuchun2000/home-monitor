@@ -264,7 +264,7 @@ def test_api_persist_and_status() -> None:
     tmp = Path(tempfile.mkdtemp(prefix="camwatch-notify-"))
     settings = Settings(
         db_path=str(tmp / "n.db"), evidence_dir=str(tmp / "ev"),
-        face_dir=str(tmp / "faces"), auto_start=True,
+        face_dir=str(tmp / "faces"), clips_dir=str(tmp / "clips"), auto_start=True,
         stream_buffer_s=0.0, mqtt_enabled=False,
     )
     state = build_state(settings)
