@@ -151,6 +151,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def favicon() -> FileResponse:
         return FileResponse(WEB_DIR / "index.html")
 
+    # 阶段1：前端 CSS/JS 从单页拆出为独立文件，显式路由 serve（与 vendor 同风格、无 StaticFiles
+    # 依赖）。固定文件名映射，不接受路径参数，避免任意文件读取；静态资源不含数据，放行鉴权。
+    @app.get("/static/style.css", include_in_schema=False)
+    def style_css() -> FileResponse:
+        return FileResponse(
+            WEB_DIR / "static" / "style.css", media_type="text/css",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
+
+    @app.get("/static/app.js", include_in_schema=False)
+    def app_js() -> FileResponse:
+        return FileResponse(
+            WEB_DIR / "static" / "app.js", media_type="application/javascript",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
+
     # G 组：本地化 hls.js（离线可部署）；前端在 auto/hls 模式且摄像头走 mediamtx 时使用。
     @app.get("/vendor/hls.min.js", include_in_schema=False)
     def hls_vendor() -> FileResponse:

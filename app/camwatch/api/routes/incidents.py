@@ -1,0 +1,355 @@
+"""路由域：incidents（阶段1 从 routes.py 机械拆出）。"""
+from __future__ import annotations
+
+import csv
+import io
+import json
+import logging
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.responses import FileResponse, Response
+from pydantic import BaseModel, Field
+
+from ...db import DASHBOARD_MAX_CAMERAS
+from ...discovery import (
+    DEFAULT_PORTS as ONVIF_DEFAULT_PORTS,
+    discover as onvif_discover,
+    get_stream_uris as onvif_get_stream_uris,
+)
+from ...evaluation import (
+    EVAL_EXPORT_COLUMNS,
+    INCIDENT_EXPORT_COLUMNS,
+    evaluation_export_row,
+    incident_export_row,
+    miss_report_export_row,
+    summarize,
+)
+from ...models import (
+    AnnotationEvent,
+    AnnotationLabel,
+    Camera,
+    CameraBase,
+    EventRule,
+    EventRuleBase,
+    Incident,
+    MissReport,
+    MissReportKind,
+    Space,
+    SpaceBase,
+)
+from ...recording import resolve_clip_path
+from ...rule_specs import DEFAULT_PROMPT, DEFAULT_VLM_SCHEMA, PRESET_RULES
+from ...streaming.source import VideoStream, resolve_url
+from ...timeutil import get_timezone_name, normalize_time_bound, now_local
+from ..deps import AppState, get_state
+from ._common import _time_bound, _check_time_range
+
+router = APIRouter(prefix="/api")
+logger = logging.getLogger(__name__)
+
+
+def _cleanup_evidence_files(items: list[Incident], clips_dir: str | None = None) -> None:
+    """删除已删事件对应的证据图与录像片段；文件缺失不应影响事件删除本身。"""
+    for item in items:
+        if item.frame_path:
+            try:
+                Path(item.frame_path).unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning("事件已删除，但证据图清理失败 %s: %s", item.frame_path, exc)
+        if item.clip_path and clips_dir:
+            clip = resolve_clip_path(clips_dir, item.clip_path)
+            if clip is not None:
+                try:
+                    clip.unlink(missing_ok=True)
+                except OSError as exc:
+                    logger.warning("事件已删除，但录像片段清理失败 %s: %s", item.clip_path, exc)
+
+
+
+@router.get("/incidents", response_model=list[Incident])
+def list_incidents(
+    camera_id: str | None = None,
+    limit: int = Query(default=200, ge=1, le=1000),
+) -> list[Incident]:
+    return get_state().db.list_incidents(camera_id=camera_id, limit=limit)
+
+
+
+def _check_optional_annotation_label(label: str | None) -> str | None:
+    if not label:
+        return None
+    _check_annotation_label(label)
+    return label
+
+
+
+@router.get("/incidents/search")
+def search_incidents(
+    camera_id: str | None = None,
+    space_id: str | None = None,
+    incident_type: str | None = None,
+    severity: str | None = None,
+    annotation_label: str | None = None,
+    review_status: str | None = None,
+    from_: str | None = Query(default=None, alias="from"),
+    to: str | None = None,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=200),
+    sort: str = Query(default="ts_desc"),
+) -> dict[str, Any]:
+    """事件检索：按时间/类型/级别/空间/标注/机器复核状态筛选并分页。"""
+    if sort not in {"ts_desc", "ts_asc"}:
+        raise HTTPException(400, "sort 仅支持 ts_desc / ts_asc")
+    from_ts = _time_bound(from_)
+    to_ts = _time_bound(to, end_of_day=True)
+    _check_time_range(from_ts, to_ts)
+    label = _check_optional_annotation_label(annotation_label)
+    items, total = get_state().db.search_incidents(
+        camera_id=camera_id or None,
+        space_id=space_id or None,
+        incident_type=incident_type or None,
+        severity=severity or None,
+        annotation_label=label,
+        review_status=review_status or None,
+        from_ts=from_ts,
+        to_ts=to_ts,
+        page=page,
+        page_size=page_size,
+        sort=sort,
+    )
+    return {"items": items, "total": total, "page": page, "page_size": page_size}
+
+
+
+@router.get("/incidents/export.csv")
+def export_incidents_csv(
+    camera_id: str | None = None,
+    space_id: str | None = None,
+    incident_type: str | None = None,
+    severity: str | None = None,
+    annotation_label: str | None = None,
+    review_status: str | None = None,
+    from_: str | None = Query(default=None, alias="from"),
+    to: str | None = None,
+    sort: str = Query(default="ts_desc"),
+) -> Response:
+    """按筛选条件导出事件 CSV（上限 5000 行；超出时响应头 X-Export-Truncated=1）。"""
+    if sort not in {"ts_desc", "ts_asc"}:
+        raise HTTPException(400, "sort 仅支持 ts_desc / ts_asc")
+    from_ts = _time_bound(from_)
+    to_ts = _time_bound(to, end_of_day=True)
+    _check_time_range(from_ts, to_ts)
+    label = _check_optional_annotation_label(annotation_label)
+    limit = 5000
+    items, total = get_state().db.search_incidents(
+        camera_id=camera_id or None,
+        space_id=space_id or None,
+        incident_type=incident_type or None,
+        severity=severity or None,
+        annotation_label=label,
+        review_status=review_status or None,
+        from_ts=from_ts,
+        to_ts=to_ts,
+        page=1,
+        page_size=limit,
+        sort=sort,
+    )
+    buf = io.StringIO()
+    buf.write("\ufeff")  # BOM：Excel 直接打开中文不乱码
+    writer = csv.DictWriter(
+        buf, fieldnames=INCIDENT_EXPORT_COLUMNS, extrasaction="ignore", lineterminator="\n"
+    )
+    writer.writeheader()
+    for item in items:
+        writer.writerow(incident_export_row(item))
+    stamp = now_local().strftime("%Y%m%d-%H%M")
+    return Response(
+        content=buf.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="camwatch-incidents-{stamp}.csv"',
+            "X-Export-Total": str(total),
+            "X-Export-Truncated": "1" if total > len(items) else "0",
+        },
+    )
+
+
+
+class IncidentNoteIn(BaseModel):
+    note: str = Field(default="", max_length=2000)
+
+
+
+class IncidentIdsIn(BaseModel):
+    """批量删除：客户端勾选的事件 id 列表（不存在的 id 会被忽略）。"""
+    ids: list[str] = Field(default_factory=list)
+
+
+
+@router.patch("/incidents/{incident_id}/note", response_model=Incident)
+def update_incident_note(incident_id: str, payload: IncidentNoteIn) -> Incident:
+    item = get_state().db.update_incident_note(incident_id, payload.note.strip())
+    if item is None:
+        raise HTTPException(404, "事件不存在")
+    return item
+
+
+
+class IncidentAnnotationIn(BaseModel):
+    label: str = Field(default="unreviewed", max_length=32)
+    reason: str = Field(default="", max_length=2000)
+    actor: str = Field(default="", max_length=64)
+
+
+
+class IncidentBatchAnnotateIn(IncidentAnnotationIn):
+    ids: list[str] = Field(default_factory=list)
+
+
+
+def _check_annotation_label(label: str) -> None:
+    valid = {e.value for e in AnnotationLabel}
+    if label not in valid:
+        raise HTTPException(400, f"未知标注状态: {label}（可选 {sorted(valid)}）")
+
+
+
+@router.patch("/incidents/{incident_id}/annotation", response_model=Incident)
+def update_incident_annotation(incident_id: str, payload: IncidentAnnotationIn) -> Incident:
+    _check_annotation_label(payload.label)
+    item = get_state().db.update_incident_annotation(
+        incident_id, payload.label, payload.reason.strip(), payload.actor.strip()
+    )
+    if item is None:
+        raise HTTPException(404, "事件不存在")
+    return item
+
+
+
+@router.get("/incidents/{incident_id}/annotations", response_model=list[AnnotationEvent])
+def get_incident_annotations(incident_id: str) -> list[AnnotationEvent]:
+    st = get_state()
+    if st.db.get_incident(incident_id) is None:
+        raise HTTPException(404, "事件不存在")
+    return st.db.list_incident_annotations(incident_id)
+
+
+
+@router.post("/incidents/batch-annotate")
+def batch_annotate_incidents(payload: IncidentBatchAnnotateIn) -> dict[str, Any]:
+    """批量标注（先勾选多条事件再统一设状态/说明/处理人）。"""
+    _check_annotation_label(payload.label)
+    updated = get_state().db.batch_annotate_incidents(
+        payload.ids, payload.label, payload.reason.strip(), payload.actor.strip()
+    )
+    return {"ok": True, "updated": len(updated)}
+
+
+
+@router.post("/incidents/batch-delete")
+def batch_delete_incidents(payload: IncidentIdsIn) -> dict[str, Any]:
+    """按 id 批量删除事件并清理各自证据图/片段，返回实际删除条数。"""
+    st = get_state()
+    removed = st.db.delete_incidents(payload.ids)
+    _cleanup_evidence_files(removed, st.settings.clips_dir)
+    return {"ok": True, "deleted": len(removed)}
+
+
+
+@router.delete("/incidents")
+def clear_incidents() -> dict[str, Any]:
+    """清空全部事件并清理证据图/片段，返回实际删除条数。"""
+    st = get_state()
+    removed = st.db.clear_incidents()
+    _cleanup_evidence_files(removed, st.settings.clips_dir)
+    return {"ok": True, "deleted": len(removed)}
+
+
+
+@router.delete("/incidents/{incident_id}")
+def delete_incident(incident_id: str) -> dict[str, bool]:
+    st = get_state()
+    item = st.db.delete_incident(incident_id)
+    if item is None:
+        raise HTTPException(404, "事件不存在")
+    # 证据图与片段一并清理；文件缺失不影响删除事件本身。
+    _cleanup_evidence_files([item], st.settings.clips_dir)
+    return {"ok": True}
+
+
+
+@router.get("/incidents/{incident_id}/frame")
+def incident_frame(incident_id: str) -> FileResponse:
+    st = get_state()
+    item = st.db.get_incident(incident_id)
+    if item is None:
+        raise HTTPException(404, "事件不存在")
+    path = Path(item.frame_path or "")
+    if not item.frame_path or not path.exists():
+        raise HTTPException(404, "该事件没有证据图")
+    return FileResponse(path, media_type="image/jpeg")
+
+
+
+def _parse_byte_range(header: str, size: int) -> tuple[int, int]:
+    """解析单段 Range: bytes=start-end；非法抛 416（响应带 Content-Range: bytes */size）。"""
+    def bad() -> HTTPException:
+        return HTTPException(
+            416, "Range 不满足", headers={"Content-Range": f"bytes */{size}"}
+        )
+
+    text = (header or "").strip()
+    if not text.lower().startswith("bytes="):
+        raise bad()
+    spec = text.split("=", 1)[1].split(",", 1)[0].strip()
+    if "-" not in spec:
+        raise bad()
+    start_s, end_s = spec.split("-", 1)
+    try:
+        if not start_s:  # bytes=-N：最后 N 字节
+            length = int(end_s)
+            if length <= 0:
+                raise bad()
+            start = max(0, size - length)
+            end = size - 1
+        else:
+            start = int(start_s)
+            end = int(end_s) if end_s else size - 1
+    except ValueError:
+        raise bad() from None
+    if start < 0 or start >= size or end < start:
+        raise bad()
+    end = min(end, size - 1)
+    return start, end
+
+
+
+@router.get("/incidents/{incident_id}/clip")
+def incident_clip(incident_id: str, request: Request) -> Response:
+    """D2：回放事件触发录像片段（video/mp4）；支持单段 Range 以便前端拖动。"""
+    st = get_state()
+    item = st.db.get_incident(incident_id)
+    if item is None:
+        raise HTTPException(404, "事件不存在")
+    if not item.clip_path:
+        raise HTTPException(404, "该事件没有录像片段")
+    path = resolve_clip_path(st.settings.clips_dir, item.clip_path)
+    if path is None or not path.exists() or not path.is_file():
+        raise HTTPException(404, "录像片段文件不存在（可能已被保留策略清理）")
+    size = path.stat().st_size
+    range_header = request.headers.get("range")
+    headers = {"Accept-Ranges": "bytes", "Cache-Control": "no-store"}
+    if range_header:
+        start, end = _parse_byte_range(range_header, size)
+        with path.open("rb") as fh:
+            fh.seek(start)
+            chunk = fh.read(end - start + 1)
+        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+        headers["Content-Length"] = str(len(chunk))
+        return Response(content=chunk, status_code=206, media_type="video/mp4", headers=headers)
+    return FileResponse(path, media_type="video/mp4", headers=headers)
+

@@ -175,3 +175,17 @@ def test_contract_status_response_shape(api_client: Any) -> None:
     if body:  # auto_start=False 时可能无 worker，列表可为空；有则校验字段
         required = {"camera_id", "camera_name", "state", "rules", "incidents", "notify"}
         assert required <= set(body[0]), f"状态行缺少字段: {required - set(body[0])}"
+
+
+def test_contract_frontend_assets(api_client: Any) -> None:
+    """阶段1 前端拆分契约：首页引用 CSS/JS，且脚本资源可加载、关键函数齐全。"""
+    html = api_client.get("/").text
+    assert 'href="/static/style.css"' in html, "首页应引用 style.css"
+    assert 'src="/static/app.js"' in html, "首页应引用 app.js"
+    assert "cameraModal" in html, "编辑弹窗 DOM 应留在首页"
+    css = api_client.get("/static/style.css")
+    js = api_client.get("/static/app.js")
+    assert css.status_code == 200 and "text/css" in css.headers.get("content-type", "")
+    assert js.status_code == 200 and "javascript" in js.headers.get("content-type", "")
+    for token in ("function editCam", "tickCooldowns", "reloadAll", "reset-cooldown"):
+        assert token in js.text, f"app.js 缺少关键脚本: {token}"

@@ -49,8 +49,12 @@ def main() -> None:
     # --- 页面与健康检查
     r = client.get("/")
     assert r.status_code == 200 and "camwatch" in r.text, "管理页面应可打开"
-    assert "cameraModal" in r.text and "function editCam" in r.text, "摄像头编辑弹窗与脚本应随页面提供"
-    assert "tickCooldowns" in r.text and "reset-cooldown" in r.text, "冷却倒计时与重置入口应随页面提供"
+    # 阶段1：JS 从单页拆到 /static/app.js。断言语义不变（脚本随页面提供），
+    # 只是从"内联在 HTML"改为"HTML 引用 + app.js 提供"，两条来源都要验。
+    app_js = client.get("/static/app.js").text
+    assert r.status_code == 200 and 'src="/static/app.js"' in r.text, "首页应引用 app.js"
+    assert "cameraModal" in r.text and "function editCam" in app_js, "摄像头编辑弹窗与脚本应随页面提供"
+    assert "tickCooldowns" in app_js and "reset-cooldown" in app_js, "冷却倒计时与重置入口应随页面提供"
     h = client.get("/api/health").json()
     assert h["stub"] is True, "应为演示模式"
     assert h["pose"] and h["face"], "演示模式应注入姿态与人脸 stub"

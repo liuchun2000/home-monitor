@@ -1,0 +1,247 @@
+"""路由域：cameras（阶段1 从 routes.py 机械拆出）。"""
+from __future__ import annotations
+
+import csv
+import io
+import json
+import logging
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.responses import FileResponse, Response
+from pydantic import BaseModel, Field
+
+from ...db import DASHBOARD_MAX_CAMERAS
+from ...discovery import (
+    DEFAULT_PORTS as ONVIF_DEFAULT_PORTS,
+    discover as onvif_discover,
+    get_stream_uris as onvif_get_stream_uris,
+)
+from ...evaluation import (
+    EVAL_EXPORT_COLUMNS,
+    INCIDENT_EXPORT_COLUMNS,
+    evaluation_export_row,
+    incident_export_row,
+    miss_report_export_row,
+    summarize,
+)
+from ...models import (
+    AnnotationEvent,
+    AnnotationLabel,
+    Camera,
+    CameraBase,
+    EventRule,
+    EventRuleBase,
+    Incident,
+    MissReport,
+    MissReportKind,
+    Space,
+    SpaceBase,
+)
+from ...recording import resolve_clip_path
+from ...rule_specs import DEFAULT_PROMPT, DEFAULT_VLM_SCHEMA, PRESET_RULES
+from ...streaming.source import VideoStream, resolve_url
+from ...timeutil import get_timezone_name, normalize_time_bound, now_local
+from ..deps import AppState, get_state
+
+from ._common import _merge, _touch
+
+router = APIRouter(prefix="/api")
+logger = logging.getLogger(__name__)
+
+
+def _validate_camera_rules(rules: Any) -> None:
+    """D12：创建/更新摄像头时校验 overrides，非法立即 400。"""
+    from ...pipeline.supervisor import validate_overrides
+
+    if not isinstance(rules, list):
+        return
+    for item in rules:
+        overrides = item.get("overrides") if isinstance(item, dict) else getattr(item, "overrides", None)
+        try:
+            validate_overrides(overrides)
+        except ValueError as exc:
+            raise HTTPException(400, f"规则 overrides 非法: {exc}") from exc
+
+
+
+def _validate_notify_policy(policy: Any) -> None:
+    """A 组：校验摄像头级通知策略，非法返回 400（而非模型构造时 500）。"""
+    if policy is None:
+        return
+    from ...models import NotificationPolicy
+
+    try:
+        NotificationPolicy.model_validate(policy)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(400, f"通知策略非法: {exc}") from exc
+
+
+
+class ProbeInfo(BaseModel):
+    ok: bool
+    message: str = ""
+    resolved_url: str = ""
+    width: int = 0
+    height: int = 0
+    fps: float = 0.0
+    elapsed_s: float = 0.0
+
+
+
+@router.get("/cameras", response_model=list[Camera])
+def list_cameras() -> list[Camera]:
+    return get_state().db.list_cameras()
+
+
+
+@router.post("/cameras", response_model=Camera)
+def create_camera(payload: CameraBase) -> Camera:
+    st = get_state()
+    _validate_camera_rules(payload.rules)
+    if payload.space_id and st.db.get_space(payload.space_id) is None:
+        raise HTTPException(400, "space_id 不存在")
+    cam = Camera(**payload.model_dump())
+    if cam.source_type == "mediamtx" and not cam.pull_url and cam.ingest_path:
+        cam.pull_url = resolve_url(
+            cam.pull_url, cam.source_type, st.settings.media_rtsp_base, cam.ingest_path
+        )
+    st.db.save_camera(cam)
+    st.supervisor.sync()
+    return cam
+
+
+
+@router.put("/cameras/{camera_id}", response_model=Camera)
+def update_camera(camera_id: str, payload: dict[str, Any]) -> Camera:
+    st = get_state()
+    cam = st.db.get_camera(camera_id)
+    if cam is None:
+        raise HTTPException(404, "摄像头不存在")
+    _validate_camera_rules(payload.get("rules"))
+    if "notify_policy" in payload:
+        _validate_notify_policy(payload.get("notify_policy"))
+    if "space_id" in payload and payload["space_id"] and st.db.get_space(payload["space_id"]) is None:
+        raise HTTPException(400, "space_id 不存在")
+    cam = Camera(**_merge(cam, payload))
+    # 与 create_camera 对称：mediamtx 未填拉流地址时按 ingest_path 自动解析
+    if cam.source_type == "mediamtx" and not cam.pull_url and cam.ingest_path:
+        cam.pull_url = resolve_url(
+            cam.pull_url, cam.source_type, st.settings.media_rtsp_base, cam.ingest_path
+        )
+    st.db.save_camera(_touch(cam))
+    st.supervisor.sync()   # 签名变化会重建 worker，实现热更新
+    return cam
+
+
+
+@router.delete("/cameras/{camera_id}")
+def delete_camera(camera_id: str) -> dict[str, bool]:
+    st = get_state()
+    if not st.db.delete_camera(camera_id):
+        raise HTTPException(404, "摄像头不存在")
+    # 清掉该路遗留的冷却记录，避免重建同 id 摄像头/重启进程后恢复出幽灵冷却。
+    st.db.delete_camera_cooldowns(camera_id)
+    st.supervisor.sync()
+    return {"ok": True}
+
+
+
+@router.post("/cameras/{camera_id}/probe", response_model=ProbeInfo)
+def probe_camera(camera_id: str) -> ProbeInfo:
+    st = get_state()
+    cam = st.db.get_camera(camera_id)
+    if cam is None:
+        raise HTTPException(404, "摄像头不存在")
+    url = resolve_url(cam.pull_url, cam.source_type, st.settings.media_rtsp_base, cam.ingest_path)
+    if st.stub:
+        return ProbeInfo(
+            ok=True, message="演示模式：跳过真实拉流", resolved_url=str(url), width=640, height=360, fps=25.0
+        )
+    probe = VideoStream.probe(url)
+    return ProbeInfo(
+        ok=probe.ok,
+        message=probe.message,
+        resolved_url=str(url),
+        width=probe.width,
+        height=probe.height,
+        fps=probe.fps,
+        elapsed_s=probe.elapsed_s,
+    )
+
+
+
+@router.get("/cameras/{camera_id}/snapshot")
+def camera_snapshot(camera_id: str) -> Response:
+    """实时监控取帧：返回该摄像头当前最新一帧的 JPEG。
+
+    复用运行中 worker 的共享帧源（唯一 RTSP 连接发布的帧），前端按固定节拍
+    轮询本接口拼出近似实时的画面，不额外建立拉流连接、不影响识别管道。
+    走 /api 前缀，因此与其他接口一样受可选 Bearer 令牌保护。
+    """
+    st = get_state()
+    if st.db.get_camera(camera_id) is None:
+        raise HTTPException(404, "摄像头不存在")
+    frame = st.supervisor.latest_frame(camera_id)
+    if frame is None:
+        # 摄像头未启动 / 流未连上 / 帧已过期：前端据此显示"等待画面"。
+        raise HTTPException(503, "该摄像头当前没有实时画面（可能未启动或流未连接）")
+    try:
+        import cv2  # type: ignore
+
+        quality = max(1, min(100, int(getattr(st.settings, "jpeg_quality", 80))))
+        ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+        if not ok:
+            raise RuntimeError("JPEG 编码失败")
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(500, f"实时帧编码失败: {exc}") from exc
+    return Response(
+        content=buf.tobytes(),
+        media_type="image/jpeg",
+        headers={"Cache-Control": "no-store, max-age=0"},
+    )
+
+
+
+@router.post("/cameras/{camera_id}/start")
+def start_camera(camera_id: str) -> dict[str, Any]:
+    st = get_state()
+    if not st.supervisor.start_camera(camera_id):
+        raise HTTPException(400, "启动失败：摄像头不存在或没有可用规则")
+    return {"ok": True, "status": st.supervisor.get_status(camera_id).model_dump()}
+
+
+
+@router.post("/cameras/{camera_id}/stop")
+def stop_camera(camera_id: str) -> dict[str, Any]:
+    st = get_state()
+    ok = st.supervisor.stop_camera(camera_id)
+    return {"ok": ok}
+
+
+
+@router.post("/cameras/{camera_id}/reset-cooldown")
+def reset_camera_cooldowns(camera_id: str) -> dict[str, Any]:
+    """立即清掉该摄像头下所有规则的冷却，不影响其他摄像头。"""
+    st = get_state()
+    if st.db.get_camera(camera_id) is None:
+        raise HTTPException(404, "摄像头不存在")
+    return {"ok": True, **st.supervisor.reset_camera_cooldowns(camera_id)}
+
+
+
+@router.post("/cameras/{camera_id}/rules/{rule_id}/reset-cooldown")
+def reset_cooldown(camera_id: str, rule_id: str) -> dict[str, Any]:
+    """立即清掉某路管道指定事件的冷却，规则回到巡检。"""
+    st = get_state()
+    cam = st.db.get_camera(camera_id)
+    if cam is None:
+        raise HTTPException(404, "摄像头不存在")
+    if not any(r.rule_id == rule_id and r.enabled for r in cam.rules):
+        raise HTTPException(400, "该规则未启用或未绑定到此摄像头")
+    result = st.supervisor.reset_cooldown(camera_id, rule_id)
+    return {"ok": True, **result}
+
