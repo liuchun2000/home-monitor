@@ -2,7 +2,8 @@
 
 > 适用版本：camwatch 0.2.0（见 `camwatch/api/main.py` 中 `FastAPI(version=...)`）。
 > 本文按**项目代码**与现有文档整理，配置项、规则字段、预置规则参数、API 路径均与代码一致。
-> 若与早期文档中的示例值冲突，以本文（及 `camwatch/config.py`、`camwatch/db.py`）为准。
+> 若与早期文档中的示例值冲突，以本文（及 `camwatch/config.py`、`camwatch/db.py`、`camwatch/rule_specs.py`）为准；
+> 项目总览、功能状态与部署以 [`OVERVIEW_AND_DEPLOY.md`](OVERVIEW_AND_DEPLOY.md) 为准。
 
 ---
 
@@ -468,7 +469,7 @@ python -m camwatch.cli --port 8080                    # 正式启动（默认只
   - **不确定带** `[阈值-带宽, 阈值)`：人脸模型自己也拿不准，不累计陌生人票；
   - **家人区** `sim >= 阈值`：不告警。
 - **两条路线明确分层**（规则级开关 `face_authoritative`，也可在摄像头 overrides 里逐路覆盖）：
-  - **开（现场推荐，stranger 规则当前为 1）**：三档都以人脸为最终裁决，全程不调用 VLM。明确陌生人经多帧投票确认后直接告警（约 2~3s）；不确定带与家人都不告警、不调 VLM。低 sim 误报回到人脸侧治理：多帧投票、按标定调 band、每人补 3~5 张多角度照片、改善机位让脸更大。
+  - **开（现场推荐；代码初始默认 `face_authoritative=false`，可在规则或摄像头覆盖中设为 `true`）**：三档都以人脸为最终裁决，全程不调用 VLM。明确陌生人经多帧投票确认后直接告警（约 2~3s）；不确定带与家人都不告警、不调 VLM。低 sim 误报回到人脸侧治理：多帧投票、按标定调 band、每人补 3~5 张多角度照片、改善机位让脸更大。
   - **关（预置默认）**：明确陌生人经投票后仍送 VLM 复核可疑行为（VLM 判未命中也按人脸结论兜底为命中，且置信度抬到至少 `confidence_threshold`）；不确定带附 top1-2 家人参考照交 VLM 仲裁身份，**仲裁未命中会按 `cooldown_s` 冷却退避**，避免同一张脸反复占用全局单并发 VLM 队列。7B 模型在远景小脸上做身份比对可靠性有限，现场不建议走这条。
   - 人脸组件不可用时（D3）两种开关都自动退回纯 VLM 判断。
 - 刻意跳过三种"没结论"的情况：没检出人脸、人脸太小/太糊（`< CAMWATCH_FACE_MIN_PX`）、家人库为空（`face_empty_as_stranger` 可改为"见到人即陌生人"）——宁可漏报也不刷屏。
@@ -856,7 +857,8 @@ cd app
 | `docs/REAL_MODE_SETUP.md` | 真实模式从零部署（安装、RTSP、Ollama、界面初始化、launchd 自启、检查清单） |
 | `docs/MEDIAMTX_GUIDE.md` | MediaMTX 推流/拉流、账号权限、Docker、录像、排错 |
 | `docs/P1_POSE_FACE.md` | 姿态/人脸初筛原理、参数、验证方法、已知限制、回滚 |
-| `docs/PROJECT_SUMMARY.md` | 总体方案、进展、后续工作项与优先级 |
+| `docs/OVERVIEW_AND_DEPLOY.md` | **统一项目总览、功能状态、部署与运维（现行口径）** |
+| `docs/PROJECT_SUMMARY.md` | 已归档，指向统一文档 |
 | `docs/CAPACITY_ASSESSMENT.md` | 容量评估 |
 
 > 说明：早期文档中的"预置规则参数"为示例值，与代码略有出入；实际生效值以 `camwatch/db.py` 的 `_default_rules()` 为准（见本文 [6.6](#66-预置的-5-类规则代码实际默认值)）。
