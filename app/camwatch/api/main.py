@@ -11,12 +11,13 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import secrets
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import AsyncIterator
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 
 from ..config import Settings
@@ -164,7 +165,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def app_js() -> FileResponse:
         return FileResponse(
             WEB_DIR / "static" / "app.js", media_type="application/javascript",
-            headers={"Cache-Control": "public, max-age=86400"},
+            # 阶段4：app.js 变为 ES module 入口，禁缓存避免旧经典脚本残留
+            headers={"Cache-Control": "no-cache"},
+        )
+
+    # 阶段4：app.js 按职责拆为 static/modules/*.js（原生 ES module，无需打包器）。
+    # 只允许固定命名规则的单层文件名，拒绝路径分隔符/穿越；文件不存在返回 404。
+    _static_module_re = re.compile(r"^[a-z0-9_]+\.js$")
+
+    @app.get("/static/modules/{name}", include_in_schema=False)
+    def static_module(name: str) -> FileResponse:
+        if not _static_module_re.match(name):
+            raise HTTPException(status_code=404, detail="not found")
+        path = WEB_DIR / "static" / "modules" / name
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="not found")
+        return FileResponse(
+            path, media_type="application/javascript",
+            headers={"Cache-Control": "no-cache"},
         )
 
     # G 组：本地化 hls.js（离线可部署）；前端在 auto/hls 模式且摄像头走 mediamtx 时使用。

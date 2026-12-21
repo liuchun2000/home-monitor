@@ -49,12 +49,16 @@ def main() -> None:
     # --- 页面与健康检查
     r = client.get("/")
     assert r.status_code == 200 and "camwatch" in r.text, "管理页面应可打开"
-    # 阶段1：JS 从单页拆到 /static/app.js。断言语义不变（脚本随页面提供），
-    # 只是从"内联在 HTML"改为"HTML 引用 + app.js 提供"，两条来源都要验。
-    app_js = client.get("/static/app.js").text
+    # 阶段1/4：JS 从单页拆到 /static/app.js（ES module 入口），再拆到 /static/modules/*.js。
+    # 断言语义不变（脚本随页面提供），这里按模块分别验关键函数。
     assert r.status_code == 200 and 'src="/static/app.js"' in r.text, "首页应引用 app.js"
-    assert "cameraModal" in r.text and "function editCam" in app_js, "摄像头编辑弹窗与脚本应随页面提供"
-    assert "tickCooldowns" in app_js and "reset-cooldown" in app_js, "冷却倒计时与重置入口应随页面提供"
+    assert 'type="module"' in r.text, "app.js 应以 ES module 方式加载"
+    entry_js = client.get("/static/app.js").text
+    cameras_js = client.get("/static/modules/cameras.js").text
+    status_js = client.get("/static/modules/status.js").text
+    assert "cameraModal" in r.text and "function editCam" in cameras_js, "摄像头编辑弹窗与脚本应随页面提供"
+    assert "tickCooldowns" in status_js and "reset-cooldown" in status_js, "冷却倒计时与重置入口应随页面提供"
+    assert entry_js.lstrip().startswith("/*") and "./modules/core.js" in entry_js, "入口应装配 ES modules"
     h = client.get("/api/health").json()
     assert h["stub"] is True, "应为演示模式"
     assert h["pose"] and h["face"], "演示模式应注入姿态与人脸 stub"

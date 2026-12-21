@@ -179,10 +179,13 @@ def test_contract_rule_schema_response_shape(api_client: Any) -> None:
         assert {"field", "label", "type", "section"} <= set(item), f"字段元数据缺项: {item}"
     # 预置规则 id 与 /api/meta/defaults 一致
     assert set(body["preset_rule_ids"]) == {"fall", "stranger", "pet_appear", "window_open", "water_leak"}
-    # 数值字段带合法边界
+    # 数值字段带合法边界 + 单项说明（前端 input title 直接用）
     with_limits = [f for f in body["fields"] if "limit" in f]
     assert any(f["field"] == "idle_interval_s" for f in with_limits)
+    assert all(f.get("tip") for f in with_limits), "数值字段应带 tip 说明"
     assert any(f.get("gate") == "trigger_mode:motion" for f in body["fields"])
+    # 关联说明由后端提供，前端直接渲染
+    assert len(body["hints"]) >= 7 and all(isinstance(h, str) and h for h in body["hints"])
 
 
 def test_contract_status_response_shape(api_client: Any) -> None:
@@ -204,8 +207,46 @@ def test_contract_frontend_assets(api_client: Any) -> None:
     js = api_client.get("/static/app.js")
     assert css.status_code == 200 and "text/css" in css.headers.get("content-type", "")
     assert js.status_code == 200 and "javascript" in js.headers.get("content-type", "")
+    # 阶段4：入口为 ES module，按职责加载 static/modules/*.js；逐个验证可加载 + 关键脚本齐全
+    assert 'type="module"' in html, "app.js 应以 type=module 加载"
+    module_names = (
+        "core", "media", "dashboard", "routing", "status", "spaces",
+        "cameras", "onvif", "rules", "incidents", "faces", "evaluation",
+    )
+    bundle = js.text
+    for name in module_names:
+        resp = api_client.get(f"/static/modules/{name}.js")
+        assert resp.status_code == 200, f"模块加载失败: {name}.js"
+        assert "javascript" in resp.headers.get("content-type", ""), f"模块 MIME 不对: {name}.js"
+        assert f"./modules/{name}.js" in js.text, f"入口未装配模块: {name}.js"
+        bundle += "\n" + resp.text
     for token in ("function editCam", "tickCooldowns", "reloadAll", "reset-cooldown"):
-        assert token in js.text, f"app.js 缺少关键脚本: {token}"
+        assert token in bundle, f"前端脚本缺少关键函数: {token}"
+    # 阶段4：规则字段元数据来自 /api/schema/rules，前端不再保留第二份硬编码字段表
+    rules_js = api_client.get("/static/modules/rules.js").text
+    assert "/api/schema/rules" in rules_js and "applyRuleSchema" in rules_js, \
+        "rules.js 应从 /api/schema/rules 派生字段元数据"
+    assert "const RULE_FIELDS = [" not in rules_js, "rules.js 不应再硬编码 RULE_FIELDS"
+    assert "const RULE_FIELD_LIMITS = {" not in rules_js, "rules.js 不应再硬编码 RULE_FIELD_LIMITS"
+    # 阶段4：交互现代化契约（统一确认/输入弹窗、防重复提交、懒加载、弹窗 a11y）
+    core_js = api_client.get("/static/modules/core.js").text
+    assert 'id="confirmModal"' in html, "缺少统一确认弹窗 DOM"
+    for token in ("uiConfirm", "uiPrompt", "wrapBusy", "lazyLoadImages", "installModalA11y"):
+        assert token in core_js, f"core.js 缺少交互组件: {token}"
+    assert "BUSY_ACTIONS" in js.text and "installModalA11y" in js.text, "入口应装配 busy 包装与弹窗可访问性"
+    assert ".btn.busy" in css.text, "缺少按钮忙碌态样式"
+    # 原生 confirm()/prompt() 不应再出现在业务模块（仅 core 的 DOM 缺失兜底允许）
+    for name in module_names:
+        if name == "core":
+            continue
+        mod_text = api_client.get(f"/static/modules/{name}.js").text
+        assert "confirm(" not in mod_text.replace("uiConfirm(", ""), f"{name}.js 仍有原生 confirm"
+        assert "window.prompt(" not in mod_text, f"{name}.js 仍有原生 prompt"
+    # 移动端宽表不外泄：容器横向滚动 + 网格项 min-width:0
+    assert "min-width:0" in css.text and "#camBody,#ruleBody" in css.text, "缺少移动端宽表约束样式"
+    # 模块路由只接受单层固定文件名：不存在/非法名称必须 404
+    assert api_client.get("/static/modules/nope.js").status_code == 404
+    assert api_client.get("/static/modules/..%2Findex.html").status_code == 404
     # 阶段3-4：响应式断点存在（移动端 767px 卡片式 + 中屏 1024px 两列）
     assert "@media (max-width: 767px)" in css.text, "缺少移动端断点"
     assert "@media (min-width: 768px) and (max-width: 1024px)" in css.text, "缺少中屏断点"

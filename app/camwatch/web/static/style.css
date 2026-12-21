@@ -57,7 +57,7 @@
   .status-table .act{white-space:nowrap}
   /* 事件记录表：固定列宽比例（总宽 100%），避免自动布局把标注/操作撑宽、
      把标题/依据和摄像头挤窄；窄屏时表格内部横向滚动 */
-  #incBody{overflow-x:auto}
+  #incBody,#camBody,#ruleBody,#missList{overflow-x:auto}
   .inc-table{table-layout:fixed;width:100%;min-width:1080px}
   .inc-table th{white-space:nowrap;background:#f9fafb}
   .inc-table td{overflow-wrap:anywhere}
@@ -179,6 +179,16 @@
     .inc-table .inc-evid .thumb{width:100%;max-width:240px;height:auto}
     /* 状态/管道表：窄屏允许内部横向滚动，避免列被压扁 */
     .status-table{min-width:760px}
+    /* 阶段4 真机实测修复：约束网格项/卡片与宽表容器，宽表只在卡片内横向滚动，
+       不再把移动端布局视口撑宽（此前状态/摄像头/规则页会被撑到 492~810px） */
+    main{min-width:0;width:100%}
+    .card{min-width:0;max-width:100%}
+    #statusBody,#camBody,#ruleBody,#missList{max-width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch}
+    header.top .row{gap:6px}
+    .field input,.field select,.field textarea{max-width:100%}
+    .stat{font-size:11px}
+    .adv-group>summary{display:block;line-height:1.7}
+    .adv-group>summary::before{content:'▸ ';display:inline-block}
   }
   @media (min-width: 768px) and (max-width: 1024px){
     /* 中等屏：看板两列，侧栏略收窄 */
@@ -186,3 +196,15 @@
     .dash-grid{grid-template-columns:repeat(2,1fr)}
     .dash-grid.cols-1{grid-template-columns:1fr}
   }
+
+/* ===== 阶段4：交互现代化 ===== */
+.btn.busy{opacity:.55;cursor:progress;pointer-events:none}
+.btn:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,a:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.modal .box:focus{outline:none}
+#confirmModal .box{width:min(440px,100%)}
+#confirmModal #confirmMsg{white-space:pre-line;line-height:1.65;font-size:13px;color:var(--muted);margin:0 0 12px}
+#confirmModal .field{margin-bottom:14px}
+@media (max-width:767px){
+  #confirmModal{align-items:flex-start;padding-top:18vh}
+  .toast{left:12px;right:12px;bottom:12px;text-align:center}
+}

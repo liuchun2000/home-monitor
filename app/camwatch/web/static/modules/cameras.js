@@ -1,0 +1,249 @@
+/* 摄像头管理：新增/编辑/删除、规则绑定与参数覆盖、通知策略、连接寿命。 */
+import { $, S, api, esc, maskUrlPassword, toast, togglePwd, uiConfirm } from './core.js';
+import { openLiveStream } from './media.js';
+import { fillSpaceSelect } from './spaces.js';
+
+/* ---------------- cameras ---------------- */
+export async function loadCameras() {
+  [S.cameras, S.spaces, S.rules] = await Promise.all([api('/api/cameras'), api('/api/spaces'), api('/api/rules')]);
+  fillSpaceSelect();
+  $('camRules').innerHTML = S.rules.map(r =>
+    `<label class="chk"><input type="checkbox" value="${r.id}" ${['fall','stranger','pet_appear','window_open','water_leak'].includes(r.id) ? 'checked' : ''}/> ${esc(r.name)}</label>`
+  ).join('') || '<span class="muted">先创建规则</span>';
+
+  const spaceName = Object.fromEntries(S.spaces.map(s => [s.id, s.name]));
+  const ruleName = Object.fromEntries(S.rules.map(r => [r.id, r.name]));
+  $('camBody').className = S.cameras.length ? '' : 'empty';
+  if (!S.cameras.length) { $('camBody').textContent = '还没有摄像头。'; return; }
+  $('camBody').innerHTML = `<table><thead><tr><th>名称</th><th>空间</th><th>来源</th><th>拉流地址</th><th>连接寿命</th><th>规则</th><th></th></tr></thead><tbody>
+    ${S.cameras.map(c => `<tr>
+      <td><b>${esc(c.name)}</b><div class="muted" style="font-size:11px">${c.enabled ? '启用' : '停用'}</div></td>
+      <td>${esc(spaceName[c.space_id] || '—')}</td>
+      <td><span class="tag">${esc(c.source_type)}</span></td>
+      <td class="mono" style="max-width:280px;word-break:break-all">${esc(maskUrlPassword(c.pull_url) || '—')}</td>
+      <td class="mono">${fmtMaxAge(c.stream_max_age_s)}</td>
+      <td>${(c.rules || []).map(r => `<span class="tag">${esc(ruleName[r.rule_id] || r.rule_id)}</span>`).join(' ') || '<span class="muted">无</span>'}</td>
+      <td style="white-space:nowrap">
+        <button class="btn sm primary" onclick="openLiveStream('${c.id}')">实时监控</button>
+        <button class="btn sm" onclick="editCam('${c.id}')">编辑</button>
+        <button class="btn sm" onclick="probeCam('${c.id}')">测试流</button>
+        <button class="btn sm" onclick="toggleCam('${c.id}', ${!c.enabled})">${c.enabled ? '停用' : '启用'}</button>
+        <button class="btn sm danger" onclick="delCam('${c.id}')">删除</button>
+      </td></tr>`).join('')}</tbody></table>`;
+}
+
+/* 连接寿命：空串视为默认 0（关闭周期重建）；非法值回退默认。列表展示 0 显示为“不重建”。 */
+export function parseMaxAge(v) {
+  if (v === '' || v === null || v === undefined) return 0;
+  const n = Number(v);
+  if (!Number.isFinite(n) || n < 0) return 0;
+  return Math.min(86400, n);
+}
+export function fmtMaxAge(v) {
+  if (v === null || v === undefined) return '<span class="muted">0s</span>';
+  const n = Number(v);
+  if (n === 0) return '<span class="muted">不重建</span>';
+  return esc(String(Number.isInteger(n) ? n : Math.round(n * 10) / 10)) + 's';
+}
+
+export async function createCamera() {
+  const name = $('camName').value.trim();
+  const space_id = $('camSpace').value;
+  if (!name) return toast('填个摄像头名', true);
+  if (!space_id) return toast('先建一个空间', true);
+  const rules = [...$('camRules').querySelectorAll('input:checked')].map(i => ({ rule_id: i.value, enabled: true, overrides: {} }));
+  const payload = {
+    name, space_id,
+    source_type: $('camType').value,
+    pull_url: $('camUrl').value.trim(),
+    ingest_path: $('camIngest').value.trim(),
+    stream_max_age_s: parseMaxAge($('camMaxAge').value),
+    // 新增默认 None=沿用全局；全局 CAMWATCH_TRACK_ENABLED 默认 0，因此默认不开。
+    // 需要时再到编辑弹窗的「高级配置」里改为强制开/关。
+    enabled: true, track_enabled: null, rules,
+  };
+  try {
+    await api('/api/cameras', { method: 'POST', body: JSON.stringify(payload) });
+    $('camName').value = ''; $('camUrl').value = ''; $('camIngest').value = ''; $('camMaxAge').value = '0';
+    toast('已新增，管道即将启动'); loadCameras();
+  } catch (e) { toast(e.message, true); }
+}
+
+/* 摄像头级参数覆盖：可按机位微调的字段子集（必须是后端 OVERRIDE_FIELDS 白名单内的键）。
+   核心是 face_min_px——不同机位人脸大小差异大；其余人脸门控字段一并给出，便于同链路微调。
+   kind 决定输入控件：number=可空数字(留空=不覆盖)、bool=三态(沿用/强制开/强制关)。 */
+export const CAM_OVERRIDE_FIELDS = [
+  ['face_min_px',          '人脸最小像素(px)', 'number', '留空=沿用规则值(规则未设则用全局 CAMWATCH_FACE_MIN_PX)。按 全局→规则→摄像头 逐级覆盖，以更精确层级为准，可放宽可收紧。'],
+  ['face_threshold',       '人脸相似度阈值',    'number', '留空=沿用规则值。合法 0~1。'],
+  ['use_face',             '启用人脸初筛',      'bool',   '沿用=跟规则；强制开/关=本摄像头覆盖。'],
+  ['face_authoritative',   '以人脸比对为准',    'bool',   '沿用=跟规则；强制开=本路不调用 VLM，直接按人脸判。'],
+];
+
+/* 渲染某条绑定规则的覆盖参数块。bound=该摄像头已有的 CameraRule 对象。 */
+export function camOverrideBlockHtml(rule, bound) {
+  const ov = (bound && bound.overrides) || {};
+  const fields = CAM_OVERRIDE_FIELDS.map(([key, label, kind, tip]) => {
+    const inputId = `ceOv_${rule.id}_${key}`;
+    let ctrl;
+    if (kind === 'bool') {
+      const cur = ov[key];
+      const val = cur === true ? '1' : (cur === false ? '0' : '');
+      ctrl = `<select id="${inputId}"><option value="">沿用规则</option><option value="1" ${val === '1' ? 'selected' : ''}>强制开</option><option value="0" ${val === '0' ? 'selected' : ''}>强制关</option></select>`;
+    } else {
+      const v = (ov[key] === undefined || ov[key] === null) ? '' : String(ov[key]);
+      ctrl = `<input id="${inputId}" type="number" value="${esc(v)}" title="${esc(tip)}" placeholder="沿用" />`;
+    }
+    return `<div class="field"><label title="${esc(tip)}">${esc(label)}</label>${ctrl}</div>`;
+  }).join('');
+  return `<details class="adv-group"><summary>${esc(rule.name)} <span class="muted">· 本路覆盖参数（点击展开）</span></summary>
+    <div class="formgrid">${fields}</div></details>`;
+}
+
+/* 打开摄像头编辑弹窗：所有字段 + 事件规则绑定都可改 */
+export function editCam(id) {
+  const c = S.cameras.find(x => x.id === id);
+  if (!c) return;
+  S.editingCamera = c;
+  $('cameraModalTitle').textContent = '编辑摄像头 · ' + c.name;
+  const typeOpts = ['direct', 'mediamtx', 'file', 'device'].map(t =>
+    `<option value="${t}" ${c.source_type === t ? 'selected' : ''}>${t}</option>`).join('');
+  const spaceOpts = S.spaces.map(s =>
+    `<option value="${s.id}" ${c.space_id === s.id ? 'selected' : ''}>${esc(s.name)}</option>`).join('');
+  $('cameraForm').innerHTML = `
+    <div class="field"><label>名称</label><input id="ceName" value="${esc(c.name)}" /></div>
+    <div class="field"><label>所属空间</label><select id="ceSpace">${spaceOpts}</select></div>
+    <div class="field"><label>来源类型</label><select id="ceType">${typeOpts}</select></div>
+    <div class="field"><label>拉流地址 pull_url</label><div class="pwd-wrap"><input id="ceUrl" type="password" value="${esc(c.pull_url || '')}" placeholder="rtsp://user:password@192.168.1.10:554/stream1" autocomplete="off" /><button type="button" class="pwd-eye" onclick="togglePwd('ceUrl', this)" title="显示密码">显示</button></div></div>
+    <div class="field"><label>推流路径 ingest_path</label><input id="ceIngest" value="${esc(c.ingest_path || '')}" placeholder="cam_front_door（mediamtx 用）" /></div>
+    <div class="field"><label>连接最大寿命（秒）<span class="muted" style="font-weight:400"> · 0=不周期重建</span></label><input id="ceMaxAge" type="number" min="0" max="86400" step="1" value="${esc(String(c.stream_max_age_s ?? 0))}" title="每路独立配置；到期在巡检期重建连接以清除累积解码错误。0=一直沿用同一条连接，不按寿命主动重建。" /></div>
+    <div class="field"><label>启用状态</label><label class="chk"><input id="ceEnabled" type="checkbox" ${c.enabled ? 'checked' : ''}/> 启用该摄像头</label></div>`;
+  /* 高级配置：三态还原。null=沿用全局；true=强制开；false=强制关。 */
+  $('ceTrack').value = c.track_enabled === true ? '1' : (c.track_enabled === false ? '0' : '');
+  const bound = Object.fromEntries((c.rules || []).map(r => [r.rule_id, r]));
+  $('cameraRuleList').innerHTML = S.rules.length
+    ? S.rules.map(r => `<label class="chk"><input type="checkbox" data-rule="${r.id}" ${bound[r.id] ? 'checked' : ''}/> ${esc(r.name)}</label>`).join('')
+    : '<span class="muted">暂无规则，请先到「事件规则」页创建</span>';
+  // 覆盖区只渲染当前已绑定的规则；未勾选的规则不展示（保存时也只有勾选的才落 overrides）
+  const boundRules = S.rules.filter(r => bound[r.id]);
+  $('cameraOverrides').innerHTML = boundRules.length
+    ? boundRules.map(r => camOverrideBlockHtml(r, bound[r.id])).join('')
+    : '<span class="muted">先在上方勾选规则并保存，即可为该规则设置本路覆盖参数。</span>';
+  /* A 组：通知策略回填（null=沿用全局，不勾选自定义） */
+  const np = c.notify_policy || null;
+  $('ceNotifyEnabled').checked = !!np;
+  $('ceNotifyDedup').value = np ? (np.dedup_window_s ?? 0) : 0;
+  $('ceNotifyScope').value = np ? (np.dedup_scope || 'rule') : 'rule';
+  $('ceNotifySummary').checked = !!(np && np.summary_notify);
+  renderQuietRows(np ? (np.quiet_windows || []) : []);
+  $('cameraModal').classList.add('on');
+}
+
+/* ---------------- A 组：通知策略行（静默时段增删） ---------------- */
+export function quietRowHtml(w) {
+  w = w || {};
+  const days = Array.isArray(w.days) ? w.days.join(',') : '';
+  return `<div class="row quiet-row" style="gap:8px;margin-top:6px;align-items:center">
+    <input class="q-start" type="time" value="${esc(w.start || '22:00')}" />
+    <span>-</span>
+    <input class="q-end" type="time" value="${esc(w.end || '07:00')}" />
+    <input class="q-days" placeholder="每天(留空) 或 0=周一…6=周日" style="width:180px" value="${esc(days)}" title="留空=每天；否则逗号分隔星期序号，0=周一…6=周日" />
+    <label class="chk"><input class="q-crit" type="checkbox" ${w.allow_critical === false ? '' : 'checked'}/> critical 穿透</label>
+    <button type="button" class="btn sm danger" onclick="this.closest('.quiet-row').remove()">删除</button>
+  </div>`;
+}
+export function addQuietRow(w) {
+  $('ceQuietRows').insertAdjacentHTML('beforeend', quietRowHtml(w));
+}
+export function renderQuietRows(list) {
+  $('ceQuietRows').innerHTML = (list || []).map(quietRowHtml).join('');
+}
+export function collectQuietRows() {
+  return [...$('ceQuietRows').querySelectorAll('.quiet-row')].map(row => {
+    const days = row.querySelector('.q-days').value.trim()
+      .split(',').map(s => s.trim()).filter(s => s !== '').map(Number)
+      .filter(n => Number.isInteger(n) && n >= 0 && n <= 6);
+    return {
+      start: row.querySelector('.q-start').value,
+      end: row.querySelector('.q-end').value,
+      days,
+      allow_critical: row.querySelector('.q-crit').checked,
+    };
+  }).filter(w => w.start && w.end);
+}
+
+/* 三态下拉 → None/true/false：
+   ''=沿用全局(None，默认项) | '1'=强制开 | '0'=强制关。
+   默认项配合全局 CAMWATCH_TRACK_ENABLED=0，保证未配置时不开。 */
+export function parseTrackEnabled(v) {
+  return v === '1' ? true : (v === '0' ? false : null);
+}
+
+export function closeCameraModal() { $('cameraModal').classList.remove('on'); S.editingCamera = null; }
+
+export async function saveCamera() {
+  const c = S.editingCamera;
+  if (!c) return;
+  const name = $('ceName').value.trim();
+  if (!name) return toast('填个摄像头名', true);
+  const space_id = $('ceSpace').value;
+  if (!space_id) return toast('先建一个空间', true);
+  const bound = Object.fromEntries((c.rules || []).map(r => [r.rule_id, r]));
+  const rules = [...$('cameraRuleList').querySelectorAll('input[data-rule]:checked')].map(i => {
+    const old = bound[i.dataset.rule];
+    // 保留旧 overrides 里未在 UI 暴露的键（未来新增字段/历史数据），只覆盖本弹窗暴露的字段
+    const overrides = { ...(old ? (old.overrides || {}) : {}) };
+    for (const [key, , kind] of CAM_OVERRIDE_FIELDS) {
+      const el = $('ceOv_' + i.dataset.rule + '_' + key);
+      if (!el) continue;
+      if (kind === 'bool') {
+        if (el.value === '') delete overrides[key];           // 沿用规则 → 不写入覆盖
+        else overrides[key] = el.value === '1';
+      } else {
+        const raw = el.value.trim();
+        if (raw === '') delete overrides[key];               // 留空 → 不覆盖，用规则/全局值
+        else overrides[key] = Number(raw);
+      }
+    }
+    return { rule_id: i.dataset.rule, enabled: old ? old.enabled : true, overrides };
+  });
+  const payload = {
+    name, space_id,
+    source_type: $('ceType').value,
+    pull_url: $('ceUrl').value.trim(),
+    ingest_path: $('ceIngest').value.trim(),
+    stream_max_age_s: parseMaxAge($('ceMaxAge').value),
+    enabled: $('ceEnabled').checked,
+    track_enabled: parseTrackEnabled($('ceTrack').value),
+    notify_policy: $('ceNotifyEnabled').checked ? {
+      enabled: true,
+      quiet_windows: collectQuietRows(),
+      dedup_window_s: Math.max(0, Number($('ceNotifyDedup').value) || 0),
+      dedup_scope: $('ceNotifyScope').value,
+      summary_notify: $('ceNotifySummary').checked,
+    } : null,
+    rules,
+  };
+  try {
+    await api(`/api/cameras/${c.id}`, { method: 'PUT', body: JSON.stringify(payload) });
+    closeCameraModal(); toast('已保存，管道已热更新'); loadCameras();
+  } catch (e) { toast(e.message, true); }
+}
+
+export async function probeCam(id) {
+  toast('正在打开流…');
+  try {
+    const r = await api(`/api/cameras/${id}/probe`, { method: 'POST' });
+    toast(r.ok ? `连接正常 ${r.width}×${r.height} @${r.fps.toFixed(1)}fps` : `失败：${r.message}`, !r.ok);
+  } catch (e) { toast(e.message, true); }
+}
+
+export async function toggleCam(id, enabled) {
+  try { await api(`/api/cameras/${id}`, { method: 'PUT', body: JSON.stringify({ enabled }) }); toast(enabled ? '已启用' : '已停用'); loadCameras(); }
+  catch (e) { toast(e.message, true); }
+}
+
+export async function delCam(id) {
+  if (!(await uiConfirm('删除该摄像头及其运行中的管道？', { title: '删除摄像头', okText: '删除', danger: true }))) return;
+  try { await api(`/api/cameras/${id}`, { method: 'DELETE' }); toast('已删除'); loadCameras(); }
+  catch (e) { toast(e.message, true); }
+}
