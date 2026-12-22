@@ -232,6 +232,44 @@ def main() -> None:
         raised = True
     ok(raised, "用户名或密码为空抛 ValueError")
 
+    # --- onvif_targets_from_pull_url：从已添加摄像头拉流地址推导 ONVIF 端点与凭据
+    targets, user, pwd = d.onvif_targets_from_pull_url(
+        "rtsp://admin:p%40ss@192.168.50.154:554/cam/realmonitor?channel=1&subtype=0"
+    )
+    ok(targets == ["http://192.168.50.154/onvif/device_service"] and user == "admin" and pwd == "p@ss",
+       "从 RTSP 地址解析出 ONVIF XAddr 与解码后的凭据")
+    targets, _, _ = d.onvif_targets_from_pull_url("rtsp://u:p@192.168.50.20:8080/stream")
+    ok(len(targets) == 2 and targets[1].endswith(":8080/onvif/device_service"),
+       "非标准 RTSP 端口作为备用 ONVIF 候选地址")
+    for bad in ("rtsp://192.168.50.20/stream", "http://u:p@192.168.50.20/x", ""):
+        try:
+            d.onvif_targets_from_pull_url(bad)
+            raised = False
+        except ValueError:
+            raised = True
+        ok(raised, f"无凭据/非 RTSP 地址被拒绝: {bad or '(空)'}")
+
+    # --- get_device_info：带 WS-Security 头鉴权读取厂商/型号/序列号
+    def info_handler(request: httpx.Request) -> httpx.Response:
+        body = request.content.decode()
+        if "UsernameToken" not in body or "Password" not in body:
+            return httpx.Response(401, text="HTTP Unauthorized")
+        return httpx.Response(200, text=fake_device_info_response())
+
+    transport4 = httpx.MockTransport(info_handler)
+    with patch.object(httpx, "Client", lambda **kw: real_client(transport=transport4, trust_env=False)):
+        info = d.get_device_info("http://192.168.50.154/onvif/device_service", "admin", "secret")
+    ok(info["manufacturer"] == "Dahua" and info["model"] == "IPC-HFW1234T"
+       and info["serial_number"] == "DS2A1B2C3D", "带鉴权的 GetDeviceInformation 读出厂商/型号/序列号")
+    transport5 = httpx.MockTransport(lambda req: httpx.Response(401, text="HTTP Unauthorized"))
+    with patch.object(httpx, "Client", lambda **kw: real_client(transport=transport5, trust_env=False)):
+        try:
+            d.get_device_info("http://192.168.50.154/onvif/device_service", "admin", "wrong")
+            raised = False
+        except PermissionError:
+            raised = True
+    ok(raised, "匿名/错误凭据调 GetDeviceInformation 抛 PermissionError")
+
     print(f"\n[PASS] test_onvif.py — {len(passed)} 项通过")
 
 

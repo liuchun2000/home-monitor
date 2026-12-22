@@ -226,7 +226,7 @@
 <div class="modal" id="onvifModal" onclick="if(event.target===this) closeOnvifDiscover()">
   <div class="box">
     <h3>ONVIF 发现摄像头</h3>
-    <div class="adv" style="margin:0 0 12px">先匿名扫描网段内支持 ONVIF 的设备（不需要账号密码）；再选中设备、填用户名密码，自动获取流地址并填充到新增表单。已添加的设备仍会列出，只是不能重复添加。</div>
+    <div class="adv" style="margin:0 0 12px">先匿名扫描网段内支持 ONVIF 的设备（不需要账号密码）；再选中设备、填用户名密码，自动获取流地址并填充到新增表单。已添加的设备仍会列出，并显示摄像头列表里已缓存的 ONVIF 设备信息（可在摄像头列表点「设备信息」刷新）。</div>
     <div class="formgrid">
       <div class="field"><label>扫描网段（CIDR）</label><input id="onvifNetwork" placeholder="192.168.50.0/24" /></div>
       <div class="field"><label>端口（逗号分隔）</label><input id="onvifPorts" value="80" placeholder="80" /></div>
@@ -306,6 +306,17 @@
     <div class="row" style="margin-top:16px;justify-content:flex-end">
       <button class="btn" onclick="closeCameraModal()">取消</button>
       <button class="btn primary" id="btnSaveCamera" onclick="saveCamera()">保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- ONVIF 设备信息弹窗（已添加摄像头带鉴权读取） -->
+<div class="modal" id="deviceInfoModal" onclick="if(event.target===this) closeDeviceInfoModal()">
+  <div class="box" style="max-width:680px">
+    <h3 id="deviceInfoTitle">ONVIF 设备信息</h3>
+    <div id="deviceInfoBody"></div>
+    <div class="row" style="margin-top:16px;justify-content:flex-end">
+      <button class="btn" onclick="closeDeviceInfoModal()">关闭</button>
     </div>
   </div>
 </div>

@@ -31,7 +31,7 @@ import secrets
 import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from urllib.parse import quote, urlsplit, urlunsplit
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Iterable
@@ -476,6 +476,62 @@ def get_stream_uris(
     if not streams:
         raise RuntimeError("鉴权成功，但设备未返回可用的 RTSP 地址")
     return streams
+
+
+def onvif_targets_from_pull_url(pull_url: str) -> tuple[list[str], str, str]:
+    """从已添加摄像头的 pull_url 推导 ONVIF device 地址候选与鉴权凭据。
+
+    例：rtsp://admin:pwd@192.168.50.154:554/cam/realmonitor?channel=1&subtype=0 →
+    (["http://192.168.50.154/onvif/device_service"], "admin", "pwd")。
+
+    默认优先 80 端口（ONVIF 设备服务常规端口，与大华/海康一致）；若 RTSP 端口
+    既不是 80 也不是 554，再把它作为备用候选。缺用户名密码时抛 ValueError。
+    """
+    try:
+        parts = urlsplit((pull_url or "").strip())
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError("拉流地址格式无效") from exc
+    if parts.scheme not in ("rtsp", "rtsps") or not parts.hostname:
+        raise ValueError("该摄像头不是 RTSP 地址，无法通过 ONVIF 获取设备信息")
+    username = unquote(parts.username or "")
+    password = unquote(parts.password or "")
+    if not username or not password:
+        raise ValueError("拉流地址中未包含 ONVIF 用户名/密码，无法鉴权获取设备信息")
+    host = parts.hostname
+    if ":" in host:  # IPv6
+        host = f"[{host}]"
+    targets = [f"http://{host}/onvif/device_service"]
+    if parts.port and parts.port not in (80, 554):
+        alt = f"http://{host}:{parts.port}/onvif/device_service"
+        if alt not in targets:
+            targets.append(alt)
+    return targets, username, password
+
+
+def get_device_info(
+    xaddr: str, username: str, password: str, *, timeout_s: float = 5.0
+) -> dict[str, str]:
+    """带 WS-Security 鉴权调用 GetDeviceInformation，返回厂商/型号/序列号等。
+
+    与 discover() 的匿名探测分开：多数厂商对 GetDeviceInformation 强制鉴权，
+    匿名调用只会得到 401。凭据只用于本次请求，不写日志、不落库。
+    """
+    if not xaddr:
+        raise ValueError("缺少 ONVIF device 服务地址")
+    if not username or not password:
+        raise ValueError("ONVIF 用户名和密码不能为空")
+    body = f'<tds:GetDeviceInformation xmlns:tds="{NS_TDS}"/>'
+    xml = _soap_envelope(body, _ws_security_header(username, password))
+    with httpx.Client(trust_env=False) as client:
+        st, text = _post_soap(client, xaddr, xml, timeout_s)
+        if st <= 0:
+            raise RuntimeError(f"连接 ONVIF device 服务失败: {text}")
+        if _is_auth_error(st, text):
+            raise PermissionError("ONVIF 鉴权失败：用户名或密码错误（或该用户无 ONVIF 权限）")
+        info = _parse_device_info(text)
+        if not any(info.values()):
+            raise RuntimeError("设备未返回有效的 GetDeviceInformation 内容")
+    return info
 
 
 def _media_fallback(device_xaddr: str) -> str:

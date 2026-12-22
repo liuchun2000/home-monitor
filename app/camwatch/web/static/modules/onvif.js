@@ -46,14 +46,18 @@ export function renderOnvifDevices() {
     return;
   }
   box.innerHTML = `<table><thead><tr><th>设备</th><th>地址</th><th>型号 / 厂商</th><th>序列号</th><th>状态</th><th></th></tr></thead><tbody>
-    ${ONVIF.devices.map((d, i) => `<tr>
-      <td><b>${esc(d.suggested_name || d.model || 'ONVIF 设备')}</b></td>
+    ${ONVIF.devices.map((d, i) => {
+      const extra = [d.firmware_version && `固件 ${d.firmware_version}`, d.hardware_id && `硬件 ${d.hardware_id}`, d.device_info_fetched_at && `获取于 ${d.device_info_fetched_at}`].filter(Boolean).join(' · ');
+      const infoTip = d.already_added && extra ? ` title="${esc(extra)}"` : '';
+      return `<tr>
+      <td><b>${esc(d.camera_name || d.suggested_name || d.model || 'ONVIF 设备')}</b></td>
       <td class="mono">${esc(d.address || (d.ip + ':' + d.port))}</td>
-      <td>${esc([d.manufacturer, d.model].filter(Boolean).join(' / ') || '—')}</td>
+      <td${infoTip}>${esc([d.manufacturer, d.model].filter(Boolean).join(' / ') || '—')}</td>
       <td class="mono" style="font-size:11px">${esc(d.serial_number || '—')}</td>
-      <td>${d.already_added ? '<span class="tag ok">已添加</span>' : '<span class="tag">未添加</span>'}</td>
+      <td>${d.already_added ? '<span class="tag ok" title="已添加摄像头：显示已缓存的设备信息（可在摄像头列表点「设备信息」刷新）">已添加</span>' : '<span class="tag">未添加</span>'}</td>
       <td><button class="btn sm ${d.already_added ? '' : 'primary'}" ${d.already_added ? 'disabled title="该摄像头已添加"' : ''} onclick="selectOnvifDevice(${i})">${d.already_added ? '已添加' : '选择'}</button></td>
-    </tr>`).join('')}</tbody></table>`;
+    </tr>`;
+    }).join('')}</tbody></table>`;
 }
 
 export function selectOnvifDevice(idx) {
