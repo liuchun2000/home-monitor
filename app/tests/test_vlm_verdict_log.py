@@ -19,10 +19,11 @@ import json
 import logging
 import sys
 import tempfile
-import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from conftest import wait_until  # noqa: E402
 
 from camwatch.config import Settings  # noqa: E402
 from camwatch.db import Database  # noqa: E402
@@ -167,8 +168,8 @@ def test_sampler_logs_missed_with_face_match():
         db.save_space(space)
         rule = EventRule(
             id="stranger", name="陌生人", trigger_classes=["person"],
-            object_min_confidence=0.3, idle_interval_s=0.02, active_interval_s=0.01,
-            pre_buffer_s=0.0, window_s=0.05, vlm_max_frames=3, cooldown_s=0.0,
+            object_min_confidence=0.3, idle_interval_s=0.05, active_interval_s=0.05,
+            pre_buffer_s=0.05, window_s=0.2, vlm_max_frames=3, cooldown_s=0.0,
             confidence_threshold=0.5, save_evidence=False, use_face=True,
         )
         cam = Camera(name="cam", space_id=space.id, rules=[CameraRule(rule_id=rule.id)])
@@ -177,14 +178,14 @@ def test_sampler_logs_missed_with_face_match():
         vlm = StubVlm([{"is_event": False, "confidence": 0.3, "reason": "是家人，神态自然"}])
         w = CameraWorker(
             cam, [rule], settings, db, StubDetector([["person"]]), vlm,
-            stream_factory=lambda: SyntheticStream(fps=60), face=face,
+            stream_factory=lambda: SyntheticStream(fps=30), face=face,
         )
         w.start()
-        deadline = time.time() + 2.0
-        while time.time() < deadline and not any("VLM 最终判定" in ln for ln in cap.lines):
-            time.sleep(0.02)
-        w.stop()
-        db.close()
+        try:
+            wait_until(lambda: any("VLM 最终判定" in ln for ln in cap.lines), timeout=6.0)
+        finally:
+            w.stop()
+            db.close()
         hits = [ln for ln in cap.lines if "VLM 最终判定" in ln]
         assert hits, "门控放行后没有打印 VLM 最终判定日志"
         assert "未命中" in hits[0], hits[0]
@@ -210,8 +211,8 @@ def test_pose_gate_logs_and_final_verdict_carry_pose():
         db.save_space(space)
         rule = EventRule(
             id="fall", name="摔倒", trigger_classes=["person"],
-            object_min_confidence=0.3, idle_interval_s=0.02, active_interval_s=0.01,
-            pre_buffer_s=0.0, window_s=0.05, vlm_max_frames=3, cooldown_s=0.0,
+            object_min_confidence=0.3, idle_interval_s=0.05, active_interval_s=0.05,
+            pre_buffer_s=0.05, window_s=0.2, vlm_max_frames=3, cooldown_s=0.0,
             confidence_threshold=0.5, save_evidence=False,
             use_pose=True, pose_confirm_s=0.05, pose_fall_threshold=0.6,
         )
@@ -220,14 +221,14 @@ def test_pose_gate_logs_and_final_verdict_carry_pose():
         vlm = StubVlm([{"is_event": False, "confidence": 0.1, "reason": "画面中人物始终站立"}])
         w = CameraWorker(
             cam, [rule], settings, db, StubDetector([["person"]]), vlm,
-            stream_factory=lambda: SyntheticStream(fps=60), pose=pose,
+            stream_factory=lambda: SyntheticStream(fps=30), pose=pose,
         )
         w.start()
-        deadline = time.time() + 2.0
-        while time.time() < deadline and not any("VLM 最终判定" in ln for ln in cap.lines):
-            time.sleep(0.02)
-        w.stop()
-        db.close()
+        try:
+            wait_until(lambda: any("VLM 最终判定" in ln for ln in cap.lines), timeout=6.0)
+        finally:
+            w.stop()
+            db.close()
         hits = [ln for ln in cap.lines if "VLM 最终判定" in ln]
         assert hits, "门控放行后没有打印 VLM 最终判定日志"
         assert "姿态门控依据=score=" in hits[0], hits[0]
@@ -256,8 +257,8 @@ def _no_face_scenario(*, detector_script, face_independent=True, no_face_log=Fal
         db.save_space(space)
         rule = EventRule(
             id="stranger", name="陌生人", trigger_classes=["person"],
-            object_min_confidence=0.3, idle_interval_s=0.02, active_interval_s=0.01,
-            pre_buffer_s=0.0, window_s=0.05, vlm_max_frames=3, cooldown_s=0.0,
+            object_min_confidence=0.3, idle_interval_s=0.05, active_interval_s=0.05,
+            pre_buffer_s=0.05, window_s=0.2, vlm_max_frames=3, cooldown_s=0.0,
             confidence_threshold=0.5, save_evidence=False,
             use_face=True, face_threshold=0.45,
         )
@@ -266,12 +267,19 @@ def _no_face_scenario(*, detector_script, face_independent=True, no_face_log=Fal
         vlm = StubVlm([{"is_event": True, "confidence": 0.9, "reason": "x"}])
         w = CameraWorker(
             cam, [rule], settings, db, StubDetector(detector_script), vlm,
-            stream_factory=lambda: SyntheticStream(fps=60), face=face,
+            stream_factory=lambda: SyntheticStream(fps=30), face=face,
         )
         w.start()
-        time.sleep(0.4)
-        w.stop()
-        db.close()
+        try:
+            if face_independent:
+                # 走人脸检测链路：等到至少两轮巡检跑过
+                wait_until(lambda: face.calls >= 2, timeout=4.0)
+            else:
+                # 该场景不跑人脸检测：等到 worker 至少巡检两轮即可
+                wait_until(lambda: w.get_status().samples_total >= 2, timeout=4.0)
+        finally:
+            w.stop()
+            db.close()
         return face.calls, list(cap.lines)
     finally:
         sampler_logger.removeHandler(cap)

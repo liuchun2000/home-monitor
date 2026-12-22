@@ -13,8 +13,9 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 import pytest
 
@@ -23,6 +24,26 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+
+def wait_until(
+    predicate: Callable[[], Any],
+    timeout: float = 5.0,
+    interval: float = 0.02,
+) -> Any:
+    """轮询等待 predicate() 返回真值；超时返回最后一次的值，由调用方断言。
+
+    替代测试里的「固定 sleep + deadline 轮询」写法：
+      - 条件满足立即返回，不白等；
+      - 超时仍返回最后一次结果，断言失败时能看到当时的真实状态；
+      - 不吞异常：predicate 抛错会直接冒泡暴露问题。
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        value = predicate()
+        if value or time.monotonic() >= deadline:
+            return value
+        time.sleep(interval)
 
 
 def pytest_collection_modifyitems(items: list[Any]) -> None:
