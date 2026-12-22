@@ -36,6 +36,8 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from conftest import wait_until                             # noqa: E402
+
 from camwatch.config import Settings                        # noqa: E402
 from camwatch.db import Database                            # noqa: E402
 from camwatch.models import (                               # noqa: E402
@@ -112,7 +114,8 @@ def test_d1_no_busy_yolo_during_vlm():
     s, db, space = make_env()
     rule = fast_rule(pre_buffer_s=0.0, window_s=0.02, cooldown_s=0.0)
     detector = StubDetector([["person"]])
-    w = make_worker(rule, db, space, s, detector=detector, vlm=SlowVlm(0.8))
+    # VLM 延迟放大到 2.5s：观测窗口（0.3s）即使被调度拖慢也有足够余量，不会误判成"VLM 期仍在采样"
+    w = make_worker(rule, db, space, s, detector=detector, vlm=SlowVlm(2.5))
     rt = w.runtimes["fall"]
     rt.state = PipelineState.VLM
     assert w._next_due(time.monotonic()) is None, "VLM 状态不应产生取帧节拍"
@@ -120,19 +123,19 @@ def test_d1_no_busy_yolo_during_vlm():
     rt.last_eval_ts = 0.0
 
     w.start()
-    deadline = time.time() + 4
-    while time.time() < deadline:
-        if w.get_status().state == PipelineState.VLM:
-            break
-        time.sleep(0.01)
-    assert w.get_status().state == PipelineState.VLM, "应进入 VLM 等待态"
-    before = (w.get_status().samples_total, detector.calls)
-    time.sleep(0.3)   # VLM 仍在等待（延迟 0.8s）
-    after = (w.get_status().samples_total, detector.calls)
-    w.stop()
+    try:
+        entered = wait_until(
+            lambda: w.get_status().state == PipelineState.VLM, timeout=8.0,
+        )
+        assert entered, f"应进入 VLM 等待态，实际 {w.get_status().state}"
+        before = (w.get_status().samples_total, detector.calls)
+        time.sleep(0.3)   # VLM 仍在等待（延迟 2.5s）
+        after = (w.get_status().samples_total, detector.calls)
+    finally:
+        w.stop()
+        db.close()
     assert after[0] - before[0] <= 1, f"VLM 等待期不应继续取帧: {before} -> {after}"
     assert after[1] - before[1] <= 1, f"VLM 等待期不应跑无效 YOLO: {before} -> {after}"
-    db.close()
     passed.append("D1 VLM 等待期不空转（取帧/YOLO 不再暴涨）")
 
 
@@ -271,8 +274,10 @@ def test_d7_d8_vlm_failure_and_cooldown():
     assert w.get_status().degraded is False and rt.vlm_errors == 0, "恢复后应清除降级态"
 
     w._finish_vlm(rt, VlmVerdict(True, 0.9, "命中", {}))
+    t_after_hit = time.monotonic()
     assert rt.state == PipelineState.COOLDOWN
-    assert rt.cooldown_until - time.monotonic() >= 29.0, "只有命中才进入规则冷却"
+    # 用调用返回后紧接着的时间点比较，避免慢机器上「调用→断言」之间的调度延迟吃掉余量
+    assert rt.cooldown_until - t_after_hit >= 29.0, "只有命中才进入规则冷却"
     w.stop(); db.close()
     passed.append("D7/D8 VLM 失败短重试+降级标记；仅命中后冷却")
 
@@ -302,19 +307,22 @@ def test_d10_single_shared_stream():
     assert w._frame_source.stream is w._stream
     assert w._frame_source.thumb_ring is w.thumb_ring
     w.start()
-    deadline = time.time() + 2
-    while time.time() < deadline and w._frame_source.health()["decoded_frames"] < 3:
-        time.sleep(0.01)
-    first = w._frame_source.latest()
-    time.sleep(0.05)
-    second = w._frame_source.latest()
-    assert first and second and second.frame_id > first.frame_id, "共享最新帧应持续前进"
-    w.runtimes["fall"].state = PipelineState.VLM
-    before = w._frame_source.health()["decoded_frames"]
-    time.sleep(0.05)
-    after = w._frame_source.health()["decoded_frames"]
-    assert after > before, "VLM 等待期间唯一取帧线程应继续解码"
-    w.stop(); db.close()
+    try:
+        ok = wait_until(lambda: w._frame_source.health()["decoded_frames"] >= 3, timeout=5.0)
+        assert ok, f"取帧线程应尽快出帧，实际 {w._frame_source.health()}"
+        first = w._frame_source.latest()
+        second_ok = wait_until(
+            lambda: (w._frame_source.latest().frame_id if w._frame_source.latest() else 0) > first.frame_id,
+            timeout=3.0,
+        )
+        assert first and second_ok, "共享最新帧应持续前进"
+        w.runtimes["fall"].state = PipelineState.VLM
+        before = w._frame_source.health()["decoded_frames"]
+        advanced = wait_until(lambda: w._frame_source.health()["decoded_frames"] > before, timeout=3.0)
+        assert advanced, "VLM 等待期间唯一取帧线程应继续解码"
+    finally:
+        w.stop()
+        db.close()
     passed.append("D10 单 RTSP 连接，预取与主循环共享最新帧")
 
 

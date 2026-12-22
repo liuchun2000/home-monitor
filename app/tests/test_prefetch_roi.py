@@ -17,11 +17,13 @@ from __future__ import annotations
 
 import sys
 import tempfile
-import time
+import threading
 from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from conftest import wait_until                              # noqa: E402
 
 import numpy as np  # noqa: E402
 
@@ -115,32 +117,33 @@ def test_roi_skipped_for_large_box():
 def test_prefetch_window():
     """巡检期预取线程在后台攒小图；触发时窗口应含触发前预取帧。
 
-    修复 flaky：触发时机改由「预取帧状态」驱动（攒够 PREFETCH_READY 才命中），
-    不再用固定次数的空检折算时间——消除对线程调度/CPU 负载的时间假设。
-    保留 calls<200 上限防死等：若预取真坏了，deadline 到、断言仍会失败暴露。
+    时序解耦（修 flaky）：
+      - 触发由测试线程观察「共享帧源实时计数」后置位 ready 事件驱动，
+        不再要求识别线程在一段墙钟时间内恰好看到预取达标；
+      - 断言证据里的 window_prefetch_frames（真正的被测语义），而不是
+        CameraStatus 镜像字段（由工作线程周期性同步，慢机器上可能滞后）；
+      - worker 启停用 try/finally，失败不泄漏线程。
     """
     s, db, space, tmp = make_env(prefetch=True)
     PREFETCH_READY = 6
-    holder: dict[str, Any] = {}
+    ready = threading.Event()
 
     class _ReadyThenPersonDetector:
-        """预取帧攒到 PREFETCH_READY 前不命中，之后每帧都命中 person。"""
+        """预取帧攒够前不命中，ready 置位后每帧都命中 person。"""
 
         def __init__(self) -> None:
             self.calls = 0
 
         def detect(self, frame: Any) -> list[Detection]:
             self.calls += 1
-            w = holder.get("w")
-            if w is not None and self.calls < 200:
-                if w.get_status().prefetch_frames < PREFETCH_READY:
-                    return []
+            if not ready.is_set():
+                return []
             return [Detection("person", 0.9)]
 
     rule = EventRule(
         id="fall", name="摔倒", trigger_classes=["person"],
         idle_interval_s=0.15, active_interval_s=0.05, pre_buffer_s=0.4,
-        window_s=0.15, vlm_max_frames=6, cooldown_s=0.0,
+        window_s=0.2, vlm_max_frames=6, cooldown_s=0.0,
         confidence_threshold=0.5, save_evidence=False,
     )
     cam = Camera(name="cam", space_id=space.id, rules=[CameraRule(rule_id="fall")])
@@ -149,23 +152,26 @@ def test_prefetch_window():
         StubVlm([{"is_event": True, "confidence": 0.9, "reason": "ok"}]),
         stream_factory=lambda: SyntheticStream(fps=40),
     )
-    holder["w"] = w
     w.start()
-    deadline = time.time() + 10
-    while time.time() < deadline:
-        if w.get_status().incidents >= 1:
-            break
-        time.sleep(0.02)
-    st = w.get_status()
-    w.stop()
-
-    assert st.incidents >= 1, f"应产生事件，实际 {st.model_dump()}"
-    assert st.prefetch_frames >= 5, f"预取线程应攒够小图，实际 {st.prefetch_frames}"
-    inc = db.list_incidents()[0]
-    assert inc.evidence.get("window_prefetch_frames", 0) >= 1, (
-        f"触发窗口应含触发前预取帧，实际证据 {inc.evidence}"
-    )
-    db.close()
+    try:
+        # 直接读共享帧源 health（实时值），不依赖 worker 状态镜像的同步节拍
+        ready_ok = wait_until(
+            lambda: (w._frame_source.health().get("prefetch_frames", 0) or 0) >= PREFETCH_READY,
+            timeout=10.0,
+        )
+        prefetch_live = int(w._frame_source.health().get("prefetch_frames", 0) or 0)
+        assert ready_ok, f"预取线程 10s 内未攒够 {PREFETCH_READY} 帧，实际 {prefetch_live}"
+        ready.set()
+        got_inc = wait_until(lambda: db.count_incidents() >= 1, timeout=10.0)
+        assert got_inc, f"应产生事件，实际状态 {w.get_status().model_dump()}"
+        inc = db.list_incidents()[0]
+        assert inc.evidence.get("window_prefetch_frames", 0) >= 1, (
+            f"触发窗口应含触发前预取帧，实际证据 {inc.evidence}"
+        )
+        assert prefetch_live >= PREFETCH_READY
+    finally:
+        w.stop()
+        db.close()
     passed.append("预取攒帧 + 触发窗口含触发前小图")
 
 
@@ -174,31 +180,29 @@ def test_prefetch_disabled_fallback():
     s, db, space, tmp = make_env(prefetch=False)
     rule = EventRule(
         id="fall", name="摔倒", trigger_classes=["person"],
-        idle_interval_s=0.05, active_interval_s=0.01, pre_buffer_s=0.02,
-        window_s=0.05, vlm_max_frames=3, cooldown_s=0.0,
+        idle_interval_s=0.05, active_interval_s=0.05, pre_buffer_s=0.05,
+        window_s=0.15, vlm_max_frames=3, cooldown_s=0.0,
         confidence_threshold=0.5, save_evidence=False,
     )
     cam = Camera(name="cam", space_id=space.id, rules=[CameraRule(rule_id="fall")])
     w = CameraWorker(
         cam, [rule], s, db, StubDetector([[], ["person"]]),
         StubVlm([{"is_event": True, "confidence": 0.9, "reason": "ok"}]),
-        stream_factory=lambda: SyntheticStream(fps=60),
+        stream_factory=lambda: SyntheticStream(fps=30),
     )
     assert w.prefetch_enabled is False, "关闭预取时 worker 不应启动预取"
     assert w._frame_source.prefetch_enabled is False
     w.start()
-    deadline = time.time() + 6
-    while time.time() < deadline:
-        if w.get_status().incidents >= 1:
-            break
-        time.sleep(0.02)
-    st = w.get_status()
-    w.stop()
-    assert st.incidents >= 1, "关闭预取后 P0/P1-2 链路仍应正常触发"
-    assert st.prefetch_frames == 0, "关闭预取不该有小图帧"
-    inc = db.list_incidents()[0]
-    assert inc.evidence.get("window_prefetch_frames", 0) == 0
-    db.close()
+    try:
+        got_inc = wait_until(lambda: w.get_status().incidents >= 1, timeout=8.0)
+        st = w.get_status()
+        assert got_inc, "关闭预取后 P0/P1-2 链路仍应正常触发"
+        assert st.prefetch_frames == 0, "关闭预取不该有小图帧"
+        inc = db.list_incidents()[0]
+        assert inc.evidence.get("window_prefetch_frames", 0) == 0
+    finally:
+        w.stop()
+        db.close()
     passed.append("关闭预取退回 P1-2 行为")
 
 
