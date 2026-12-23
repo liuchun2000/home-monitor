@@ -48,7 +48,7 @@ export async function loadCameras() {
   if (!S.cameras.length) { $('camBody').textContent = '还没有摄像头。'; return; }
   $('camBody').innerHTML = `<table><thead><tr><th>名称</th><th>空间</th><th>来源</th><th>拉流地址</th><th>连接寿命</th><th>规则</th><th></th></tr></thead><tbody>
     ${S.cameras.map(c => `<tr>
-      <td><b>${esc(c.name)}</b><div class="muted" style="font-size:11px">${c.enabled ? '启用' : '停用'}</div></td>
+      <td><b>${esc(c.name)}</b><div class="muted" style="font-size:11px">${c.enabled ? '启用' : '停用'}</div>${deviceInfoBriefHtml(c.onvif_info)}</td>
       <td>${esc(spaceName[c.space_id] || '—')}</td>
       <td><span class="tag">${esc(c.source_type)}</span></td>
       <td class="mono" style="max-width:280px;word-break:break-all">${esc(maskUrlPassword(c.pull_url) || '—')}</td>
@@ -57,6 +57,7 @@ export async function loadCameras() {
       <td style="white-space:nowrap">
         <button class="btn sm primary" onclick="openLiveStream('${c.id}')">实时监控</button>
         <button class="btn sm" onclick="editCam('${c.id}')">编辑</button>
+        <button class="btn sm" onclick="showDeviceInfo('${c.id}')" title="用拉流地址里的凭据带鉴权读取 ONVIF 设备信息">设备信息</button>
         <button class="btn sm" onclick="probeCam('${c.id}')">测试流</button>
         <button class="btn sm" onclick="toggleCam('${c.id}', ${!c.enabled})">${c.enabled ? '停用' : '启用'}</button>
         <button class="btn sm danger" onclick="delCam('${c.id}')">删除</button>
@@ -273,6 +274,55 @@ export async function saveCamera() {
     await api(`/api/cameras/${c.id}`, { method: 'PUT', body: JSON.stringify(payload) });
     closeCameraModal(); toast('已保存，管道已热更新'); loadCameras();
   } catch (e) { toast(e.message, true); }
+}
+
+/* ---------------- ONVIF 设备信息（已添加摄像头，带鉴权读取并缓存） ---------------- */
+const DEVICE_INFO_FIELDS = [
+  ['manufacturer', '厂商'],
+  ['model', '型号'],
+  ['serial_number', '序列号'],
+  ['firmware_version', '固件版本'],
+  ['hardware_id', '硬件 ID'],
+  ['xaddr', 'ONVIF 服务地址'],
+  ['fetched_at', '获取时间'],
+];
+
+function deviceInfoBriefHtml(info) {
+  if (!info) return '';
+  const parts = [info.manufacturer, info.model].filter(Boolean).join(' / ');
+  const sn = info.serial_number ? ` · SN ${info.serial_number}` : '';
+  const text = (parts + sn).trim();
+  return text ? `<div class="muted mono" style="font-size:11px;word-break:break-all" title="已缓存的 ONVIF 设备信息">${esc(text)}</div>` : '';
+}
+
+function deviceInfoTableHtml(info) {
+  if (!info || !Object.keys(info).length) return '<span class="muted" style="font-size:12px">暂无设备信息。</span>';
+  return `<table><tbody>${DEVICE_INFO_FIELDS.map(([k, label]) => `<tr>
+    <td style="width:130px;color:var(--muted)">${esc(label)}</td>
+    <td class="mono" style="word-break:break-all">${esc(info[k] || '—')}</td>
+  </tr>`).join('')}</tbody></table>`;
+}
+
+export function closeDeviceInfoModal() { $('deviceInfoModal').classList.remove('on'); }
+
+export async function showDeviceInfo(id) {
+  const c = S.cameras.find(x => x.id === id);
+  if (!c) return;
+  $('deviceInfoTitle').textContent = 'ONVIF 设备信息 · ' + c.name;
+  $('deviceInfoBody').innerHTML = '<span class="muted" style="font-size:12px">正在用该摄像头拉流地址中的凭据鉴权读取…</span>';
+  $('deviceInfoModal').classList.add('on');
+  try {
+    const r = await api('/api/onvif/device-info', {
+      method: 'POST', body: JSON.stringify({ camera_id: id }),
+    });
+    const banner = r.ok
+      ? '<div class="adv" style="margin-bottom:10px">已通过 ONVIF GetDeviceInformation 读取并缓存，后续 ONVIF 发现列表中该设备会直接显示这些信息。</div>'
+      : `<div class="adv" style="margin-bottom:10px;color:var(--danger,#b91c1c)">${esc(r.message || '获取失败')}${r.info && Object.keys(r.info).length ? '（以下为上次缓存的信息）' : ''}</div>`;
+    $('deviceInfoBody').innerHTML = banner + deviceInfoTableHtml(r.info);
+    if (r.ok) loadCameras();
+  } catch (e) {
+    $('deviceInfoBody').innerHTML = `<div class="adv" style="color:var(--danger,#b91c1c)">${esc(e.message)}</div>`;
+  }
 }
 
 export async function probeCam(id) {

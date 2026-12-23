@@ -19,10 +19,11 @@ from __future__ import annotations
 
 import sys
 import tempfile
-import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from conftest import wait_until                               # noqa: E402
 
 from camwatch.config import Settings                       # noqa: E402
 from camwatch.db import Database                          # noqa: E402
@@ -46,33 +47,38 @@ def make_env(**settings_kw):
     return settings, db, space
 
 
-def run_worker(rule: EventRule, *, pose=None, face=None, seconds: float = 2.0,
+def run_worker(rule: EventRule, *, pose=None, face=None, timeout: float = 6.0,
                detector=None, settings_kw=None):
+    """启动 worker 并等待事件产生（正例立即返回；负例等到 timeout 再断言无事件）。
+
+    - 等待用 wait_until 条件轮询，不再按固定 seconds 死等；
+    - worker.start()/stop() 用 try/finally 包住，断言失败也不会泄漏线程/连接。
+    """
     settings, db, space = make_env(**(settings_kw or {}))
     cam = Camera(name="cam", space_id=space.id, rules=[CameraRule(rule_id=rule.id)])
     detector = detector or StubDetector([["person"]])
     vlm = StubVlm([{"is_event": True, "confidence": 0.9, "reason": "P1 自测命中"}])
     w = CameraWorker(
         cam, [rule], settings, db, detector, vlm,
-        stream_factory=lambda: SyntheticStream(fps=60),
+        # 30fps 足够驱动 0.05s 级节拍，避免 60fps 在慢机器上无谓压满生产者线程
+        stream_factory=lambda: SyntheticStream(fps=30),
         pose=pose, face=face,
     )
     w.start()
-    deadline = time.time() + seconds
-    while time.time() < deadline:
-        if w.get_status().incidents >= 1:
-            break
-        time.sleep(0.02)
-    st = w.get_status()
-    w.stop()
-    return st, db, vlm, detector
+    try:
+        wait_until(lambda: w.get_status().incidents >= 1, timeout=timeout)
+        return w.get_status(), db, vlm, detector
+    finally:
+        w.stop()
 
 
 def fast_rule(rid: str, **kw) -> EventRule:
+    # 时序窗口刻意留宽（相对生产默认值）：测试只验证「会不会发生」，
+    # 不依赖线程在 10ms 级窗口内必达；慢机器/CI 抖动下仍稳定。
     base = dict(
         id=rid, name=rid, trigger_classes=["person"], object_min_confidence=0.3,
-        idle_interval_s=0.02, active_interval_s=0.01, pre_buffer_s=0.02,
-        window_s=0.05, vlm_max_frames=3, cooldown_s=0.0,
+        idle_interval_s=0.05, active_interval_s=0.05, pre_buffer_s=0.05,
+        window_s=0.2, vlm_max_frames=3, cooldown_s=0.0,
         confidence_threshold=0.5, save_evidence=False,
     )
     base.update(kw)
@@ -106,7 +112,7 @@ def test_pose_requires_sustained():
     """单帧倒地不算数：确认时长未满足前 VLM 不应被调用，满足后放行。"""
     rule = fast_rule("fall", use_pose=True, pose_confirm_s=0.3, pose_fall_threshold=0.6)
     pose = StubPoseEstimator([{"is_fall": True, "score": 0.9}])
-    st, db, vlm, detector = run_worker(rule, pose=pose, seconds=3.0)
+    st, db, vlm, detector = run_worker(rule, pose=pose, timeout=6.0)
 
     assert st.incidents >= 1, f"持续倒地后应产生事件，实际状态: {st.model_dump()}"
     assert pose.calls >= 2, f"应至少评估两次姿态才算确认，实际 {pose.calls}"
@@ -121,7 +127,7 @@ def test_pose_requires_sustained():
 def test_pose_blocks_standing():
     rule = fast_rule("fall", use_pose=True, pose_confirm_s=0.05)
     pose = StubPoseEstimator([{"is_fall": False, "score": 0.1}])
-    st, db, vlm, detector = run_worker(rule, pose=pose, seconds=1.2)
+    st, db, vlm, detector = run_worker(rule, pose=pose, timeout=1.5)
 
     assert st.incidents == 0, "没倒地不该产生事件"
     assert vlm.calls == 0, f"姿态未确认时不该调用 VLM，实际 {vlm.calls} 次"
@@ -134,7 +140,7 @@ def test_pose_blocks_standing():
 def test_face_known_no_alert():
     rule = fast_rule("stranger", use_face=True, face_threshold=0.45)
     face = StubFaceRecognizer([{"known": True, "best_name": "妈妈", "similarity": 0.82}])
-    st, db, vlm, detector = run_worker(rule, face=face, seconds=1.2)
+    st, db, vlm, detector = run_worker(rule, face=face, timeout=1.5)
 
     assert st.incidents == 0, "家人不该产生陌生人事件"
     assert vlm.calls == 0, "已确认是家人，不应再花 VLM 复核"
@@ -147,7 +153,7 @@ def test_face_known_no_alert():
 def test_face_unknown_triggers():
     rule = fast_rule("stranger", use_face=True, face_threshold=0.45)
     face = StubFaceRecognizer([{"known": False, "similarity": 0.18, "faces": 1}])
-    st, db, vlm, detector = run_worker(rule, face=face, seconds=3.0)
+    st, db, vlm, detector = run_worker(rule, face=face, timeout=6.0)
 
     assert st.incidents >= 1, f"确认陌生人应告警，实际状态: {st.model_dump()}"
     inc = db.list_incidents()
@@ -160,7 +166,7 @@ def test_face_unknown_triggers():
 def test_face_no_face_skips():
     rule = fast_rule("stranger", use_face=True)
     face = StubFaceRecognizer([{"faces": 0, "similarity": 0.0}])
-    st, db, vlm, detector = run_worker(rule, face=face, seconds=1.2)
+    st, db, vlm, detector = run_worker(rule, face=face, timeout=1.5)
 
     assert st.incidents == 0, "没有清晰人脸时应跳过，避免背对时误报"
     assert vlm.calls == 0
@@ -171,7 +177,7 @@ def test_face_no_face_skips():
 # --------------------------------------------------------------------------- 7. 缺组件退回 P0
 def test_gate_missing_falls_back():
     rule = fast_rule("fall", use_pose=True, use_face=True)
-    st, db, vlm, detector = run_worker(rule, pose=None, face=None, seconds=2.5)
+    st, db, vlm, detector = run_worker(rule, pose=None, face=None, timeout=6.0)
 
     assert st.incidents >= 1, "没有注入姿态/人脸时，应退回 P0 的 YOLO 命中即触发"
     db.close()
@@ -184,7 +190,7 @@ def test_face_empty_gallery_stranger_on():
     rule = fast_rule("stranger_empty_on", use_face=True, face_empty_as_stranger=True)
     # gallery_size=0 模拟家人库为空；识别器此时 known=False、unknown=False
     face = StubFaceRecognizer([{"faces": 1, "similarity": 0.0, "gallery_size": 0}])
-    st, db, vlm, detector = run_worker(rule, face=face, seconds=2.5)
+    st, db, vlm, detector = run_worker(rule, face=face, timeout=6.0)
 
     assert st.incidents >= 1, f"库空且开关开启应视为陌生人并触发，实际: {st.model_dump()}"
     inc = db.list_incidents()
@@ -200,7 +206,7 @@ def test_face_empty_gallery_stranger_off():
     """家人库空 + face_empty_as_stranger=False：沿用旧的库空跳过，不告警。"""
     rule = fast_rule("stranger_empty_off", use_face=True, face_empty_as_stranger=False)
     face = StubFaceRecognizer([{"faces": 1, "similarity": 0.0, "gallery_size": 0}])
-    st, db, vlm, detector = run_worker(rule, face=face, seconds=1.2)
+    st, db, vlm, detector = run_worker(rule, face=face, timeout=1.5)
 
     assert st.incidents == 0, "库空且开关关闭时应跳过，不告警"
     assert vlm.calls == 0, "库空跳过时不该调用 VLM"
@@ -219,7 +225,7 @@ def test_pose_rejects_unreliable_keypoints():
     pose = StubPoseEstimator([{
         "is_fall": True, "score": 0.95, "angle_deg": None, "keypoints_ok": 2,
     }])
-    st, db, vlm, detector = run_worker(rule, pose=pose, seconds=1.2)
+    st, db, vlm, detector = run_worker(rule, pose=pose, timeout=1.5)
 
     assert st.incidents == 0, "证据不足的疑似倒地帧不该产生事件"
     assert vlm.calls == 0, f"证据不足时不该调用 VLM，实际 {vlm.calls} 次"
@@ -235,7 +241,7 @@ def test_pose_guard_can_be_disabled():
         "is_fall": True, "score": 0.95, "angle_deg": None, "keypoints_ok": 2,
     }])
     st, db, vlm, detector = run_worker(
-        rule, pose=pose, seconds=2.5,
+        rule, pose=pose, timeout=6.0,
         settings_kw={"pose_require_angle": False, "pose_min_keypoints": 0},
     )
 
