@@ -139,7 +139,7 @@ cd app
 bash scripts/check_js.sh   # 前端 ES module 语法校验（需要 node；vendor 跳过）
 .venv/bin/python -m pytest -q --cov --cov-report=term-missing   # 覆盖率：当前基线 79.1%–79.9%（线程时序抖动），CI 门禁 --cov-fail-under=79
 # 当前基线（2026-12-23）：420 collected, 419 passed, 1 skipped（需要真实 MQTT broker 的 --live 用例；examples 示例插件已真装；本机无 node 时前端语法用例会额外跳过）
-# mypy 覆盖全部 102 个生产文件（pipeline/vision/streaming/api/routes 均纳入，仅排除 tests）
+# mypy 覆盖全部 104 个生产文件（pipeline/vision/streaming/api/routes 均纳入，仅排除 tests）
 
 # 有本机 MQTT broker 时手动补跑 --live 回环（默认 127.0.0.1:60102，可用 CAMWATCH_MQTT_HOST/PORT 覆盖）
 .venv/bin/python tests/test_mqtt_notify.py --live
