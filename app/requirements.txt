@@ -1,5 +1,6 @@
-# camwatch 依赖清单（版本固定，便于复现）
+# camwatch 全量运行时依赖清单（版本固定，便于复现）
 # 安装：cd app && python3 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt
+# 仅跑测试/CI：pip install -r requirements-dev.txt（不含 torch/ultralytics 等重依赖）
 
 # --- Web / API ---
 fastapi==0.115.6             # 管理 REST API 与静态页面托管

@@ -1,0 +1,16 @@
+# 开发与 CI 测试依赖（轻量集合，不含 ultralytics/torch/insightface 等视觉重依赖）
+# 用法：cd app && python3 -m venv .venv && source .venv/bin/activate && pip install -r requirements-dev.txt && pytest -q
+# 说明：测试通过 stub 注入检测器/VLM/人脸，不需要运行 YOLO 或真实模型；
+#       完整运行时依赖见 requirements.txt。
+
+pytest==9.2.0
+fastapi==0.115.6
+pydantic==2.10.4
+httpx==0.28.1
+numpy==1.26.4
+opencv-python-headless==4.10.0.84
+
+# 可选功能测试：HEIC 图片上传解码、MQTT 通知逻辑（都很轻，避免相关用例因缺依赖被跳过）
+pillow==13.0.0
+pillow-heif==1.9.0
+paho-mqtt==2.1.0
