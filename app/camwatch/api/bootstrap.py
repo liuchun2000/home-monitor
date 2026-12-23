@@ -532,6 +532,13 @@ def build_state(settings: Settings | None = None, *, db: Storage | None = None) 
         track_factory=track_factory, pose=pose, face=face,
         on_incident=on_incident, recorder=recorder, face_gate_policy=face_gate_policy,
     )
+    # M6：外部传感器输入与 VLM 融合（可选仓储能力 SensorRepository；按配置启 MQTT 订阅）。
+    from ..sensors import SensorFusionService
+
+    sensors = SensorFusionService(
+        s, db, event_bus, worker_lookup=lambda: supervisor.workers
+    )
+    sensors.start()
     return AppState(
         s, db, detector, vlm_for_workers, supervisor, stub, pose, face,
         face_gate_policy=face_gate_policy, notifier=notifier,
@@ -550,4 +557,5 @@ def build_state(settings: Settings | None = None, *, db: Storage | None = None) 
         component_sources=assembler.component_sources,
         component_guards=assembler.component_guards,
         pets=pets,
+        sensors=sensors,
     )

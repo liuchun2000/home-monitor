@@ -20,6 +20,7 @@
       <button data-view="cameras">摄像头</button>
       <button data-view="pets">宠物</button>
       <button data-view="zones">区域</button>
+      <button data-view="sensors">传感器</button>
       <button data-view="rules">事件规则</button>
       <button data-view="incidents">事件记录</button>
       <button data-view="evaluation">评估与漏报</button>
@@ -175,6 +176,25 @@
       <div class="card">
         <h3>规则状态 <span class="muted" style="font-weight:400">（schedule 规则最近判定持久化，重启/重建后延续翻转基线；可单独清除）</span></h3>
         <div id="zoneStateBody" class="empty">加载中…</div>
+      </div>
+    </section>
+
+    <section id="view-sensors" hidden>
+      <div class="card">
+        <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:10px">
+          <h3 style="margin:0">传感器状态 <span class="muted" style="font-weight:400" id="sensorSummary"></span></h3>
+          <button class="btn sm" onclick="loadSensors()">刷新</button>
+        </div>
+        <div class="hint muted" style="margin-bottom:10px">
+          外部水浸/门窗传感器经 <code>POST /api/sensors/events</code> 或 MQTT 订阅输入：
+          读数按「空间 + sensor_id」保存最新状态与历史事件，并在事件总线派发 <code>sensor</code> 事件。
+          当空间区域（类型 window / water_leak）绑定到摄像头 schedule 规则时，传感器异常（wet / open）会触发该规则立即复核并与 VLM 判定融合。
+        </div>
+        <div id="sensorStateBody" class="empty">加载中…</div>
+      </div>
+      <div class="card">
+        <h3>传感器事件历史 <span class="muted" style="font-weight:400">（最近 100 条读数）</span></h3>
+        <div id="sensorEventBody" class="empty">加载中…</div>
       </div>
     </section>
 

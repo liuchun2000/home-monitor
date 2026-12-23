@@ -6,6 +6,7 @@ import time
 from typing import Any
 
 from ...models import PipelineState, ReviewStatus, TriggerMode
+from ...sensors import clear_runtime_sensor
 from ...vision.vlm import VlmVerdict
 from ...zones import crop_frame_to_zone, zone_for_rule
 from .._worker_common import RuleRuntime, WorkerBase, logger
@@ -283,7 +284,9 @@ class ScheduleMixin(WorkerBase):
             return None
 
 
-    def _schedule_unchanged(self, rt: RuleRuntime, frame: Any, now: float) -> bool:
+    def _schedule_unchanged(
+        self, rt: RuleRuntime, frame: Any, now: float, *, force: bool = False
+    ) -> bool:
         """schedule 长周期规则：画面无变化则跳过本轮 VLM（保留最大复核间隔兜底）。
 
         只对 idle_interval_s >= schedule_gate_min_interval_s 的规则生效，
@@ -310,6 +313,10 @@ class ScheduleMixin(WorkerBase):
             except Exception:  # noqa: BLE001
                 changed = True
         rt.last_schedule_thumb = thumb
+        if force:
+            # M6：传感器确认触发（wet/open 或命中后恢复）跳过本轮无变化门控，立即送 VLM 复核
+            rt.last_schedule_check_ts = now
+            return False
         if changed:
             rt.last_schedule_check_ts = now
             return False
@@ -370,8 +377,11 @@ class ScheduleMixin(WorkerBase):
             # 无关联物事件：巡检到点取当前帧送 VLM（状态翻转才告警）。
             # M5：绑定了启用区域的规则先裁剪到区域外接矩形，再做无变化门控与送 VLM。
             frame = self._apply_zone(rt, frame)
+            # M6：传感器确认触发时跳过本轮无变化门控（消费一次强制标记）。
+            force = bool(rt.sensor_force_check)
+            rt.sensor_force_check = False
             # 长周期规则先做无变化门控，静止画面不再无条件周期调用 VLM。
-            if self._schedule_unchanged(rt, frame, now):
+            if self._schedule_unchanged(rt, frame, now, force=force):
                 self._update_status(
                     state=PipelineState.IDLE, rule=rule.id,
                     message=f"定时巡检 {rule.idle_interval_s:.0f}s/帧，画面无变化，跳过本轮 VLM 判定",
@@ -432,6 +442,9 @@ class ScheduleMixin(WorkerBase):
             rt.zone_id_applied = zone_id
             rt.last_verdict = None
             rt.gate_notes.pop("zone", None)
+            # M6：区域切换后旧区域的传感器上下文不再适用，等待下次读数重新镜像。
+            clear_runtime_sensor(rt)
+            rt.gate_notes.pop("sensor", None)
         if zone is None:
             rt.gate_notes.pop("zone", None)
             return frame

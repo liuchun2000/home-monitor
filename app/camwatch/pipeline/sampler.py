@@ -22,6 +22,7 @@ from typing import Any, Callable
 
 from ..config import Settings
 from ..models import Camera, CameraStatus, EventRule, Incident, PipelineState, TriggerMode
+from ..sensors import restore_rule_sensors
 from ..storage import Storage
 from ..vision.detector import Detector
 from ..vision.identity import IdentityTracker
@@ -111,6 +112,8 @@ class CameraWorker(StreamMixin, ScheduleMixin, GateMixin, VlmMixin, EvidenceMixi
             zone = self.rule_zones.get(rid)
             rt.zone_id_applied = zone.id if zone is not None else ""
         restore_rule_verdicts(self.db, settings, self.camera.id, self.runtimes)
+        # M6：恢复绑定区域最近传感器状态到规则运行时（不触发强制复核，避免启动即刷 VLM）。
+        restore_rule_sensors(self.db, self.camera.id, self.runtimes)
         # C1：仅当存在 motion 模式规则且全局开关开启时才算帧差，零多余开销。
         motion_rules = [r for r in rules if r.trigger_mode == TriggerMode.MOTION]
         self.motion_rules = motion_rules

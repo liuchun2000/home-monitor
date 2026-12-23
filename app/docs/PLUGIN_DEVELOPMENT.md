@@ -1,6 +1,6 @@
 # camwatch 插件开发指南
 
-> 适用基线：`camwatch 0.2.0`，公开契约版本 `CONTRACT_VERSION = "1.5"`（见 `camwatch.plugins`；1.1 新增可选管理能力 `FaceLibrary`，1.2 新增 `stream` / `tracker` / `clip_encoder` 三类结构扩展点，1.3 新增通知策略 `notify_policy`，1.4 新增事件订阅扩展点 `camwatch.events`，1.5 新增结构化校验报告、运行期返回值校验/熔断守卫、插件白名单、多实现 failover、按摄像头覆盖与组件热重载；同属 1.5 基线的 M4 新增宠物 re-ID 扩展点 `camwatch.pet_reid` 与公开视图 `PetObservationView` / `PetIdentityResolver`，见 §6.1；M5 新增可选仓储能力 `ZoneRepository`（不并入 `Storage`，见 §3.1 可选能力说明））。
+> 适用基线：`camwatch 0.2.0`，公开契约版本 `CONTRACT_VERSION = "1.5"`（见 `camwatch.plugins`；1.1 新增可选管理能力 `FaceLibrary`，1.2 新增 `stream` / `tracker` / `clip_encoder` 三类结构扩展点，1.3 新增通知策略 `notify_policy`，1.4 新增事件订阅扩展点 `camwatch.events`，1.5 新增结构化校验报告、运行期返回值校验/熔断守卫、插件白名单、多实现 failover、按摄像头覆盖与组件热重载；同属 1.5 基线的 M4 新增宠物 re-ID 扩展点 `camwatch.pet_reid` 与公开视图 `PetObservationView` / `PetIdentityResolver`，见 §6.1；M5 新增可选仓储能力 `ZoneRepository`，M6 新增可选仓储能力 `SensorRepository`（7 个方法，见 §3.2；均不并入 `Storage`，见 §3.1 可选能力说明））。
 > 本文是第三方扩展组件、REST 路由与事件订阅的现行口径；功能与部署总览见 [OVERVIEW_AND_DEPLOY.md](OVERVIEW_AND_DEPLOY.md)。
 
 ## 1. 扩展方式
@@ -53,7 +53,7 @@ REST 路由与事件订阅同样走 entry_points，不改主仓代码：
 
 公开契约的**单一定义源**是 `camwatch.contracts`：十类组件的 Protocol 与数据模型均定义于此，内部实现模块反向导入并 re-export，因此 0.x 重构内部包路径不会改变公开符号的身份与签名。`camwatch.plugins` 是面向插件作者的稳定门面（re-export `camwatch.contracts` 与插件配置工具），两者导出的契约对象为同一对象（`is` 相同）。装配期结构校验的成员清单也由 `contracts.CONTRACT_PROTOCOLS` + `contracts.contract_methods(kind)` 从 Protocol 自动派生（`registry.COMPONENT_METHODS` 即该派生结果），给 Protocol 新增方法后校验清单自动同步，不存在两份手工清单漂移。
 
-**可选仓储能力**：`camwatch.storage.protocols.PetRepository`（M4 宠物状态机）与 `ZoneRepository`（M5 空间级区域 ROI 与规则状态持久化）都是 `@runtime_checkable` 的可选能力协议，**不并入** `Storage` 必选协议；第三方自定义存储只要满足 `Storage` 即可通过装配校验，未实现可选能力时对应功能降级（`/api/pets*` 或 `/api/zones*` 返回 503，`/api/health` 对应段落 `available=false`），不影响其余链路。
+**可选仓储能力**：`camwatch.storage.protocols.PetRepository`（M4 宠物状态机）、`ZoneRepository`（M5 空间级区域 ROI 与规则状态持久化）与 `SensorRepository`（M6 外部传感器读数与状态）都是 `@runtime_checkable` 的可选能力协议，**不并入** `Storage` 必选协议；第三方自定义存储只要满足 `Storage` 即可通过装配校验，未实现可选能力时对应功能降级（`/api/pets*`、`/api/zones*` 或 `/api/sensors*` 返回 503，`/api/health` 对应段落 `available=false`），不影响其余链路。
 
 工厂参数类型注解请使用只读视图协议 `SettingsView` / `CameraView` / `IncidentView` / `NotificationPolicyView`（宿主实际传入的内部对象结构化满足这些视图），不要直接导入 `camwatch.config.Settings` / `camwatch.models.Camera` / `Incident` / `NotificationPolicy`。宠物 re-ID 解析器的入参使用只读视图 `PetObservationView`，协议为 `PetIdentityResolver`（均从 `camwatch.plugins` / `camwatch.contracts` 导入，见 §6.1）。
 
@@ -164,14 +164,15 @@ debug = cfg.get_bool("debug", False)
 
 ### 3.2 可选仓储能力（存储扩展）
 
-`Storage` 必选协议只包含核心域；宠物状态机与区域 ROI 使用单独的可选能力协议，第三方存储实现无需为不使用的能力补方法：
+`Storage` 必选协议只包含核心域；宠物状态机、区域 ROI 与传感器融合使用单独的可选能力协议，第三方存储实现无需为不使用的能力补方法：
 
 | 能力协议 | 方法数 | 用途 | 缺失时降级 |
 |---|---:|---|---|
 | `PetRepository` | 11 | 宠物档案/状态/状态事件（`pets`/`pet_states`/`pet_events`） | `/api/pets*` 503、`/api/health` `pets.available=false`、不派发宠物事件 |
 | `ZoneRepository` | 13 | 空间级区域/绑定/规则状态（`watch_zones`/`zone_bindings`/`zone_states`） | `/api/zones*` 等 503、`/api/health` `zones.available=false`、schedule 规则退回全幅与内存 `last_verdict` |
+| `SensorRepository` | 7 | 传感器历史读数/最新状态（`sensor_events`/`sensor_states`） | `/api/sensors*` 503、`/api/health` `sensors.available=false`、融合与状态恢复跳过（读数不落库不派发） |
 
-探测方式为按方法可调用性检查（`camwatch.zones.has_zone_repository` 等），不要求继承；内置 SQLite `Database` 两个能力均实现（schema v5）。区域 ROI 裁剪与规则状态持久化本身不含第三方扩展点：需要自定义裁剪/状态逻辑时，通过 `CameraWorker` 注入或自定义存储实现即可。
+探测方式为按方法可调用性检查（`camwatch.zones.has_zone_repository`、`camwatch.sensors.has_sensor_repository` 等），不要求继承；内置 SQLite `Database` 三个能力均实现（schema v6）。区域 ROI 裁剪与规则状态持久化、传感器融合本身不含第三方扩展点：需要自定义裁剪/状态逻辑时，通过 `CameraWorker` 注入或自定义存储实现即可。
 
 ## 4. 生命周期与降级
 
@@ -240,7 +241,7 @@ def on_incident(incident: IncidentView) -> None:
     ...  # 事件已落库；payload 为 Incident 对象，核心字段见 IncidentView
 ```
 
-- **事件与 payload**：事件名包括 `incident`（`events.INCIDENT_EVENT`，payload 为已落库的 `Incident` 对象，只读核心字段见 `camwatch.plugins.IncidentView`，含 `id` / `camera_id` / `space_id` / `rule_id` / `incident_type` / `severity` / `title` / `ts` / `evidence`；需要完整字段时自行向下转型 `model_dump()`）与 M4 宠物状态事件 `pet_lost` / `pet_returned`（payload 为 `dict`，字段 `event` / `event_id` / `pet_id` / `pet_name` / `species` / `space_id` / `state` / `camera_id` / `last_seen_ts` / `last_seen_camera_id` / `lost_since_ts` / `lost_after_s` / `ts`；第三方按 `<event>.<name>` 订阅，如 `pet_lost.acme`）。宿主宠物观察者以优先级 50 订阅 `incident`，第三方默认优先级 0 仍在其后、与通知策略 100 的顺序不变。
+- **事件与 payload**：事件名包括 `incident`（`events.INCIDENT_EVENT`，payload 为已落库的 `Incident` 对象，只读核心字段见 `camwatch.plugins.IncidentView`，含 `id` / `camera_id` / `space_id` / `rule_id` / `incident_type` / `severity` / `title` / `ts` / `evidence`；需要完整字段时自行向下转型 `model_dump()`）与 M4 宠物状态事件 `pet_lost` / `pet_returned`（payload 为 `dict`，字段 `event` / `event_id` / `pet_id` / `pet_name` / `species` / `space_id` / `state` / `camera_id` / `last_seen_ts` / `last_seen_camera_id` / `lost_since_ts` / `lost_after_s` / `ts`；第三方按 `<event>.<name>` 订阅，如 `pet_lost.acme`）与 M6 传感器事件 `sensor`（每次有效读数更新状态后派发，payload 为 `dict`，字段 `event` / `event_id` / `space_id` / `zone_id` / `sensor_id` / `kind` / `state` / `active` / `source` / `ts` / `fusion`；迟到读数仅入历史不派发）。宿主宠物观察者以优先级 50 订阅 `incident`，第三方默认优先级 0 仍在其后、与通知策略 100 的顺序不变。
 - **执行顺序与语义**：按 `priority` 降序、同优先级按注册顺序执行。宿主内部 `PolicyNotifier` 订阅优先级为 **100**，因此第三方默认（0）在其后收到事件；此时通知策略已裁决并把结果写入 `evidence.notify_decision`（被静默/去重抑制的事件也会派发到总线，处理器如需区分可读该字段；`deliver=false` 时不会调用通知器）。声明 `camwatch_priority > 100` 可先于通知策略执行（此时 `notify_decision` 尚未写入）。
 - **派发模式**：默认在事件落库链路上同步执行（`CAMWATCH_EVENT_BUS_MODE=sync`），处理器应尽快返回；1.5 可通过 `CAMWATCH_EVENT_BUS_MODE=queue` 切换为有界队列 + 单后台线程异步派发（`CAMWATCH_EVENT_BUS_MAX_QUEUE` 默认 256，队列满丢弃最旧并计数；`CAMWATCH_EVENT_HANDLER_WARN_S` 默认 1.0s，处理器超时告警）。非法模式启动时告警、记录 `plugins.event_errors["event_bus"]` 并退回 sync；`/api/health` 的 `event_bus` 暴露 `mode`、`queue_depth`、`max_queue`、`dropped`、`subscribers`、`handler_calls`、`handler_errors`、`handler_time_total_s`、`avg_handler_ms`、`last_handler_error`、`closed`。处理器抛异常由总线逐个隔离并记日志，不影响落库、其它订阅者与通知。
 - **失败隔离**：单个 entry point 导入失败、入口值不可调用、名称不满足 `<event>.<name>`、不在白名单、或 `camwatch_contract` 与宿主不兼容（如 `2.0` / `1.6`）时，该订阅被跳过并记入 `/api/health` 的 `plugins.event_errors`（键为完整 `<event>.<name>`），不影响其它订阅者与主链路。未声明契约在 1.x 期间按兼容处理并告警一次，`contract` 记为 `"undeclared"`，2.0 起拒绝。`camwatch_priority` 非整数时告警并按 0 处理。

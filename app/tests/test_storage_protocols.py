@@ -38,6 +38,7 @@ from camwatch.storage.protocols import (  # noqa: E402
     IncidentRepository,
     PetRepository,
     RuleRepository,
+    SensorRepository,
     SessionRepository,
     SpaceRepository,
     Storage,
@@ -48,7 +49,7 @@ from camwatch.storage.protocols import (  # noqa: E402
 
 def test_legacy_db_module_is_reexport() -> None:
     assert legacy_db.Database is storage.Database
-    assert legacy_db.SCHEMA_VERSION == storage.SCHEMA_VERSION == 5
+    assert legacy_db.SCHEMA_VERSION == storage.SCHEMA_VERSION == 6
     assert legacy_db.DASHBOARD_MAX_CAMERAS == storage.DASHBOARD_MAX_CAMERAS == 9
     assert callable(legacy_db._default_rules)
     assert legacy_db.__all__ == [
@@ -66,6 +67,7 @@ def test_database_satisfies_all_domain_protocols() -> None:
             SpaceRepository, CameraRepository, DashboardRepository, RuleRepository,
             IncidentRepository, EvaluationRepository, UserRepository,
             SessionRepository, CooldownRepository, PetRepository, ZoneRepository,
+            SensorRepository,
         ):
             assert isinstance(db, proto), f"{proto.__name__} 未被 Database 满足"
     finally:

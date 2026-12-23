@@ -130,14 +130,14 @@ def test_schema_v4_tables_migration_preserves_data_and_is_idempotent() -> None:
     db = Database(path)
     try:
         db.save_space(Space(name="旧空间"))
-        # 模拟 v3 老库：v4/v5 新增表不存在且 user_version=3
+        # 模拟 v3 老库：v4/v5/v6 新增表不存在且 user_version=3
         with db._lock, db._conn:
             for table in ("pet_events", "pet_states", "pets"):
                 db._conn.execute(f"DROP TABLE {table}")
             db._conn.execute("PRAGMA user_version = 3")
         db.close()
         db = Database(path)
-        assert SCHEMA_VERSION == 5 and db.schema_version == 5
+        assert SCHEMA_VERSION == 6 and db.schema_version == 6
         tables = {
             str(r["name"]) for r in db._conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'"
@@ -148,7 +148,7 @@ def test_schema_v4_tables_migration_preserves_data_and_is_idempotent() -> None:
         # 迁移与建表幂等
         db._migrate()
         db._init_schema()
-        assert db.schema_version == 5
+        assert db.schema_version == 6
     finally:
         db.close()
         shutil.rmtree(tmp, ignore_errors=True)

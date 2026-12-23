@@ -360,7 +360,7 @@ face_gate.acme = "acme_camwatch:build_face_gate"
 
 ## 5. 管理界面使用
 
-界面左侧共 10 个页面（运行状态、综合监控看板、空间管理、摄像头、宠物、区域、事件规则、事件记录、评估与漏报、家人库），本节重点说明配置与日常操作相关的页面；右上角显示运行模式标签（"真实模式" / "演示模式 (stub)"）与"刷新"按钮。运行状态每 2 秒自动刷新，事件记录每 5 秒自动刷新。
+界面左侧共 11 个页面（运行状态、综合监控看板、空间管理、摄像头、宠物、区域、传感器、事件规则、事件记录、评估与漏报、家人库），本节重点说明配置与日常操作相关的页面；右上角显示运行模式标签（"真实模式" / "演示模式 (stub)"）与"刷新"按钮。运行状态每 2 秒自动刷新，事件记录每 5 秒自动刷新。
 
 ### 5.1 运行状态
 
@@ -436,7 +436,16 @@ face_gate.acme = "acme_camwatch:build_face_gate"
 - **区域列表**：显示名称、空间、类型、点数、启用状态与说明，可删除（删除会级联清理绑定与状态）。
 - **区域绑定**：选区域、摄像头与规则（须同一空间；一条规则在一路摄像头上最多绑定一个区域）。绑定后该摄像头运行该 schedule 规则时，先按区域外接矩形（外扩比例 `CAMWATCH_ZONE_ROI_PAD`，默认 0.1）裁剪帧，再做「画面无变化门控」并送 VLM；证据 `evidence.gates.zone` 记录区域与裁剪框。关闭 `CAMWATCH_ZONE_ROI_ENABLED=0` 退回全幅（绑定保留不生效）。改绑/停用/删除区域会在下次巡检热生效并重置该规则状态基线。
 - **规则状态**：schedule 规则每次判定把 `last_verdict` 持久化到 `zone_states`（`CAMWATCH_RULE_STATE_PERSIST=1` 默认开），worker 重建或进程重启后延续翻转基线：已开窗不会重复告警、关窗/恢复不会漏报。表格显示摄像头、规则、区域、最近判定与时间；点「清除状态」会同时清库与运行中 worker 的内存状态（下一次判定视为首次，已开窗会重新告警一次）。
-- 存储后端未实现可选 `ZoneRepository` 能力时，区域接口返回 503、`/api/health` 的 `zones.available=false`，worker 退回全幅与内存状态；内置 SQLite 已实现（schema v5）。
+- 存储后端未实现可选 `ZoneRepository` 能力时，区域接口返回 503、`/api/health` 的 `zones.available=false`，worker 退回全幅与内存状态；内置 SQLite 已实现（schema v6）。
+
+### 5.9 传感器
+
+展示外部水浸/门窗传感器上报的最新状态与读数历史，并可参与 schedule 规则（漏水/窗户）的 VLM 判定融合：
+
+- **输入方式**：`POST /api/sensors/events`（`space_id`、`sensor_id`、`kind=water_leak|window`、`state`：水浸 `wet`/`dry`、门窗 `open`/`closed`，可选 `zone_id`、`source`、`data`），或开启 `CAMWATCH_SENSOR_MQTT_ENABLED=1` 后由 MQTT 发布到 `<CAMWATCH_SENSOR_MQTT_TOPIC_PREFIX>/<space_id>/<sensor_id>`（payload 为读数 JSON；也接受 `<prefix>/<sensor_id>` 并在 payload 带 `space_id`，或 `<prefix>` 并在 payload 带两者）。同空间 `sensor_id` 唯一，`zone_id` 若给出须属于同空间且区域类型与传感器类型匹配（水浸→`water_leak` 区域、门窗→`window` 区域）。
+- **状态与历史**：页面顶部列表显示各传感器最新状态（空间、区域、类型、状态、来源、更新时间），点「清除状态」`DELETE /api/sensors/states/{space_id}/{sensor_id}` 删除最新状态（保留历史）并同步清空运行中 worker 的传感器上下文；下方「事件历史」显示最近 100 条读数（时间、空间、传感器、类型、状态、来源，迟到读数仅入历史不更新状态）。删除空间时级联清理该空间的传感器状态与历史。
+- **与规则融合**：`CAMWATCH_SENSOR_FUSION_ENABLED=1`（默认开）时，读数按「同空间 + 启用同类型区域绑定 + 启用 schedule 规则」镜像到 worker 运行态：`active`（`wet`/`open`）或状态翻转会触发强制复核（跳过画面无变化门控）；VLM 判定后若传感器 active 而 VLM 未命中则强制命中（`evidence.verdict.raw.sensor_fusion.override=true` 保留原判）；传感器关闭而 VLM 命中保留事件并标注 `conflict`；结论写入 `evidence.gates.sensor`。设 `0` 时只记录状态/历史，不参与判定。
+- 存储后端未实现可选 `SensorRepository` 能力时，传感器接口返回 503、`/api/health` 的 `sensors.available=false`，融合与状态恢复跳过；内置 SQLite 已实现（schema v6）。
 
 ---
 
@@ -819,6 +828,11 @@ curl -s localhost:8080/api/faces | python3 -m json.tool
 | `CAMWATCH_ZONE_ROI_ENABLED` | `1` | 空间级区域 ROI 裁剪开关（M5）：开启且规则绑定启用区域时按外接矩形裁剪送 VLM/做无变化门控；`0` 退回全幅 |
 | `CAMWATCH_ZONE_ROI_PAD` | `0.1` | 区域外接矩形外扩比例（相对区域宽高，0~1） |
 | `CAMWATCH_RULE_STATE_PERSIST` | `1` | schedule 规则最近判定（`last_verdict`）持久化到 `zone_states`，跨重建/重启延续；`0` 仅内存 |
+| `CAMWATCH_SENSOR_FUSION_ENABLED` | `1` | 传感器与 VLM 判定融合开关（M6）：开启时 active 读数可强制复核并覆盖 VLM 未命中（`override`）、inactive 与命中冲突标注 `conflict`；`0` 仅记录状态/历史不参与规则判定 |
+| `CAMWATCH_SENSOR_MQTT_ENABLED` | `0` | 传感器 MQTT 订阅开关（M6）：开启且存储可用时订阅 `<前缀>/#`（复用 `CAMWATCH_MQTT_HOST/PORT/USERNAME/PASSWORD`），解析/处理失败计入 `rejected` 不中断订阅 |
+| `CAMWATCH_SENSOR_MQTT_TOPIC_PREFIX` | `camwatch/sensor` | 传感器 MQTT 主题前缀（`<前缀>/<space_id>/<sensor_id>` 等，自动去首尾 `/`） |
+| `CAMWATCH_SENSOR_MQTT_CLIENT_ID` | `camwatch-sensor` | 传感器 MQTT 订阅客户端 ID |
+| `CAMWATCH_SENSOR_MQTT_QOS` | `1` | 传感器 MQTT 订阅 QoS（0~2） |
 
 回滚 P1 增强无需改代码：
 
@@ -845,7 +859,7 @@ CAMWATCH_VLM_KEEPALIVE_INTERVAL=0  # P5：VLM 期间不再续帧
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/` | 单页管理界面 |
-| GET | `/api/health` | 运行模式 / 健康与组件状态（`components` 含 `contract_version`、实际生效 `impls`、`contracts`、`available`、`capabilities`、`errors`；`plugins` 含第三方路由 `routes`/`errors` 与事件订阅 `event_subscribers`/`event_errors`；`pets` 含 `available`/`enabled`/`resolver`/`observations`/`emitted`/`resolver_errors`/`last_error`；`zones` 含 `available`/`zones`/`bindings`/`states`/`error`/`roi_enabled`/`rule_state_persist`）/ 预览与存储录制状态 / VLM 队列 / 版本 |
+| GET | `/api/health` | 运行模式 / 健康与组件状态（`components` 含 `contract_version`、实际生效 `impls`、`contracts`、`available`、`capabilities`、`errors`；`plugins` 含第三方路由 `routes`/`errors` 与事件订阅 `event_subscribers`/`event_errors`；`pets` 含 `available`/`enabled`/`resolver`/`observations`/`emitted`/`resolver_errors`/`last_error`；`zones` 含 `available`/`zones`/`bindings`/`states`/`error`/`roi_enabled`/`rule_state_persist`；`sensors` 含 `available`/`enabled`/`fusion_enabled`/`repository_error`/`states`/`events`/`ingested`/`stale`/`emitted`/`fusion_forced`/`last_error`/`last_ingest_ts`/`mqtt`）/ 预览与存储录制状态 / VLM 队列 / 版本 |
 | GET | `/api/health/alerts` | 健康告警（摄像头离线/画面卡死/VLM 不可达/磁盘水位） |
 | GET | `/api/plugins` | 已挂载的第三方插件路由与前端面板清单（`camwatch.routes` entry_points，挂载前缀 `/api/plugins/<name>`） |
 | GET | `/api/status` | 各摄像头运行状态（含 per-rule、VLM 队列、通知策略态） |
@@ -903,6 +917,9 @@ CAMWATCH_VLM_KEEPALIVE_INTERVAL=0  # P5：VLM 期间不再续帧
 | PUT / DELETE | `/api/zone-bindings/{binding_id}` | 局部更新（改绑清理旧状态）/ 删除（清理对应规则状态） |
 | GET | `/api/zone-states` | schedule 规则持久化状态列表（可选 `?camera_id=`） |
 | DELETE | `/api/zone-states/{camera_id}/{rule_id}` | 清除规则持久化状态并同步清空运行中 worker 的内存 `last_verdict` |
+| GET / POST | `/api/sensors/events` | 传感器读数历史（可选 `space_id`/`zone_id`/`sensor_id`/`kind`/`limit` 1~1000，默认 100，按时间倒序）/ 上报读数（字段校验失败 422，空间/区域引用或类型不匹配 400，迟到读数 `stale=true` 仅留历史不派发） |
+| GET | `/api/sensors/states` | 传感器最新状态列表（可选 `space_id`/`zone_id`/`kind`，按更新时间倒序） |
+| DELETE | `/api/sensors/states/{space_id}/{sensor_id}` | 删除传感器最新状态（保留历史读数）并同步清空运行中 worker 的传感器上下文 |
 
 `PUT` 为局部更新：只覆盖请求中出现的字段，`id`、`created_at` 不可修改。
 
@@ -917,12 +934,12 @@ cd app
 .venv/bin/python -m pytest -q
 .venv/bin/python -m ruff check .
 .venv/bin/python -m mypy camwatch
-.venv/bin/python -m pytest -q --cov --cov-report=term-missing   # 覆盖率基线 90.5%，CI 门禁 --cov-fail-under=89
-# 当前基线（2026-12-24）：565 collected, 564 passed, 1 skipped（需要真实 MQTT broker 的 --live 用例；examples 示例插件已真装；本机无 node 时前端语法用例会额外跳过）
+.venv/bin/python -m pytest -q --cov --cov-report=term-missing   # 覆盖率基线 90.9%，CI 门禁 --cov-fail-under=89
+# 当前基线（2026-12-24）：576 collected, 575 passed, 1 skipped（需要真实 MQTT broker 的 --live 用例；examples 示例插件已真装；本机无 node 时前端语法用例会额外跳过）
 # 或指定文件：
 .venv/bin/python -m pytest -q tests/test_pipeline.py tests/test_pose_face.py \
   tests/test_prefetch_roi.py tests/test_recording.py tests/test_notify_policy.py \
-  tests/test_search_eval.py tests/test_api.py tests/test_p0_p1_fixes.py tests/test_pets.py tests/test_zones.py
+  tests/test_search_eval.py tests/test_api.py tests/test_p0_p1_fixes.py tests/test_pets.py tests/test_zones.py tests/test_sensors.py
 ```
 
 **链路验证顺序**（真实模式）：

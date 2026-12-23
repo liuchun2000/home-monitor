@@ -16,6 +16,7 @@ from ...rule_specs import (
     PRESET_RULES,
     rule_schema_payload,
 )
+from ...sensors import sensor_health
 from ...timeutil import get_timezone_name
 from ...zones import zone_health
 from ..plugin_routes import snapshot as plugin_snapshot
@@ -62,6 +63,16 @@ def _health_payload(st: AppState) -> dict[str, Any]:
     mode = str(getattr(st.settings, "preview_mode", "auto") or "auto").lower()
     if mode not in ("auto", "hls", "snapshot"):
         mode = "auto"
+    sensor_svc = getattr(st, "sensors", None)
+    sensors_info: dict[str, Any]
+    if sensor_svc is not None:
+        sensors_info = sensor_svc.stats()
+    else:
+        sensors_info = {
+            **sensor_health(st.db),
+            "enabled": bool(getattr(st.settings, "sensor_fusion_enabled", True)),
+            "fusion_enabled": bool(getattr(st.settings, "sensor_fusion_enabled", True)),
+        }
     return {
         "ok": True,
         "stub": st.stub,
@@ -120,6 +131,8 @@ def _health_payload(st: AppState) -> dict[str, Any]:
             "roi_enabled": bool(getattr(st.settings, "zone_roi_enabled", True)),
             "rule_state_persist": bool(getattr(st.settings, "rule_state_persist", True)),
         },
+        # M6：外部传感器输入与融合（可选仓储能力 + 开关 + 计数 + MQTT 订阅状态）
+        "sensors": sensors_info,
     }
 
 

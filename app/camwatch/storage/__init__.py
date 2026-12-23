@@ -24,6 +24,7 @@ from .protocols import (
     IncidentRepository,
     PetRepository,
     RuleRepository,
+    SensorRepository,
     SessionRepository,
     SpaceRepository,
     Storage,
@@ -36,6 +37,7 @@ __all__ = [
     "Database", "SCHEMA_VERSION", "DASHBOARD_MAX_CAMERAS",
     "SpaceRepository", "CameraRepository", "DashboardRepository", "RuleRepository",
     "IncidentRepository", "EvaluationRepository", "UserRepository", "SessionRepository",
-    "CooldownRepository", "PetRepository", "ZoneRepository", "Storage",
+    "CooldownRepository", "PetRepository", "ZoneRepository", "SensorRepository",
+    "Storage",
     "StorageConfigError", "available_backends", "build_storage", "validate_storage",
 ]

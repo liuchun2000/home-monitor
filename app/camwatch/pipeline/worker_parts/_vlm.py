@@ -12,6 +12,7 @@ from ...rule_specs import (
     stranger_uncertain_prompt,
     strip_stranger_misleading,
 )
+from ...sensors import fuse_verdict
 from ...vision.vlm import VlmVerdict, classify_vlm_error, trim_frames
 from ...vision.vlm_executor import priority_for_severity
 from .._worker_common import (
@@ -303,6 +304,7 @@ class VlmMixin(VlmFallbackMixin):
         self._update_status(vlm_failure=False)
         face_note = rt.gate_notes.get("face") or {}
         verdict = self._apply_face_override(rt, verdict, face_note)
+        verdict = self._apply_sensor_fusion(rt, verdict)
         self._log_vlm_verdict(rt, verdict, face_note)
         if rt.candidate_incident_id:
             # C2：先发的候选事件按 VLM 复核结果更新，不再新建事件（避免重复告警）。
@@ -405,6 +407,34 @@ class VlmMixin(VlmFallbackMixin):
                 self.camera.name, rule.name, sim_val, ceiling, vlm_reason,
             )
         return verdict
+
+    def _apply_sensor_fusion(self, rt: RuleRuntime, verdict: VlmVerdict) -> VlmVerdict:
+        """M6：按绑定区域传感器上下文融合 VLM 判定，并把依据写入 gates.sensor。
+
+        - 传感器 active 且 VLM 未命中 → 按传感器结论兜底为命中（保留 VLM 原判审计）；
+        - VLM 命中且传感器未触发 → 保留事件并标注 conflict；
+        - 无传感器上下文时清掉上一轮的 gates.sensor，避免挂旧依据。
+        """
+        rule = rt.rule
+        if rule.trigger_mode != TriggerMode.SCHEDULE:
+            rt.gate_notes.pop("sensor", None)
+            return verdict
+        fused, note = fuse_verdict(rt, verdict, rule)
+        if note is None:
+            rt.gate_notes.pop("sensor", None)
+            return fused
+        rt.gate_notes["sensor"] = note
+        fusion = note.get("fusion")
+        if fusion in ("override", "conflict"):
+            logger.info(
+                "传感器融合[%s] camera=%s rule=%s sensor=%s(%s=%s active=%s) "
+                "VLM=%s conf=%.2f；融合后命中=%s conf=%.2f",
+                fusion, self.camera.id, rule.id, note.get("sensor_id"),
+                note.get("kind"), note.get("state"), note.get("active"),
+                "命中" if verdict.is_event else "未命中", verdict.confidence,
+                "命中" if fused.is_event else "未命中", fused.confidence,
+            )
+        return fused
 
     def _log_vlm_verdict(
         self, rt: RuleRuntime, verdict: VlmVerdict, face_note: dict[str, Any]

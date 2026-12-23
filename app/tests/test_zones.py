@@ -131,19 +131,19 @@ def test_zones_schema_v5_migration_and_optional_protocol_boundary() -> None:
     path = str(tmp / "mig.db")
     db = Database(path)
     try:
-        assert SCHEMA_VERSION == 5 and db.schema_version == 5
+        assert SCHEMA_VERSION == 6 and db.schema_version == 6
         assert isinstance(db, ZoneRepository) and isinstance(db, Storage)
         assert "list_zones" not in storage_methods()
         space = db.save_space(Space(name="旧空间"))
         zone = db.save_zone(WatchZone(space_id=space.id, name="窗", points=_SQUARE))
-        # 模拟 v4 老库：v5 表不存在且 user_version=4
+        # 模拟 v4 老库：v5 表不存在且 user_version=4（当前版本 v6）
         with db._lock, db._conn:
             for table in ("zone_states", "zone_bindings", "watch_zones"):
                 db._conn.execute(f"DROP TABLE {table}")
             db._conn.execute("PRAGMA user_version = 4")
         db.close()
         db = Database(path)
-        assert db.schema_version == 5
+        assert db.schema_version == 6
         tables = {
             str(r["name"]) for r in db._conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'"
@@ -155,7 +155,7 @@ def test_zones_schema_v5_migration_and_optional_protocol_boundary() -> None:
         # 幂等
         db._migrate()
         db._init_schema()
-        assert db.schema_version == 5
+        assert db.schema_version == 6
     finally:
         db.close()
         shutil.rmtree(tmp, ignore_errors=True)

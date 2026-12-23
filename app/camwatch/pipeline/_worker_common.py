@@ -144,6 +144,14 @@ class RuleRuntime:
         self.last_schedule_check_ts = 0.0
         # M5：当前生效区域 id（绑定/区域变更时重置 last_verdict，避免沿用旧区域状态）
         self.zone_id_applied: str = ""
+        # M6：传感器融合上下文（按绑定区域匹配的最近传感器状态；None=无传感器）
+        self.sensor_active: bool | None = None
+        self.sensor_id: str = ""
+        self.sensor_kind: str = ""
+        self.sensor_state: str = ""
+        self.sensor_zone_id: str = ""
+        self.sensor_ts: str = ""
+        self.sensor_force_check: bool = False   # 传感器触发：下一轮跳过无变化门控立即复核
         self.vlm_errors = 0           # 连续 VLM 失败次数（失败升级用）
         self.vlm_skip_logged = False  # 调试跳过提示只打印一次，避免持续采样刷屏
         self.yolo_hits = 0

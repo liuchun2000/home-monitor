@@ -70,6 +70,10 @@ def delete_space(space_id: str, st: StateDep) -> dict[str, bool]:
             )
     if not st.db.delete_space(space_id):
         raise HTTPException(404, "空间不存在")
+    # M6：空间删除级联清理该空间传感器事件与最新状态（可选仓储缺失时跳过）。
+    from ...sensors import cleanup_space_sensors
+
+    cleanup_space_sensors(st.db, space_id)
     st.supervisor.sync()
     return {"ok": True}
 

@@ -7,6 +7,7 @@ import { loadSpaces } from './spaces.js';
 import { loadCameras, refreshCameraCooldowns } from './cameras.js';
 import { loadPets } from './pets.js';
 import { loadZones } from './zones.js';
+import { loadSensors } from './sensors.js';
 import { loadRules } from './rules.js';
 import { loadIncidents } from './incidents.js';
 import { loadFaces } from './faces.js';
@@ -20,6 +21,7 @@ export const TITLES = {
   cameras: ['摄像头', '拉流地址 + 启用哪些事件规则；保存后管道自动热更新'],
   pets: ['宠物', '按空间+物种跨摄像头追踪宠物状态：最后见到哪路、超时未见判定丢失，再次看到派发回家事件'],
   zones: ['区域', '空间级 ROI（窗户/漏水）与规则绑定：按区域裁剪送 VLM，并持久化 schedule 规则状态跨重启延续'],
+  sensors: ['传感器', '外部水浸/门窗传感器输入（HTTP/MQTT）：最新状态、历史读数与 VLM 规则融合'],
   rules: ['事件规则', '两阶段采样周期、关联物、P1 姿态/人脸初筛都在这里调'],
   incidents: ['事件记录', '按时间/类型/级别/标注筛选与分页；可批量标注、导出 CSV 或删除'],
   evaluation: ['评估与漏报', '确认/误报/漏报统计、延迟分位与评估集导出；框选时间即可标记漏报或负样本区间'],
@@ -96,6 +98,7 @@ export function loadView() {
   if (S.view === 'faces') loadFaces();
   if (S.view === 'pets') loadPets();
   if (S.view === 'zones') loadZones();
+  if (S.view === 'sensors') loadSensors();
   if (S.view.startsWith('plugin:')) {
     const name = S.view.slice('plugin:'.length);
     const loader = PLUGIN_LOADERS[name];

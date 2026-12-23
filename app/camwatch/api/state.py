@@ -35,6 +35,7 @@ from ..vision.vlm_executor import GlobalVlmExecutor
 
 if TYPE_CHECKING:
     from ..pets import PetPresenceService
+    from ..sensors import SensorFusionService
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +93,8 @@ class AppState:
     component_guards: dict[str, Any] = field(default_factory=dict)
     # M4：宠物丢失跨摄像头状态机（可选仓储能力 PetRepository；缺席时 available=False）
     pets: PetPresenceService | None = None
+    # M6：外部传感器输入与 VLM 融合（可选仓储能力 SensorRepository；缺席时 available=False）
+    sensors: SensorFusionService | None = None
 
     def component_status(self) -> dict[str, Any]:
         """真实可用性 + 插件可观测性：impls 反映实际生效实现，失败原因写进 errors。"""
@@ -177,6 +180,9 @@ class AppState:
             ("face_gate", self.face_gate_policy),
         ):
             _close_component(name, comp)
+        # M6：先停传感器 MQTT 订阅，再停宠物后台评估线程、关闭总线与数据库。
+        if self.sensors is not None:
+            self.sensors.close()
         # M4：先停宠物后台评估线程并取消事件订阅，再关闭总线与数据库。
         if self.pets is not None:
             self.pets.close()

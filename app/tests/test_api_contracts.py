@@ -29,7 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 
 # --------------------------------------------------------------------------- 路由清单快照
-# 78 个端点的 (method, /api/path)。拆分前后必须完全一致；新增/删改会让它失败，
+# 82 个端点的 (method, /api/path)。拆分前后必须完全一致；新增/删改会让它失败，
 # 需人工确认后更新基线——这正是契约的意义。
 EXPECTED_ROUTES: set[tuple[str, str]] = {
     ("GET", "/api/health"),
@@ -73,6 +73,11 @@ EXPECTED_ROUTES: set[tuple[str, str]] = {
     ("DELETE", "/api/zone-bindings/{binding_id}"),
     ("GET", "/api/zone-states"),
     ("DELETE", "/api/zone-states/{camera_id}/{rule_id}"),
+    # M6：外部传感器输入（事件历史、读数写入、最新状态与清除状态）
+    ("GET", "/api/sensors/events"),
+    ("POST", "/api/sensors/events"),
+    ("GET", "/api/sensors/states"),
+    ("DELETE", "/api/sensors/states/{space_id}/{sensor_id}"),
     ("GET", "/api/dashboard"),
     ("PUT", "/api/dashboard"),
     ("GET", "/api/meta/defaults"),
@@ -130,13 +135,13 @@ def _route_snapshot() -> set[tuple[str, str]]:
 
 
 def test_contract_route_registry() -> None:
-    """路由清单：78 个端点的 (method, path) 完整且不变。"""
+    """路由清单：82 个端点的 (method, path) 完整且不变。"""
     snap = _route_snapshot()
     missing = EXPECTED_ROUTES - snap
     extra = snap - EXPECTED_ROUTES
     assert not missing, f"拆分/改动中丢失的路由: {sorted(missing)}"
     assert not extra, f"出现未登记的新路由（确认后更新基线）: {sorted(extra)}"
-    assert len(snap) == 78, f"端点总数应为 78，实际 {len(snap)}"
+    assert len(snap) == 82, f"端点总数应为 82，实际 {len(snap)}"
 
 
 # --------------------------------------------------------------------------- 响应结构快照
@@ -253,7 +258,8 @@ def test_contract_frontend_assets(api_client: Any) -> None:
     assert 'type="module"' in html, "app.js 应以 type=module 加载"
     module_names = (
         "core", "auth", "media", "dashboard", "routing", "status", "spaces",
-        "cameras", "pets", "zones", "onvif", "rules", "incidents", "faces", "evaluation",
+        "cameras", "pets", "zones", "sensors", "onvif", "rules", "incidents", "faces",
+        "evaluation",
     )
     bundle = js.text
     for name in module_names:

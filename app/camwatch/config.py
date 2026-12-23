@@ -25,6 +25,7 @@ from .config_parts._media import MediaSettings
 from .config_parts._notify import NotifySettings
 from .config_parts._pets import PetsSettings
 from .config_parts._pipeline import PipelineSettings
+from .config_parts._sensors import SensorsSettings
 from .config_parts._service import ServiceSettings
 from .config_parts._vision import VisionSettings
 from .config_parts._vlm import VlmSettings
@@ -46,6 +47,7 @@ class Settings(
     ComponentSettings,
     PetsSettings,
     ZonesSettings,
+    SensorsSettings,
 ):
     """聚合全部配置域；字段定义见 config_parts/ 对应 mixin。"""
 

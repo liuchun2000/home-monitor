@@ -28,6 +28,8 @@ from ..models import (
     PetEvent,
     PetProfile,
     PetState,
+    SensorEvent,
+    SensorState,
     Space,
     WatchZone,
     ZoneBinding,
@@ -37,7 +39,7 @@ from ..models import (
 __all__ = [
     "SpaceRepository", "CameraRepository", "DashboardRepository", "RuleRepository",
     "IncidentRepository", "EvaluationRepository", "UserRepository", "SessionRepository",
-    "CooldownRepository", "PetRepository", "ZoneRepository", "Storage",
+    "CooldownRepository", "PetRepository", "ZoneRepository", "SensorRepository", "Storage",
 ]
 
 
@@ -251,6 +253,33 @@ class ZoneRepository(Protocol):
     def delete_zone_states_for_camera(self, camera_id: str) -> int: ...
 
 @runtime_checkable
+@runtime_checkable
+class SensorRepository(Protocol):
+    """传感器输入（M6）：读数事件历史与最新状态（可选仓储能力，不并入 Storage）。"""
+
+    def add_sensor_event(self, event: SensorEvent) -> SensorEvent: ...
+    def list_sensor_events(
+        self,
+        *,
+        space_id: str | None = None,
+        zone_id: str | None = None,
+        sensor_id: str | None = None,
+        kind: str | None = None,
+        limit: int = 100,
+    ) -> list[SensorEvent]: ...
+    def list_sensor_states(
+        self,
+        *,
+        space_id: str | None = None,
+        zone_id: str | None = None,
+        kind: str | None = None,
+    ) -> list[SensorState]: ...
+    def get_sensor_state(self, space_id: str, sensor_id: str) -> SensorState | None: ...
+    def save_sensor_state(self, state: SensorState) -> SensorState: ...
+    def delete_sensor_state(self, space_id: str, sensor_id: str) -> bool: ...
+    def delete_sensors_for_space(self, space_id: str) -> int: ...
+
+
 class Storage(
     SpaceRepository,
     CameraRepository,

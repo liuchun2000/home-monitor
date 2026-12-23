@@ -12,7 +12,7 @@ import uuid
 from enum import Enum
 from typing import Any
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, computed_field, field_validator, model_validator
 
 from .timeutil import now_iso, to_local_iso  # noqa: F401  now_iso 重新导出，兼容旧 import
 
@@ -616,6 +616,141 @@ class ZoneState(_TimeLocalized):
         if not value:
             raise ValueError("camera_id / rule_id 不能为空")
         return value
+
+
+# --------------------------------------------------------------------------- sensor fusion (M6)
+# 外部传感器（水浸/门窗）：经 MQTT 订阅或 HTTP 接口输入，持久化最新状态与历史事件；
+# 与绑定同一空间区域的 schedule 规则（窗户/漏水）融合：传感器确认触发立即复核，
+# VLM 未命中但传感器 active 时按传感器结论判定为事件，二者冲突时保留事件并标注。
+SENSOR_KINDS = ("water_leak", "window")
+SENSOR_ZONE_KINDS = {"water_leak": "water_leak", "window": "window"}
+SENSOR_STATES: dict[str, tuple[str, ...]] = {
+    "water_leak": ("wet", "dry"),
+    "window": ("open", "closed"),
+}
+SENSOR_ACTIVE_STATES = {"water_leak": ("wet",), "window": ("open",)}
+SENSOR_EVENT = "sensor"
+
+
+def sensor_state_active(kind: str, state: str) -> bool:
+    """传感器状态是否表示「异常/触发」：水浸 wet、门窗 open 为 active。"""
+    return state in SENSOR_ACTIVE_STATES.get(kind, ())
+
+
+class SensorReadingBase(_TimeLocalized):
+    """一条传感器读数/事件输入（HTTP 与 MQTT 共用形状）。"""
+    space_id: str
+    sensor_id: str
+    kind: str = "water_leak"
+    state: str = "dry"
+    zone_id: str = ""
+    source: str = "http"
+    ts: str = Field(default_factory=now_iso)
+
+    @field_validator("space_id", "sensor_id")
+    @classmethod
+    def _check_sensor_ref(cls, value: str, info: Any) -> str:
+        value = (value or "").strip()
+        if not value:
+            raise ValueError(f"{info.field_name} 不能为空")
+        if info.field_name == "sensor_id" and len(value) > 64:
+            raise ValueError("sensor_id 最长 64 字符")
+        return value
+
+    @field_validator("zone_id")
+    @classmethod
+    def _check_sensor_zone(cls, value: str) -> str:
+        return (value or "").strip()
+
+    @field_validator("kind")
+    @classmethod
+    def _check_sensor_kind(cls, value: str) -> str:
+        value = (value or "").strip().lower()
+        if value not in SENSOR_KINDS:
+            raise ValueError(f"传感器类型必须是 {' / '.join(SENSOR_KINDS)}")
+        return value
+
+    @field_validator("state")
+    @classmethod
+    def _check_sensor_state(cls, value: str) -> str:
+        value = (value or "").strip().lower()
+        if not value:
+            raise ValueError("传感器状态不能为空")
+        return value
+
+    @field_validator("source")
+    @classmethod
+    def _check_sensor_source(cls, value: str) -> str:
+        return ((value or "http").strip().lower() or "http")[:32]
+
+    @model_validator(mode="after")
+    def _check_sensor_kind_state(self) -> "SensorReadingBase":
+        options = SENSOR_STATES.get(self.kind, ())
+        if self.state not in options:
+            raise ValueError(
+                f"传感器类型 {self.kind} 的状态必须是 {' / '.join(options)}，实际 {self.state!r}"
+            )
+        return self
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def active(self) -> bool:
+        return sensor_state_active(self.kind, self.state)
+
+
+class SensorEvent(SensorReadingBase):
+    """传感器历史事件（sensor_events 表；不可变审计记录）。"""
+    id: str = Field(default_factory=new_id)
+
+
+class SensorState(_TimeLocalized):
+    """每个（空间, 传感器）的最新状态（sensor_states 表，主键 space_id + sensor_id）。"""
+    space_id: str
+    sensor_id: str
+    zone_id: str = ""
+    kind: str = "water_leak"
+    state: str = "dry"
+    source: str = "http"
+    last_ts: str = Field(default_factory=now_iso)
+    updated_at: str = Field(default_factory=now_iso)
+
+    @field_validator("space_id", "sensor_id")
+    @classmethod
+    def _check_sensor_state_ref(cls, value: str) -> str:
+        value = (value or "").strip()
+        if not value:
+            raise ValueError("space_id / sensor_id 不能为空")
+        return value
+
+    @field_validator("kind")
+    @classmethod
+    def _check_state_kind(cls, value: str) -> str:
+        value = (value or "").strip().lower()
+        if value not in SENSOR_KINDS:
+            raise ValueError(f"传感器类型必须是 {' / '.join(SENSOR_KINDS)}")
+        return value
+
+    @field_validator("state")
+    @classmethod
+    def _check_state_value(cls, value: str) -> str:
+        value = (value or "").strip().lower()
+        if not value:
+            raise ValueError("传感器状态不能为空")
+        return value
+
+    @model_validator(mode="after")
+    def _check_state_vocab(self) -> "SensorState":
+        options = SENSOR_STATES.get(self.kind, ())
+        if self.state not in options:
+            raise ValueError(
+                f"传感器类型 {self.kind} 的状态必须是 {' / '.join(options)}，实际 {self.state!r}"
+            )
+        return self
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def active(self) -> bool:
+        return sensor_state_active(self.kind, self.state)
 
 
 # --------------------------------------------------------------------------- pet presence (M4)
