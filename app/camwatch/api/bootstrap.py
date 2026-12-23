@@ -514,6 +514,12 @@ def build_state(settings: Settings | None = None, *, db: Storage | None = None) 
         db, notify_policy_engine
     )
     on_incident = event_bus.emit_incident
+    # M4：宠物丢失跨摄像头状态机（可选仓储能力 PetRepository；缺席时自动降级为不可用）。
+    # 订阅 incident 事件并按配置启后台评估线程；AppState.shutdown() 统一 close。
+    from ..pets import PetPresenceService
+
+    pets = PetPresenceService(s, db, event_bus)
+    pets.start()
 
     # D 组：事件触发录像（门控通过即录片段）+ 保留策略；ffmpeg 缺失时自动降级为不录制。
     recorder = RecordingManager(s, db)
@@ -543,4 +549,5 @@ def build_state(settings: Settings | None = None, *, db: Storage | None = None) 
         component_validations=assembler.component_validations,
         component_sources=assembler.component_sources,
         component_guards=assembler.component_guards,
+        pets=pets,
     )

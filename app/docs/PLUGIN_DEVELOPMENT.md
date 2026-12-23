@@ -1,6 +1,6 @@
 # camwatch 插件开发指南
 
-> 适用基线：`camwatch 0.2.0`，公开契约版本 `CONTRACT_VERSION = "1.5"`（见 `camwatch.plugins`；1.1 新增可选管理能力 `FaceLibrary`，1.2 新增 `stream` / `tracker` / `clip_encoder` 三类结构扩展点，1.3 新增通知策略 `notify_policy`，1.4 新增事件订阅扩展点 `camwatch.events`，1.5 新增结构化校验报告、运行期返回值校验/熔断守卫、插件白名单、多实现 failover、按摄像头覆盖与组件热重载）。
+> 适用基线：`camwatch 0.2.0`，公开契约版本 `CONTRACT_VERSION = "1.5"`（见 `camwatch.plugins`；1.1 新增可选管理能力 `FaceLibrary`，1.2 新增 `stream` / `tracker` / `clip_encoder` 三类结构扩展点，1.3 新增通知策略 `notify_policy`，1.4 新增事件订阅扩展点 `camwatch.events`，1.5 新增结构化校验报告、运行期返回值校验/熔断守卫、插件白名单、多实现 failover、按摄像头覆盖与组件热重载；同属 1.5 基线的 M4 新增宠物 re-ID 扩展点 `camwatch.pet_reid` 与公开视图 `PetObservationView` / `PetIdentityResolver`，见 §6.1）。
 > 本文是第三方扩展组件、REST 路由与事件订阅的现行口径；功能与部署总览见 [OVERVIEW_AND_DEPLOY.md](OVERVIEW_AND_DEPLOY.md)。
 
 ## 1. 扩展方式
@@ -42,6 +42,7 @@ build_detector.camwatch_contract = "1.1"  # 声明所遵循的契约版本（也
 REST 路由与事件订阅同样走 entry_points，不改主仓代码：
 - **REST 路由**：通过 `camwatch.routes` entry_points 注册路由模块，宿主统一挂到 `/api/plugins/<name>` 前缀下并支持前端面板，见 §5；
 - **事件订阅**：通过 `camwatch.events` entry_points 注册 `<event>.<name>` 处理器（如 `incident.acme`），事件落库后经宿主事件总线派发，见 §6；
+- **宠物 re-ID**：通过 `camwatch.pet_reid` entry_points 注册个体识别解析器（入口名 `<name>`，如 `acme`），把观测解析为个体 identity 与宠物档案 `reid_key` 匹配；不配置时为物种级归组，见 §6.1；
 - **主仓内二次开发**：在 `camwatch/api/routes/` 下新增 `<domain>.py` 并定义 `router = APIRouter(prefix="/api")` 即被自动聚合（不走 entry_points）。
 
 ## 2. 公开契约与版本
@@ -52,7 +53,7 @@ REST 路由与事件订阅同样走 entry_points，不改主仓代码：
 
 公开契约的**单一定义源**是 `camwatch.contracts`：十类组件的 Protocol 与数据模型均定义于此，内部实现模块反向导入并 re-export，因此 0.x 重构内部包路径不会改变公开符号的身份与签名。`camwatch.plugins` 是面向插件作者的稳定门面（re-export `camwatch.contracts` 与插件配置工具），两者导出的契约对象为同一对象（`is` 相同）。装配期结构校验的成员清单也由 `contracts.CONTRACT_PROTOCOLS` + `contracts.contract_methods(kind)` 从 Protocol 自动派生（`registry.COMPONENT_METHODS` 即该派生结果），给 Protocol 新增方法后校验清单自动同步，不存在两份手工清单漂移。
 
-工厂参数类型注解请使用只读视图协议 `SettingsView` / `CameraView` / `IncidentView` / `NotificationPolicyView`（宿主实际传入的内部对象结构化满足这些视图），不要直接导入 `camwatch.config.Settings` / `camwatch.models.Camera` / `Incident` / `NotificationPolicy`。
+工厂参数类型注解请使用只读视图协议 `SettingsView` / `CameraView` / `IncidentView` / `NotificationPolicyView`（宿主实际传入的内部对象结构化满足这些视图），不要直接导入 `camwatch.config.Settings` / `camwatch.models.Camera` / `Incident` / `NotificationPolicy`。宠物 re-ID 解析器的入参使用只读视图 `PetObservationView`，协议为 `PetIdentityResolver`（均从 `camwatch.plugins` / `camwatch.contracts` 导入，见 §6.1）。
 
 ```python
 from camwatch.plugins import (
@@ -226,13 +227,44 @@ def on_incident(incident: IncidentView) -> None:
     ...  # 事件已落库；payload 为 Incident 对象，核心字段见 IncidentView
 ```
 
-- **事件与 payload**：目前事件名只有 `incident`（`events.INCIDENT_EVENT`），payload 为已落库的 `Incident` 对象（只读核心字段见 `camwatch.plugins.IncidentView`，含 `id` / `camera_id` / `space_id` / `rule_id` / `incident_type` / `severity` / `title` / `ts` / `evidence`；需要完整字段时自行向下转型 `model_dump()`）。
+- **事件与 payload**：事件名包括 `incident`（`events.INCIDENT_EVENT`，payload 为已落库的 `Incident` 对象，只读核心字段见 `camwatch.plugins.IncidentView`，含 `id` / `camera_id` / `space_id` / `rule_id` / `incident_type` / `severity` / `title` / `ts` / `evidence`；需要完整字段时自行向下转型 `model_dump()`）与 M4 宠物状态事件 `pet_lost` / `pet_returned`（payload 为 `dict`，字段 `event` / `event_id` / `pet_id` / `pet_name` / `species` / `space_id` / `state` / `camera_id` / `last_seen_ts` / `last_seen_camera_id` / `lost_since_ts` / `lost_after_s` / `ts`；第三方按 `<event>.<name>` 订阅，如 `pet_lost.acme`）。宿主宠物观察者以优先级 50 订阅 `incident`，第三方默认优先级 0 仍在其后、与通知策略 100 的顺序不变。
 - **执行顺序与语义**：按 `priority` 降序、同优先级按注册顺序执行。宿主内部 `PolicyNotifier` 订阅优先级为 **100**，因此第三方默认（0）在其后收到事件；此时通知策略已裁决并把结果写入 `evidence.notify_decision`（被静默/去重抑制的事件也会派发到总线，处理器如需区分可读该字段；`deliver=false` 时不会调用通知器）。声明 `camwatch_priority > 100` 可先于通知策略执行（此时 `notify_decision` 尚未写入）。
 - **派发模式**：默认在事件落库链路上同步执行（`CAMWATCH_EVENT_BUS_MODE=sync`），处理器应尽快返回；1.5 可通过 `CAMWATCH_EVENT_BUS_MODE=queue` 切换为有界队列 + 单后台线程异步派发（`CAMWATCH_EVENT_BUS_MAX_QUEUE` 默认 256，队列满丢弃最旧并计数；`CAMWATCH_EVENT_HANDLER_WARN_S` 默认 1.0s，处理器超时告警）。非法模式启动时告警、记录 `plugins.event_errors["event_bus"]` 并退回 sync；`/api/health` 的 `event_bus` 暴露 `mode`、`queue_depth`、`max_queue`、`dropped`、`subscribers`、`handler_calls`、`handler_errors`、`handler_time_total_s`、`avg_handler_ms`、`last_handler_error`、`closed`。处理器抛异常由总线逐个隔离并记日志，不影响落库、其它订阅者与通知。
 - **失败隔离**：单个 entry point 导入失败、入口值不可调用、名称不满足 `<event>.<name>`、不在白名单、或 `camwatch_contract` 与宿主不兼容（如 `2.0` / `1.6`）时，该订阅被跳过并记入 `/api/health` 的 `plugins.event_errors`（键为完整 `<event>.<name>`），不影响其它订阅者与主链路。未声明契约在 1.x 期间按兼容处理并告警一次，`contract` 记为 `"undeclared"`，2.0 起拒绝。`camwatch_priority` 非整数时告警并按 0 处理。
 - **可观测**：`/api/health` 的 `plugins.event_subscribers` 列出已订阅的 `{event, name, label, priority, contract}`，`plugins.event_errors` 列出失败原因；`camwatch --check` 额外输出「事件订阅（camwatch.events）」段落（`[可用] incident.acme (契约 1.5，优先级 50)` / `[不兼容]` 及原因，任一不兼容即退出码 1）；不实际订阅、不执行 handler。注意 `--check` 会加载入口对象（导入插件模块），与组件预检同为只加载不构造。
 - **演示模式**：`CAMWATCH_STUB=1` 下事件订阅者照常加载，便于在无摄像头/模型环境验证插件。
 - 参考实现：示例插件 `camwatch_plugin_demo.events:on_incident`（entry `incident.demo`，设置 `CAMWATCH_PLUGIN_DEMO_EVENTS_OUT` 后把事件追加写 JSONL，见其 [README](../../examples/camwatch-plugin-demo/README.md)）；验收用例见 `tests/test_event_subscribers.py`。
+
+### 6.1 宠物 re-ID 扩展点（camwatch.pet_reid）
+
+宠物丢失状态机默认按「空间 + 物种」归组；需要区分同空间内多只同种宠物（或跨摄像头个体追踪）时，第三方可提供 re-ID 解析器，把一次观测解析为稳定个体 identity，与宠物档案的 `reid_key` 匹配（未匹配的观测按物种级处理，匹配到多个档案时按档案各自更新；停用档案不更新不判丢）：
+
+```toml
+# 第三方包 pyproject.toml —— 入口名为 <name>（小写，如 acme），值为对象/函数/零参类
+[project.entry-points."camwatch.pet_reid"]
+acme = "acme_camwatch.reid:PetResolver"
+```
+
+```python
+# acme_camwatch/reid.py
+from camwatch.plugins import PetObservationView
+
+camwatch_contract = "1.5"          # 可写在类、入口对象或模块上
+
+class PetResolver:
+    camwatch_contract = "1.5"
+
+    def resolve(self, observation: PetObservationView) -> str | None:
+        # observation 字段：space_id / camera_id / species / identity / ts / incident_id / rule_id
+        return "acme:" + (observation.identity or observation.species)  # 无法判定时返回 None
+```
+
+- **入口形态**：入口值可以是带 `resolve(observation) -> str | None` 方法的对象、同签名可调用函数（宿主适配为对象）、或无参类（实例化后按对象处理）；返回非字符串或返回空串视为未识别（回退物种级）。解析器抛异常被捕获并计入 `/api/health` 的 `pets.resolver_errors`，单次观测回退物种级，不阻断状态机。
+- **配置与白名单**：`.env` 设置 `CAMWATCH_PET_REID_IMPL=acme`（进程启动装配时加载，修改需重启）。受 `CAMWATCH_PLUGIN_ALLOWLIST` 约束：白名单项写 `pet_reid.acme`、`pet_reid.*` 或 `*` 才放行，否则被排除并记录原因。
+- **契约协商**：`camwatch_contract` 与组件同口径（`registry.check_contract`，宿主 1.5；未声明按 1.x 兼容并告警）；不兼容时不加载并回退内置 `SpeciesOnlyResolver`。入口未安装、加载失败、非可调用、不兼容等均只记录原因、回退内置物种级，不阻断启动。
+- **可观测**：`/api/health` 的 `pets.resolver` 暴露 `{name, builtin, contract, module, error}`（未配置时为 `builtin=true, name=""`；失败回退时 `builtin=true` 且 `error` 写明原因）；`pets.stats()` 另含 `observations` / `emitted` / `resolver_errors` / `last_error` / `repository_error`。
+- **观测来源**：`incident` 事件中的 `pet_appear` 等宠物规则命中（worker 写入 `evidence.gates.hit_classes`）与 `POST /api/pets/observe` 手动观测同样经解析器；观测携带 `identity` 时内置 `SpeciesOnlyResolver` 直接沿用该值。
+- 验收用例见 `tests/test_pets.py`（加载成功/对象/函数/类、白名单排除、契约不兼容、抛错回退、异常计数等）。
 
 ## 7. 安全与许可
 

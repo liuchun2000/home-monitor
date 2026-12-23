@@ -495,6 +495,142 @@ class Incident(IncidentBase):
     id: str = Field(default_factory=new_id)
 
 
+# --------------------------------------------------------------------------- pet presence (M4)
+# 宠物丢失跨摄像头状态机：按「空间 + 物种」归组（边界约定），个体区分通过 reid_key +
+# 可选 re-ID 插件返回的 identity；状态机未知→在家→丢失→在家（回到）。
+PET_STATE_UNKNOWN = "unknown"
+PET_STATE_HOME = "home"
+PET_STATE_LOST = "lost"
+PET_STATES = (PET_STATE_UNKNOWN, PET_STATE_HOME, PET_STATE_LOST)
+PET_EVENT_LOST = "pet_lost"
+PET_EVENT_RETURNED = "pet_returned"
+PET_EVENT_TYPES = (PET_EVENT_LOST, PET_EVENT_RETURNED)
+PET_LOST_AFTER_MIN_S, PET_LOST_AFTER_MAX_S = 0.0, 604800.0  # 0~7 天
+
+
+def _clean_species(value: Any) -> str:
+    text = str(value or "").strip().lower()
+    if not text:
+        raise ValueError("物种不能为空（如 cat / dog）")
+    if len(text) > 32:
+        raise ValueError("物种名过长（最多 32 字符）")
+    return text
+
+
+class PetProfileBase(_TimeLocalized):
+    """宠物档案：归属某个空间与物种；同空间同物种默认视为同一只（按物种归组）。
+
+    - ``reid_key`` 非空时表示个体身份键：识别到 identity 时只匹配该键的档案；
+    - ``lost_after_s`` 为空时沿用全局 ``CAMWATCH_PET_LOST_AFTER_S``。
+    """
+    space_id: str
+    name: str
+    species: str = "cat"
+    description: str = ""
+    enabled: bool = True
+    lost_after_s: float | None = Field(
+        default=None, ge=PET_LOST_AFTER_MIN_S, le=PET_LOST_AFTER_MAX_S
+    )
+    reid_key: str = ""
+
+    @field_validator("name")
+    @classmethod
+    def _check_pet_name(cls, value: str) -> str:
+        text = str(value or "").strip()
+        if not text:
+            raise ValueError("宠物名称不能为空")
+        if len(text) > 64:
+            raise ValueError("宠物名称过长（最多 64 字符）")
+        return text
+
+    @field_validator("species", mode="before")
+    @classmethod
+    def _check_pet_species(cls, value: Any) -> str:
+        return _clean_species(value)
+
+    @field_validator("reid_key", mode="before")
+    @classmethod
+    def _check_reid_key(cls, value: Any) -> str:
+        text = str(value or "").strip().lower()
+        return text[:64]
+
+
+class PetProfile(PetProfileBase):
+    id: str = Field(default_factory=new_id)
+    created_at: str = Field(default_factory=now_iso)
+    updated_at: str = Field(default_factory=now_iso)
+
+
+class PetStateBase(_TimeLocalized):
+    """宠物当前存在状态（持久化在 pet_states，每个档案一条）。"""
+    pet_id: str
+    space_id: str = ""
+    state: str = PET_STATE_UNKNOWN
+    last_seen_ts: str = ""
+    last_seen_camera_id: str = ""
+    last_seen_incident_id: str = ""
+    last_seen_identity: str = ""
+    lost_since_ts: str = ""
+
+    @field_validator("state")
+    @classmethod
+    def _check_pet_state(cls, value: str) -> str:
+        if value not in PET_STATES:
+            raise ValueError(f"未知宠物状态 {value!r}，可选: {', '.join(PET_STATES)}")
+        return value
+
+    @field_validator("last_seen_ts", "lost_since_ts", mode="before")
+    @classmethod
+    def _localize_pet_seen(cls, value: Any) -> Any:
+        return to_local_iso(value)
+
+
+class PetState(PetStateBase):
+    updated_at: str = Field(default_factory=now_iso)
+
+
+class PetEvent(_TimeLocalized):
+    """状态转换事件记录（pet_lost / pet_returned），同步经 EventBus 派发。"""
+    id: str = Field(default_factory=new_id)
+    pet_id: str
+    space_id: str = ""
+    event_type: str = PET_EVENT_LOST
+    camera_id: str = ""
+    state: str = PET_STATE_LOST
+    last_seen_ts: str = ""
+    lost_after_s: float = 0.0
+    ts: str = Field(default_factory=now_iso)
+    detail: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("event_type")
+    @classmethod
+    def _check_event_type(cls, value: str) -> str:
+        if value not in PET_EVENT_TYPES:
+            raise ValueError(f"未知宠物事件类型 {value!r}，可选: {', '.join(PET_EVENT_TYPES)}")
+        return value
+
+
+class PetObservation(_TimeLocalized):
+    """一条宠物被看到的观测（由 pet_appear 事件派生、re-ID 插件或手动接口提交）。"""
+    space_id: str = ""
+    camera_id: str = ""
+    species: str = "cat"
+    identity: str = ""
+    ts: str = ""
+    incident_id: str = ""
+    rule_id: str = ""
+
+    @field_validator("species", mode="before")
+    @classmethod
+    def _check_obs_species(cls, value: Any) -> str:
+        return _clean_species(value)
+
+    @field_validator("identity", mode="before")
+    @classmethod
+    def _check_obs_identity(cls, value: Any) -> str:
+        return str(value or "").strip().lower()[:64]
+
+
 # --------------------------------------------------------------------------- runtime status
 class CameraStatus(BaseModel):
     camera_id: str

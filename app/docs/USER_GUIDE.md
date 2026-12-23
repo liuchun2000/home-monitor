@@ -360,7 +360,7 @@ face_gate.acme = "acme_camwatch:build_face_gate"
 
 ## 5. 管理界面使用
 
-界面左侧共 8 个页面（运行状态、综合监控看板、空间管理、摄像头、事件规则、事件记录、评估与漏报、家人库），本节重点说明配置与日常操作相关的 6 个页面；右上角显示运行模式标签（"真实模式" / "演示模式 (stub)"）与"刷新"按钮。运行状态每 2 秒自动刷新，事件记录每 5 秒自动刷新。
+界面左侧共 9 个页面（运行状态、综合监控看板、空间管理、摄像头、事件规则、事件记录、评估与漏报、家人库、宠物），本节重点说明配置与日常操作相关的页面；右上角显示运行模式标签（"真实模式" / "演示模式 (stub)"）与"刷新"按钮。运行状态每 2 秒自动刷新，事件记录每 5 秒自动刷新。
 
 ### 5.1 运行状态
 
@@ -384,7 +384,7 @@ face_gate.acme = "acme_camwatch:build_face_gate"
 
 ### 5.2 空间管理
 
-按家庭物理区域划分，摄像头绑定到空间。新增时填"名称"（如客厅大门、楼梯、走廊、卧室1、卧室2、卫生间）和可选"说明"。列表显示名称、说明、绑定的摄像头数、创建时间，可删除。
+按家庭物理区域划分，摄像头绑定到空间。新增时填"名称"（如客厅大门、楼梯、走廊、卧室1、卧室2、卫生间）和可选"说明"。列表显示名称、说明、绑定的摄像头数、创建时间，可删除；空间下仍有关联摄像头或宠物档案时删除会返回 400，需先移除或改绑。
 
 ### 5.3 摄像头
 
@@ -416,6 +416,17 @@ face_gate.acme = "acme_camwatch:build_face_gate"
 ### 5.6 家人库
 
 陌生人判定的依据页。显示每个人名及有效人脸数；为空时提示"空的家人库不会触发陌生人告警"。可"录入家人"（填姓名 + 选正脸照片 + "上传并提取人脸"），以及"重建索引"（从目录重建人脸索引）。照片按姓名存到 `CAMWATCH_FACE_DIR`（默认 `data/known_faces/<姓名>/`），只用人脸向量，不保存原始画面用于比对。详见 [第 7 节](#7-家人库陌生人判定)。
+
+### 5.7 宠物
+
+跨摄像头追踪宠物状态，避免"这只猫在客厅摄像头消失后不知去向"：
+
+- **新增宠物**：填名称、所属空间、物种（`cat` / `dog`，或 API 传自定义 ≤32 字符小写物种）、可选 re-ID 标签 `reid_key`、可选单独丢失阈值 `lost_after_s`（留空用全局 `CAMWATCH_PET_LOST_AFTER_S`，默认 1800s）。同一空间 + 物种 + `reid_key` 不可重复。
+- **状态说明**：`unknown` 尚未观测到；`home` 空间内看到过；`lost` 空间内超过阈值无观测（状态机派发 `pet_lost` 事件）。再次在空间内任一路摄像头被看到则回到 `home` 并派发 `pet_returned`。
+- **观测来源**：启用 `pet_appear`（或任何 `trigger_classes` 含 `cat`/`dog` 的 object 规则）后，事件落库经事件总线自动刷新对应空间+物种的最后见到时间与摄像头；也可用 `POST /api/pets/observe` 手动/外部上报，`POST /api/pets/evaluate`（页面"立即评估"）立刻结算超时。
+- **表格列**：名称、空间、物种、状态标签、最后见到（摄像头 + 时间 + 已过时长）、生效阈值、`reid_key`、说明、操作（"重置状态"清空该宠物状态但保留事件；"删除"同时清理状态与事件）。
+- **事件记录**：下方列出最近 `pet_lost` / `pet_returned` 事件（时间、宠物、空间、摄像头、最后见到）。第三方插件也可订阅 `pet_lost.<name>` / `pet_returned.<name>`（见插件开发指南）。
+- 存储后端未实现可选 `PetRepository` 能力时，页面与接口返回 503、`/api/health` 的 `pets.available=false`；内置 SQLite 已实现。`CAMWATCH_PET_MONITOR_ENABLED=0` 时不自动订阅事件/不起后台评估线程，但页面手动评估仍可用。
 
 ---
 
@@ -791,6 +802,10 @@ curl -s localhost:8080/api/faces | python3 -m json.tool
 | `CAMWATCH_EVENT_BUS_MODE` | `sync` | 事件总线派发模式：`sync` 同步 / `queue` 有界队列异步（非法值告警并退回 sync） |
 | `CAMWATCH_EVENT_BUS_MAX_QUEUE` | `256` | `queue` 模式队列上限（满时丢最旧并计数） |
 | `CAMWATCH_EVENT_HANDLER_WARN_S` | `1.0` | 单个事件处理器耗时告警阈值（秒，0 关闭） |
+| `CAMWATCH_PET_MONITOR_ENABLED` | `1` | 宠物丢失状态机开关：开启后订阅事件总线 `incident` 并启动后台评估线程；`0` 时停用自动链路，但接口/页面手动评估仍可用 |
+| `CAMWATCH_PET_LOST_AFTER_S` | `1800` | 宠物丢失默认阈值（秒，0~604800）；宠物档案 `lost_after_s` 可单独覆盖 |
+| `CAMWATCH_PET_EVAL_INTERVAL_S` | `30` | 宠物状态机后台评估周期（秒，0.05~3600） |
+| `CAMWATCH_PET_REID_IMPL` | 空 | 宠物个体 re-ID 解析器入口名（`camwatch.pet_reid` entry_points，如 `acme`，受插件白名单约束）；留空=内置物种级 `SpeciesOnlyResolver` |
 
 回滚 P1 增强无需改代码：
 
@@ -817,7 +832,7 @@ CAMWATCH_VLM_KEEPALIVE_INTERVAL=0  # P5：VLM 期间不再续帧
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/` | 单页管理界面 |
-| GET | `/api/health` | 运行模式 / 健康与组件状态（`components` 含 `contract_version`、实际生效 `impls`、`contracts`、`available`、`capabilities`、`errors`；`plugins` 含第三方路由 `routes`/`errors` 与事件订阅 `event_subscribers`/`event_errors`）/ 预览与存储录制状态 / VLM 队列 / 版本 |
+| GET | `/api/health` | 运行模式 / 健康与组件状态（`components` 含 `contract_version`、实际生效 `impls`、`contracts`、`available`、`capabilities`、`errors`；`plugins` 含第三方路由 `routes`/`errors` 与事件订阅 `event_subscribers`/`event_errors`；`pets` 含 `available`/`enabled`/`resolver`/`observations`/`emitted`/`resolver_errors`/`last_error`）/ 预览与存储录制状态 / VLM 队列 / 版本 |
 | GET | `/api/health/alerts` | 健康告警（摄像头离线/画面卡死/VLM 不可达/磁盘水位） |
 | GET | `/api/plugins` | 已挂载的第三方插件路由与前端面板清单（`camwatch.routes` entry_points，挂载前缀 `/api/plugins/<name>`） |
 | GET | `/api/status` | 各摄像头运行状态（含 per-rule、VLM 队列、通知策略态） |
@@ -862,6 +877,13 @@ CAMWATCH_VLM_KEEPALIVE_INTERVAL=0  # P5：VLM 期间不再续帧
 | POST | `/api/faces/reload` | 从目录重建人脸索引（组件不支持管理能力时 501） |
 | PUT | `/api/faces/rename` | 重命名家人（组件不支持管理能力时 501） |
 | DELETE | `/api/faces/person/{name}` | 删除家人及其照片（组件不支持管理能力时 501） |
+| GET / POST | `/api/pets` | 宠物档案列表（可选 `?space_id=`）/ 新建（`space_id` 须存在，同空间+物种+`reid_key` 唯一） |
+| PUT / DELETE | `/api/pets/{pet_id}` | 局部更新（空间/物种/`reid_key` 变更清空该宠物状态、保留事件）/ 删除（级联清理状态与事件） |
+| POST | `/api/pets/{pet_id}/reset` | 重置该宠物状态为 `unknown` 并清空状态记录（保留事件） |
+| GET | `/api/pets/status` | 宠物状态列表（可选 `?space_id=`，含状态、最后见到摄像头/时间、`elapsed_s`、生效阈值、说明） |
+| GET | `/api/pets/events` | 宠物状态事件（`pet_lost`/`pet_returned`，支持 `pet_id`/`space_id`/`limit` 1~500，默认 100） |
+| POST | `/api/pets/observe` | 手动/外部观测（`space_id` 或 `camera_id` 至少一个，二者同时给出须一致；返回触发的事件列表） |
+| POST | `/api/pets/evaluate` | 立即结算所有宠物超时（返回触发的事件列表与评估时间） |
 
 `PUT` 为局部更新：只覆盖请求中出现的字段，`id`、`created_at` 不可修改。
 
@@ -876,12 +898,12 @@ cd app
 .venv/bin/python -m pytest -q
 .venv/bin/python -m ruff check .
 .venv/bin/python -m mypy camwatch
-.venv/bin/python -m pytest -q --cov --cov-report=term-missing   # 覆盖率基线 90.0%，CI 门禁 --cov-fail-under=89
-# 当前基线（2026-12-23）：342 collected, 341 passed, 1 skipped（需要真实 MQTT broker 的 --live 用例；examples 示例插件已真装；本机无 node 时前端语法用例会额外跳过）
+.venv/bin/python -m pytest -q --cov --cov-report=term-missing   # 覆盖率基线 90.4%，CI 门禁 --cov-fail-under=89
+# 当前基线（2026-12-24）：556 collected, 555 passed, 1 skipped（需要真实 MQTT broker 的 --live 用例；examples 示例插件已真装；本机无 node 时前端语法用例会额外跳过）
 # 或指定文件：
 .venv/bin/python -m pytest -q tests/test_pipeline.py tests/test_pose_face.py \
   tests/test_prefetch_roi.py tests/test_recording.py tests/test_notify_policy.py \
-  tests/test_search_eval.py tests/test_api.py tests/test_p0_p1_fixes.py
+  tests/test_search_eval.py tests/test_api.py tests/test_p0_p1_fixes.py tests/test_pets.py
 ```
 
 **链路验证顺序**（真实模式）：

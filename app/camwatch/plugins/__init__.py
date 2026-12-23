@@ -51,6 +51,8 @@ from ..contracts import (
     Notifier,
     NotifyDecision,
     NotifyPolicy,
+    PetIdentityResolver,
+    PetObservationView,
     PoseEstimator,
     SettingsView,
     StreamSource,
@@ -78,4 +80,5 @@ __all__ = [
     "FaceGatePolicy", "decision_from_note", "decision_from_rt",
     "PLUGIN_ENV_PREFIX", "PluginConfig", "plugin_config", "plugin_env_key",
     "StreamSource", "Tracker", "ClipEncoder",
+    "PetObservationView", "PetIdentityResolver",
 ]

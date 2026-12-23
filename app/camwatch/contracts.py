@@ -533,6 +533,38 @@ class ClipEncoder(Protocol):
     def close(self) -> None: ...
 
 
+# --------------------------------------------------------------------------- 宠物 re-ID 扩展点（1.5 / M4）
+@runtime_checkable
+class PetObservationView(Protocol):
+    """宠物观测只读视图（re-ID 解析器输入；宿主实际传入 ``camwatch.models.PetObservation``）。
+
+    - ``space_id`` / ``camera_id``：观测归属空间与摄像头；
+    - ``species``：物种（已归一化为小写，如 cat / dog）；
+    - ``identity``：事件载荷或人工标注里自带的身份串（可为空）；
+    - ``incident_id`` / ``rule_id`` / ``ts``：来源事件与观测时刻（配置时区 ISO）。
+    """
+
+    space_id: str
+    camera_id: str
+    species: str
+    identity: str
+    ts: str
+    incident_id: str
+    rule_id: str
+
+
+class PetIdentityResolver(Protocol):
+    """个体 re-ID 解析器契约（entry_points 组 ``camwatch.pet_reid``）。
+
+    入口值可为实现 ``resolve(observation) -> str | None`` 的对象，或同签名可调用函数；
+    返回个体身份键（非空字符串，大小写不敏感）与 ``PetProfile.reid_key`` 匹配；
+    无法识别返回 None（退回物种级：仅匹配未设 reid_key 的档案）。
+    可选声明 ``camwatch_contract``（与插件组件同一套版本协商）。
+    """
+
+    def resolve(self, observation: PetObservationView) -> str | None: ...
+
+
 # --------------------------------------------------------------------------- 契约成员单一定义源
 # 十类可插拔组件的公开契约 Protocol；装配期结构校验的成员清单由此自动派生，
 # 避免 registry.COMPONENT_METHODS 与 Protocol 两份手工清单漂移。
@@ -580,4 +612,5 @@ __all__ = [
     "FaceDecision", "FaceGateContext", "FaceGateDecision", "FaceGateLog",
     "FaceGatePolicy", "decision_from_note", "decision_from_rt",
     "StreamSource", "Tracker", "ClipEncoder",
+    "PetObservationView", "PetIdentityResolver",
 ]

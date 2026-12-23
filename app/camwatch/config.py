@@ -23,6 +23,7 @@ from .config_parts._env import (  # noqa: F401  # 历史导出保持一致
 )
 from .config_parts._media import MediaSettings
 from .config_parts._notify import NotifySettings
+from .config_parts._pets import PetsSettings
 from .config_parts._pipeline import PipelineSettings
 from .config_parts._service import ServiceSettings
 from .config_parts._vision import VisionSettings
@@ -42,6 +43,7 @@ class Settings(
     NotifySettings,
     ServiceSettings,
     ComponentSettings,
+    PetsSettings,
 ):
     """聚合全部配置域；字段定义见 config_parts/ 对应 mixin。"""
 

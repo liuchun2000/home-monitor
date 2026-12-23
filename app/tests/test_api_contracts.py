@@ -29,7 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 
 # --------------------------------------------------------------------------- 路由清单快照
-# 58 个端点的 (method, /api/path)。拆分前后必须完全一致；新增/删改会让它失败，
+# 68 个端点的 (method, /api/path)。拆分前后必须完全一致；新增/删改会让它失败，
 # 需人工确认后更新基线——这正是契约的意义。
 EXPECTED_ROUTES: set[tuple[str, str]] = {
     ("GET", "/api/health"),
@@ -52,6 +52,16 @@ EXPECTED_ROUTES: set[tuple[str, str]] = {
     ("POST", "/api/cameras/{camera_id}/stop"),
     ("POST", "/api/cameras/{camera_id}/reset-cooldown"),
     ("POST", "/api/cameras/{camera_id}/rules/{rule_id}/reset-cooldown"),
+    # M4：宠物丢失跨摄像头状态机（档案 CRUD、状态、事件、观测录入与手动评估）
+    ("GET", "/api/pets"),
+    ("POST", "/api/pets"),
+    ("GET", "/api/pets/status"),
+    ("GET", "/api/pets/events"),
+    ("POST", "/api/pets/observe"),
+    ("POST", "/api/pets/evaluate"),
+    ("PUT", "/api/pets/{pet_id}"),
+    ("DELETE", "/api/pets/{pet_id}"),
+    ("POST", "/api/pets/{pet_id}/reset"),
     ("GET", "/api/dashboard"),
     ("PUT", "/api/dashboard"),
     ("GET", "/api/meta/defaults"),
@@ -109,13 +119,13 @@ def _route_snapshot() -> set[tuple[str, str]]:
 
 
 def test_contract_route_registry() -> None:
-    """路由清单：59 个端点的 (method, path) 完整且不变。"""
+    """路由清单：68 个端点的 (method, path) 完整且不变。"""
     snap = _route_snapshot()
     missing = EXPECTED_ROUTES - snap
     extra = snap - EXPECTED_ROUTES
     assert not missing, f"拆分/改动中丢失的路由: {sorted(missing)}"
     assert not extra, f"出现未登记的新路由（确认后更新基线）: {sorted(extra)}"
-    assert len(snap) == 59, f"端点总数应为 59，实际 {len(snap)}"
+    assert len(snap) == 68, f"端点总数应为 68，实际 {len(snap)}"
 
 
 # --------------------------------------------------------------------------- 响应结构快照
@@ -232,7 +242,7 @@ def test_contract_frontend_assets(api_client: Any) -> None:
     assert 'type="module"' in html, "app.js 应以 type=module 加载"
     module_names = (
         "core", "auth", "media", "dashboard", "routing", "status", "spaces",
-        "cameras", "onvif", "rules", "incidents", "faces", "evaluation",
+        "cameras", "pets", "onvif", "rules", "incidents", "faces", "evaluation",
     )
     bundle = js.text
     for name in module_names:

@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from typing import Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
 from fastapi import Depends
 
@@ -32,6 +32,9 @@ from ..storage import Storage
 from ..vision.detector import Detector
 from ..vision.vlm import VlmAnalyzer
 from ..vision.vlm_executor import GlobalVlmExecutor
+
+if TYPE_CHECKING:
+    from ..pets import PetPresenceService
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +90,8 @@ class AppState:
     component_validations: dict[str, dict[str, Any]] = field(default_factory=dict)
     component_sources: dict[str, dict[str, Any]] = field(default_factory=dict)
     component_guards: dict[str, Any] = field(default_factory=dict)
+    # M4：宠物丢失跨摄像头状态机（可选仓储能力 PetRepository；缺席时 available=False）
+    pets: PetPresenceService | None = None
 
     def component_status(self) -> dict[str, Any]:
         """真实可用性 + 插件可观测性：impls 反映实际生效实现，失败原因写进 errors。"""
@@ -172,6 +177,9 @@ class AppState:
             ("face_gate", self.face_gate_policy),
         ):
             _close_component(name, comp)
+        # M4：先停宠物后台评估线程并取消事件订阅，再关闭总线与数据库。
+        if self.pets is not None:
+            self.pets.close()
         if self.event_bus is not None:
             self.event_bus.close()
         self.db.close()

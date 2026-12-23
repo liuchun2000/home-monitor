@@ -18,6 +18,7 @@
       <button data-view="dashboard">综合监控看板</button>
       <button data-view="spaces">空间管理</button>
       <button data-view="cameras">摄像头</button>
+      <button data-view="pets">宠物</button>
       <button data-view="rules">事件规则</button>
       <button data-view="incidents">事件记录</button>
       <button data-view="evaluation">评估与漏报</button>
@@ -105,6 +106,39 @@
       <div class="card">
         <h3>摄像头列表</h3>
         <div id="camBody" class="empty">加载中…</div>
+      </div>
+    </section>
+
+    <!-- 宠物（M4：跨摄像头丢失状态机） -->
+    <section id="view-pets" hidden>
+      <div class="card">
+        <h3>新增宠物档案 <span class="muted" style="font-weight:400">（按「空间 + 物种」归组；reid_key 留空=按物种归组，填写=区分个体）</span></h3>
+        <div class="row">
+          <div class="field"><label>名称</label><input id="petName" placeholder="如：橘猫" maxlength="64" /></div>
+          <div class="field"><label>所属空间</label><select id="petSpace"></select></div>
+          <div class="field"><label>物种</label><input id="petSpecies" placeholder="cat / dog" value="cat" maxlength="32" list="petSpeciesList" /><datalist id="petSpeciesList"><option value="cat"></option><option value="dog"></option></datalist></div>
+          <div class="field"><label>个体 reid_key（可留空）</label><input id="petReid" placeholder="如：orange-1（留空=物种级）" maxlength="64" /></div>
+          <div class="field"><label>丢失阈值（秒，留空用全局）</label><input id="petLostAfter" type="number" min="0" max="604800" step="1" placeholder="默认 1800" title="最后一次在所属空间任一摄像头看到后，超过该时长无观测判定为丢失；留空沿用全局 CAMWATCH_PET_LOST_AFTER_S" /></div>
+          <button class="btn primary" id="btnCreatePet" onclick="createPet()">新增</button>
+        </div>
+      </div>
+      <div class="card">
+        <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:10px">
+          <h3 style="margin:0">宠物状态 <span class="muted" style="font-weight:400" id="petSummary"></span></h3>
+          <div class="row" style="gap:8px">
+            <button class="btn sm" onclick="loadPets()">刷新</button>
+            <button class="btn sm" onclick="evaluatePets()" title="立即按丢失阈值评估一次（超时未见转丢失并派发 pet_lost）">立即评估</button>
+          </div>
+        </div>
+        <div class="hint muted" style="margin-bottom:10px">
+          同一空间内任一路摄像头看到该宠物都会刷新「最后见到」；超过阈值仍未在任何摄像头出现即判定丢失并派发
+          <code>pet_lost</code>，再次看到派发 <code>pet_returned</code>（同时写入下方事件记录，插件可订阅事件总线）。
+        </div>
+        <div id="petBody" class="empty">加载中…</div>
+      </div>
+      <div class="card">
+        <h3>状态事件记录 <span class="muted" style="font-weight:400">（pet_lost / pet_returned，最近 100 条）</span></h3>
+        <div id="petEventBody" class="empty">加载中…</div>
       </div>
     </section>
 

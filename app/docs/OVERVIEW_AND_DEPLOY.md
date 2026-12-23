@@ -1,7 +1,7 @@
 # camwatch 项目总览与部署指南
 
 > **文档定位**：本文是项目总览、功能现状与部署方式的**唯一现行口径**。
-> 适用代码基线：`2026-12-24`（`camwatch.__version__ = 0.2.0`，单一来源见 `camwatch/__init__.py`），全量测试 `542 collected / 542 passed / 1 skipped`（跳过项为需要真实 MQTT broker 的 `--live` 测试；CI 真装 `examples/camwatch-plugin-demo` 后运行），CI（`.github/workflows/ci.yml`）分三类 job：`lint`（ruff + mypy + 前端 `node --check`，覆盖 109 个 Python 源文件，并校验 `requirements-*.lock` 与 `pyproject.toml` 一致）、`test` 矩阵（Ubuntu Python 3.11/3.12 + macOS 3.12 smoke，按 `--require-hashes` 锁文件安装）、`package`（构建 wheel 校验 PEP 639 许可元数据与 `project.urls`，干净环境安装后跑 `camwatch --check`）；覆盖率门禁 `--cov-fail-under=89` 仅在 Ubuntu + 3.12 主环境启用（当前基线 90.0%，见 §13.3）。
+> 适用代码基线：`2026-12-24`（`camwatch.__version__ = 0.2.0`，单一来源见 `camwatch/__init__.py`），全量测试 `556 collected / 555 passed / 1 skipped`（跳过项为需要真实 MQTT broker 的 `--live` 测试；CI 真装 `examples/camwatch-plugin-demo` 后运行），CI（`.github/workflows/ci.yml`）分三类 job：`lint`（ruff + mypy + 前端 `node --check`，覆盖 113 个 Python 源文件，并校验 `requirements-*.lock` 与 `pyproject.toml` 一致）、`test` 矩阵（Ubuntu Python 3.11/3.12 + macOS 3.12 smoke，按 `--require-hashes` 锁文件安装）、`package`（构建 wheel 校验 PEP 639 许可元数据与 `project.urls`，干净环境安装后跑 `camwatch --check`）；覆盖率门禁 `--cov-fail-under=89` 仅在 Ubuntu + 3.12 主环境启用（当前基线 90.4%，见 §13.3）。
 >
 > 与 `README.md`、`REAL_MODE_SETUP.md`、`USER_GUIDE.md` 中旧内容冲突时，以**本文 + 当前代码**为准；功能状态、安装与部署运维以本文为准，参数/配置/界面/API 以 `USER_GUIDE.md` 为准，本机脚本与现场操作以 `USAGE.md` 为准，第三方组件扩展以 [PLUGIN_DEVELOPMENT.md](PLUGIN_DEVELOPMENT.md) 为准；`docs/` 下其余文档保留为专题资料。
 > 本文所有"状态"均按代码实际实现标注；"预置默认"与"线上库当前值"分开描述，避免把现场调过的参数当成代码默认。
@@ -63,7 +63,7 @@ OpenCV 拉流取帧 → YOLO 关联物检测 → 确定性初筛（姿态 / 人�
 
 | 领域 | 能力 | 状态 | 代码事实 / 说明 |
 |---|---|---|---|
-| 空间 | 空间增删改查 | 已实现 | `api/routes/spaces.py`；删除时仍有关联摄像头返回 400，防止悬空引用 |
+| 空间 | 空间增删改查 | 已实现 | `api/routes/spaces.py`；删除时仍有关联摄像头或宠物档案返回 400，防止悬空引用 |
 | 摄像头 | 增删改查、4 种来源（`direct`/`mediamtx`/`file`/`device`） | 已实现 | `api/routes/cameras.py`；`mediamtx` 且 `pull_url` 为空时按 `ingest_path` 自动拼接 |
 | 摄像头 | 测试流（probe，带硬超时） | 已实现 | `POST /api/cameras/{id}/probe`；`VideoStream.probe()` |
 | 摄像头 | 独立连接寿命 `stream_max_age_s` | 已实现 | 摄像头字段，默认 `0`=不周期重建；在界面编辑，不再由全局开关主导 |
@@ -90,7 +90,7 @@ OpenCV 拉流取帧 → YOLO 关联物检测 → 确定性初筛（姿态 / 人�
 | VLM | 全局优先级队列 C3 | 已实现（默认开） | `vision/vlm_executor.py`；按 severity 优先级、有界队列、并发上限默认 1、等待超时 240s、深度趋势与积压告警 |
 | VLM | 未命中退避 | 已实现 | 代码默认 `CAMWATCH_VLM_MISS_BACKOFF_S=0`（不退避）；`.env.example` 模板给出的推荐值是 `20` |
 | VLM | VLM 失败降级为姿态告警 | 已实现（默认关） | `CAMWATCH_VLM_FALLBACK_TO_POSE=0`；开启后仅 `use_pose` 规则硬失败时用姿态几何兜底，并周期探测 VLM 恢复 |
-| 事件 | 事件落库、证据图、结构化 evidence | 已实现 | SQLite schema v3（`PRAGMA user_version=3`），`Incident` 含 `event_ts`/`created_ts`/`evidence`/`frame_path`/`clip_path` |
+| 事件 | 事件落库、证据图、结构化 evidence | 已实现 | SQLite schema v4（`PRAGMA user_version=4`），`Incident` 含 `event_ts`/`created_ts`/`evidence`/`frame_path`/`clip_path` |
 | 事件 | 候选先行 C2 | 已实现（规则级默认关） | `candidate_first=true` 时门控通过先落 `<rule>_candidate`；`candidate_notify` 控制粗判是否立即告警；复核状态 `confirmed/false_positive/pending/coarse_only/failed/superseded/pose_fallback` |
 | 事件 | 人工标注（单条/批量/历史时间线） | 已实现 | 标注标签 `unreviewed/confirmed/false_positive/ignored/needs_review`；`annotations` 审计表；保留旧 `note` 接口 |
 | 事件 | 事件检索、分页、CSV 导出 | 已实现 | `GET /api/incidents/search`（摄像头/空间/类型/级别/标注/复核态/时间范围/排序/分页）；`GET /api/incidents/export.csv` 上限 5000 行并带截断头 |
@@ -104,6 +104,7 @@ OpenCV 拉流取帧 → YOLO 关联物检测 → 确定性初筛（姿态 / 人�
 | 评估 | 汇总指标与导出 | 已实现 | `/api/evaluation/summary` 按摄像头/规则分层输出标注分布、召回率、误报率、延迟统计；`/api/evaluation/export` 支持 CSV/JSONL |
 | 扩展 | 第三方插件路由与前端面板 | 已实现 | `camwatch.routes` entry_points 挂载到 `/api/plugins/<name>`（统一鉴权、契约校验、失败隔离），`GET /api/plugins` 清单 + 前端导航动态挂载 `ui.js`；示例插件内置「示例面板」 |
 | 扩展 | 第三方事件订阅 | 已实现 | `camwatch.events` entry_points（`<event>.<name>`，如 `incident.demo`）在事件落库后经进程内事件总线 `EventBus` 派发；`camwatch_contract` 契约校验、`camwatch_priority` 排序（宿主通知策略 100）、失败隔离记入 `plugins.event_errors`、`/api/health` 暴露 `plugins.event_subscribers`；`--check` 预检 |
+| 扩展 | 宠物 re-ID 解析器 | 已实现（默认物种级） | `camwatch.pet_reid` entry_points（入口名 `<name>`，如 `acme`），入口值为带 `resolve(observation) -> str \| None` 的对象、同签名函数或零参类；`camwatch_contract` 协商、受 `CAMWATCH_PLUGIN_ALLOWLIST`（目标 `pet_reid.<name>`）约束；未配置/失败/不兼容回退内置 `SpeciesOnlyResolver`，`/api/health` 的 `pets.resolver` 暴露生效解析器 |
 | 健康 | 组件真实可用性与 VLM 探测 | 已实现 | `/api/health` 区分声明启用与 `pose_ready/face_ready/detector_ready`、`vlm_reachable`、存储与录制统计；`components` 暴露 `contract_version`、`impls`、`contracts`、`validation`（结构化校验报告）、`sources`（实现来源）、`guards`（守卫/熔断状态与 failover/fanout 统计）、`members`、`allowlist`、`available`、`capabilities`（如 `face_library`）与 `errors`；`plugins` 暴露第三方路由/事件订阅者清单、白名单及失败原因；`event_bus` 暴露事件总线模式与派发统计 |
 | 健康 | 系统健康告警接口 | 已实现（接口） | `/api/health/alerts`：摄像头离线、画面卡死、VLM 不可达、磁盘水位（80% warning / 95% critical），需持续 `CAMWATCH_HEALTH_SUSTAIN_S` 秒；**只提供接口，无页面展示/无主动推送** |
 | 运维 | 时区、日志文件与轮转 | 已实现 | `CAMWATCH_TIMEZONE` 默认 `Asia/Shanghai`；单文件 10MB 轮转、最多 5 个备份、总量 50MB 上限 |
@@ -113,7 +114,7 @@ OpenCV 拉流取帧 → YOLO 关联物检测 → 确定性初筛（姿态 / 人�
 | 安全 | RTSP 凭据加密、日志脱敏 | 未实现 | 凭据可能明文存在于 `.env`、摄像头 `pull_url`（DB JSON）中；注意文件权限与备份保护 |
 | 安全 | 人脸活体检测 | 未实现 | 照片/屏幕可能被当成真人 |
 | 事件类型 | 宠物出现检测 | 已实现 | 预置 `pet_appear`（object + VLM） |
-| 事件类型 | 宠物丢失（跨摄像头 last_seen 超时状态机） | 未实现 | 无跨摄像头宠物状态聚合；需 ReID/标签等额外能力 |
+| 事件类型 | 宠物丢失/回家（跨摄像头状态机） | 已实现 | `camwatch/pets.py::PetPresenceService`：按「空间+物种」聚合跨摄像头观测（优先读 worker 记录的 `gates.hit_classes`），`unknown → home`（首次看到）→ `lost`（空间内超过阈值无观测，派发 `pet_lost`）→ `home`（再次看到，派发 `pet_returned`），事件落 `pet_events` 并上事件总线；可选仓储能力协议 `PetRepository`（默认 SQLite schema v4），存储未实现时降级（`/api/pets*` 503、`/api/health` `pets.available=false`）；个体 re-ID 走可选插件 `camwatch.pet_reid`，内置仅物种级；支持 `/api/pets/observe` 手动观测与 `/api/pets/evaluate` 立即评估 |
 | 事件类型 | 窗户未关 | 部分实现 | 定时快照 + VLM + 长周期静止门控（默认仅 `idle_interval_s≥60s` 启用，最多 600s 强制复核）+ 状态翻转才告警；**无空间级窗户 ROI、无独立持久化状态服务** |
 | 事件类型 | 漏水/积水 | 部分实现 | 定时快照 + VLM + 同上静止门控；**未接入水浸传感器/MQTT 输入，无传感器融合** |
 | 视频 | 7×24 连续录像 | 未内置 | 可选用 MediaMTX `record: yes`（示例 `mediamtx.yml` 默认 `record: no`），务必自行设置 `recordDeleteAfter` |
@@ -179,13 +180,14 @@ flowchart LR
 | 路径 | 职责 |
 |---|---|
 | `camwatch/cli.py` | 启动器：`--check` / `--check --deep` 自检、`--host/--port/--reload/--env-file` |
-| `camwatch/config.py` + `config_parts/` | `Settings` 聚合，按 core/media/vision/vlm/pipeline/notify/service 分片 |
+| `camwatch/config.py` + `config_parts/` | `Settings` 聚合，按 core/media/vision/vlm/pipeline/notify/pets/service 分片 |
 | `camwatch/models.py` | 空间/摄像头/规则/事件/标注/漏报/通知策略/状态模型与字段校验 |
 | `camwatch/rule_specs.py` | 预置规则、默认 VLM 契约/prompt、规则字段 schema 单一来源 |
 | `camwatch/db.py` | 兼容入口：re-export `camwatch.storage` 的 `Database` 等（旧导入路径仍可用） |
-| `camwatch/storage/` | 分域存储协议（`protocols.py`）+ 后端装配与协议校验（`factory.py`：`build_storage` / `validate_storage`，注入点 D1）+ SQLite 实现（`sqlite/` 按域 mixin 组合 `Database`，schema v3，幂等迁移） |
+| `camwatch/storage/` | 分域存储协议（`protocols.py`，含可选能力协议 `PetRepository`，**不并入** `Storage`）+ 后端装配与协议校验（`factory.py`：`build_storage` / `validate_storage`，注入点 D1）+ SQLite 实现（`sqlite/` 按域 mixin 组合 `Database`，schema v4，幂等迁移） |
 | `camwatch/streaming/` | `VideoStream`（TCP/低缓冲/重连/健康判定）、`SyntheticStream`（演示） |
 | `camwatch/events.py` | 进程内事件总线 `EventBus`（D2：优先级派发、异常隔离、sync/queue 双模式、统计与慢处理器告警）与事件订阅扩展点 `camwatch.events`（契约 1.4，`discover_event_subscribers` / `probe_event_subscriber`） |
+| `camwatch/pets.py` | 宠物跨摄像头状态机 `PetPresenceService`（空间+物种聚合、unknown/home/lost 转换、`pet_lost`/`pet_returned` 派发、可选仓储 `PetRepository` 降级）与 re-ID 扩展点 `camwatch.pet_reid`（`load_pet_reid` / `SpeciesOnlyResolver`）；公开视图与协议在 `contracts.py` |
 | `camwatch/validation.py` / `guards.py` / `failover.py` | 契约 1.5：结构化校验报告与返回值轻量校验（`validate_component` / `validate_return` / `safe_default_for`）、组件守卫代理 `ComponentGuard`（异常归一化、熔断、close 超时）、`FailoverChain` 多实现故障转移 |
 | `camwatch/reload.py` / `overrides.py` | 契约 1.5：组件热重载 `reload_components`（原子校验替换、重建 worker、关闭旧实例）与按摄像头覆盖 `Camera.component_overrides` 校验 |
 | `camwatch/vision/` | 检测器、姿态、人脸、ROI、VLM 客户端、全局队列、跨帧身份跟踪 |
@@ -204,14 +206,16 @@ flowchart LR
 | `tests/` | pytest 用例（60 个测试文件，全部使用 stub/临时目录） |
 | `docs/` | 本文 + 专题文档（使用说明、部署、MediaMTX、P1、跟踪、容量、评估等） |
 
-### 4.1 数据库表（schema v3）
+### 4.1 数据库表（schema v4）
 
-`spaces`、`cameras`、`rules`、`incidents`、`cooldowns`、`dashboard`、`annotations`、`miss_reports`（`sqlite_sequence` 为自增锚点表）。`incidents` 含派生数值列与索引（`ts_epoch`、`space_id`、`annotation_label`、`review_status`、`is_candidate`），迁移由 `PRAGMA user_version` 幂等执行。
+`spaces`、`cameras`、`rules`、`incidents`、`cooldowns`、`dashboard`、`annotations`、`miss_reports`、`pets`、`pet_states`、`pet_events`（`sqlite_sequence` 为自增锚点表）。`incidents` 含派生数值列与索引（`ts_epoch`、`space_id`、`annotation_label`、`review_status`、`is_candidate`）；`pets` 含 `space_id`/`species`/`updated_at`，`pet_states` 含 `space_id`/`state`/`last_seen_epoch`，`pet_events` 含 `pet_id`/`space_id`/`event_type`/`ts`/`ts_epoch` 与索引（`pet_id, ts_epoch DESC`、`space_id, ts_epoch DESC`）；`delete_pet` 级联清理其状态与事件。迁移由 `PRAGMA user_version` 幂等执行（v1→v4；v4 新表 `CREATE TABLE IF NOT EXISTS` 后刷新版本号）。
 
-### 4.2 管理界面（8 个页面）
+> `PetRepository` 是**可选仓储能力协议**（`@runtime_checkable` Protocol，11 个方法），刻意不并入 `Storage` 必选协议：现有/第三方 `Storage` 实现无需新增宠物方法即可通过 `validate_storage`；服务启动时按方法存在性探测仓储能力，缺失时宠物状态机降级（`available=False`），其余功能不受影响。
 
-运行状态、综合监控看板、空间管理、摄像头、事件规则、事件记录、评估与漏报、家人库。
-界面右上角显示时区、真实/演示模式、全局 VLM 队列标签（等待/容量 · 在途/上限）与刷新按钮；支持响应式与弹窗可访问性。
+### 4.2 管理界面（9 个页面）
+
+运行状态、综合监控看板、空间管理、摄像头、事件规则、事件记录、评估与漏报、家人库、宠物。
+界面右上角显示时区、真实/演示模式、全局 VLM 队列标签（等待/容量 · 在途/上限）与刷新按钮；支持响应式与弹窗可访问性。宠物页按空间筛选展示各宠物档案的当前状态（unknown/home/lost）、最后见到的摄像头与已过时长、生效阈值，可新增/删除档案、重置状态、立即评估，并查看最近 `pet_lost`/`pet_returned` 事件。
 
 ---
 
@@ -366,11 +370,20 @@ def on_incident(incident: IncidentView) -> None: ...
 
 装配期（`api/bootstrap.py::assemble_notify`）由 `events.discover_event_subscribers` 加载并校验：导入失败、入口非可调用、名称非法、不在 `CAMWATCH_PLUGIN_ALLOWLIST` 白名单或契约不兼容的订阅被跳过并记入 `/api/health` 的 `plugins.event_errors`（键为 `<event>.<name>`）；已订阅的 `{event, name, label, priority, contract}` 在 `plugins.event_subscribers` 可见；`camwatch --check` 输出「事件订阅（camwatch.events）」段落（不实际订阅、不执行 handler）。处理器抛异常由总线逐个隔离，不影响落库、其它订阅者与通知；默认同步派发在落库链路上执行（`CAMWATCH_EVENT_BUS_MODE=sync`），可切 `queue` 有界队列异步派发（`CAMWATCH_EVENT_BUS_MAX_QUEUE=256`、`CAMWATCH_EVENT_HANDLER_WARN_S=1.0`），`/api/health` 的 `event_bus` 暴露模式、队列深度、丢弃与处理器统计。演示模式下同样加载。开发指南见 [PLUGIN_DEVELOPMENT.md §6](PLUGIN_DEVELOPMENT.md)；官方示例 `incident.demo` 与验收用例 `tests/test_event_subscribers.py`。
 
+#### 宠物跨摄像头状态机与 re-ID 扩展点（M4）
+
+- **归组与观测**：按「空间 + 物种」归组（同一空间任一路摄像头看到即刷新 `last_seen`）。观测来自两处：① EventBus `incident` 订阅（`PET_OBSERVER_PRIORITY = 50`，在宿主通知策略 100 之后、第三方默认 0 之前；`pet_appear` 等宠物规则由 worker 在 `evidence.gates.hit_classes` 写入 YOLO 命中类，物种判定顺序为 evidence 显式 `species/pet_species` → `hit_classes ∩ 空间档案物种` → 规则 `trigger_classes`，`pet_appear` 兜底取 `cat/dog` 交集唯一项）；② `POST /api/pets/observe` 手动/外部观测。`*_recovered` / `*_candidate` 事件不参与观测，迟到旧观测不回退状态。
+- **状态机**：`unknown → home`（首次看到，不派发事件）→ `lost`（空间内超过阈值无观测：宠物档案 `lost_after_s` 优先，否则全局 `CAMWATCH_PET_LOST_AFTER_S`，派发 `pet_lost`）→ `home`（再次看到，派发 `pet_returned`）。每次转换写 `pet_events` 并经 `EventBus.emit(event_name, payload)` 派发（载荷字段：`event`、`event_id`、`pet_id`、`pet_name`、`species`、`space_id`、`state`、`camera_id`、`last_seen_ts`、`last_seen_camera_id`、`lost_since_ts`、`lost_after_s`、`ts`），第三方可按 `<event>.<name>` 订阅 `pet_lost.*` / `pet_returned.*`；停用档案不更新不判丢。
+- **可选仓储边界**：`PetPresenceService` 启动时探测 `PetRepository`（11 个方法：`list_pets` / `get_pet` / `save_pet` / `delete_pet` / `list_pet_states` / `get_pet_state` / `save_pet_state` / `delete_pet_state` / `add_pet_event` / `list_pet_events` / `delete_pet_events`）。后端未实现时 `available=False`、`repository_error` 记录原因、查询返回空、写操作抛 `RuntimeError`、`/api/pets*` 返回 503、`/api/health` 的 `pets.available=false`；内置 SQLite `Database` 已实现（`storage/sqlite/pets.py`）。测试可整体包装 `Database` 屏蔽这些方法验证降级。
+- **re-ID 插件**：`CAMWATCH_PET_REID_IMPL=<name>` 从 entry_points 组 `camwatch.pet_reid` 加载入口名 `<name>`（入口值为带 `resolve(observation) -> str | None` 的对象、同签名函数或零参类；`camwatch_contract` 与 `registry.check_contract` 同口径，白名单项写 `pet_reid.<name>` / `pet_reid.*` / `*`）。解析出的 identity 与档案 `reid_key` 匹配时只更新对应个体档案，空值或异常回退物种级；未配置/加载失败/不兼容/非可调用时回退内置 `SpeciesOnlyResolver` 并记录原因，`/api/health` 的 `pets.resolver`（`name` / `builtin` / `contract` / `module` / `error`）可见。公开类型 `PetObservationView` / `PetIdentityResolver` 定义于 `camwatch.contracts`，`camwatch.plugins` re-export。开发指南见 [PLUGIN_DEVELOPMENT.md §6.1](PLUGIN_DEVELOPMENT.md)。
+- **生命周期与开关**：`build_state` 构造 `PetPresenceService(s, db, event_bus)` 并 `start()`；`AppState.shutdown()` 先 `pets.close()`（停线程 + 取消订阅，幂等）再关闭事件总线与数据库。`CAMWATCH_PET_MONITOR_ENABLED=0` 时不订阅事件总线、不起后台线程，但手动 `observe` / `evaluate` 与 API 仍可用。
+- **REST 接口**：`GET/POST /api/pets`、`PUT/DELETE /api/pets/{pet_id}`、`POST /api/pets/{pet_id}/reset`、`GET /api/pets/status`、`GET /api/pets/events`、`POST /api/pets/observe`、`POST /api/pets/evaluate`；保存/更新时校验空间存在、同空间+物种+`reid_key` 唯一、空间下仍有宠物档案时禁止删除空间；更新空间/物种/`reid_key` 会重置该宠物状态（保留事件）。验收用例 `tests/test_pets.py`（13 例）。
+
 #### 存储后端选择与注入（D1）
 
 - 生产路径：`api/bootstrap.py::build_state` 经 `storage.factory.build_storage(settings)` 按 `CAMWATCH_STORAGE_BACKEND` 选择后端（当前内置仅 `sqlite`；未知值在启动与 `camwatch --check` 显式报 `StorageConfigError`，不静默降级），构造后经 `validate_storage` 校验 `Storage` 协议（58 个公开方法的成员存在性与宽松签名绑定）。
 - 注入路径（测试/嵌入）：`build_state(settings, db=...)` / `create_app(settings, db=...)` 直接传入 `Storage` 实现，同样经 `validate_storage` 校验；所有权移交 `AppState` 并在 `shutdown()` 关闭。
-- `camwatch --check` 输出存储段落（`[可用] 存储后端 sqlite (schema v3)`，schema 版本不匹配报错并返回退出码 1）。验收见 `tests/test_storage_injection.py`。
+- `camwatch --check` 输出存储段落（`[可用] 存储后端 sqlite (schema v4)`，schema 版本不匹配报错并返回退出码 1）。验收见 `tests/test_storage_injection.py`。
 
 #### REST 路由扩展（自动发现）
 
@@ -617,6 +630,8 @@ ffprobe -v error -rtsp_transport tcp \
 | `CAMWATCH_PLUGIN_ALLOWLIST` | 空（不过滤） | 1.5 插件白名单：逗号分隔 entry point 入口名或前缀（如 `detector.acme,incident.demo,notifier.*`），`*` 全放行；同时过滤 `camwatch.components` 与 `camwatch.events` |
 | `CAMWATCH_COMPONENT_GUARD_THRESHOLD` / `COOLDOWN_S` / `CLOSE_TIMEOUT_S` | `3` / `30` / `2` | 1.5 组件守卫：连续失败熔断阈值、冷却秒数、`close()` 超时保护秒数 |
 | `CAMWATCH_EVENT_BUS_MODE` / `MAX_QUEUE` / `HANDLER_WARN_S` | `sync` / `256` / `1.0` | 1.5 事件总线派发模式（`sync` 同步 / `queue` 有界队列异步、满时丢最旧）、队列上限与慢处理器告警阈值 |
+| `CAMWATCH_PET_MONITOR_ENABLED` / `PET_LOST_AFTER_S` / `PET_EVAL_INTERVAL_S` | `1` / `1800` / `30` | M4 宠物丢失状态机：总开关、默认丢失阈值秒数（0~604800，档案 `lost_after_s` 可覆盖）、后台评估周期秒数（0.05~3600） |
+| `CAMWATCH_PET_REID_IMPL` | 空 | M4 宠物个体 re-ID 解析器入口名（`camwatch.pet_reid` entry_points，如 `acme`；留空=内置物种级 `SpeciesOnlyResolver`） |
 | `CAMWATCH_HEALTH_SUSTAIN_S` / `DISK_WARN` / `DISK_CRITICAL` | `60` / `0.8` / `0.95` | 健康告警阈值 |
 | `CAMWATCH_ONVIF_NETWORK` / `PORTS` / `TIMEOUT` / `CONCURRENCY` / `MAX_HOSTS` | 本机网段 `/24` / `80` / `1.5` / `32` / `4096` | ONVIF 发现 |
 | `CAMWATCH_LOG_LEVEL` / `LOG_FILE` | `INFO` / `data/camwatch.log` | 日志级别与文件（留空关闭文件日志） |
@@ -630,7 +645,7 @@ ffprobe -v error -rtsp_transport tcp \
 
 - 数据库启用 WAL；服务运行中备份请用 SQLite 在线备份（例如 `sqlite3 data/camwatch.db ".backup backup.db"` 或 `scripts/sync_rules.py` 同款 `sqlite3.Connection.backup`），不要仅复制单个主文件而忽略 `-wal/-shm`。
 - 需要一并备份：`data/camwatch.db`、`data/evidence/`、`data/clips/`、`data/known_faces/`、`.env`。模型权重可按需重下。
-- 恢复：停服务 → 替换数据目录/数据库 → 启动；启动时会按 `PRAGMA user_version` 自动迁移到 schema v3。
+- 恢复：停服务 → 替换数据目录/数据库 → 启动；启动时会按 `PRAGMA user_version` 自动迁移到 schema v4。
 
 ### 11.2 升级
 
@@ -692,10 +707,10 @@ WantedBy=multi-user.target
 
 ### 13.1 当前未完成/限制（与代码一致）
 
-- 宠物丢失跨摄像头状态机未实现；当前只有 `pet_appear` 出现检测。
+- 宠物丢失状态机已实现（按「空间+物种」归组、跨摄像头 last_seen 超时判定丢失并派发 `pet_lost` / `pet_returned`）；个体级 re-ID 仅提供 `camwatch.pet_reid` 插件扩展点，内置 `SpeciesOnlyResolver` 为物种级归组，不带预训练宠物 ReID 模型。
 - 窗户/漏水仅为 schedule + VLM + 静帧门控，没有空间级 ROI、独立状态持久化服务、水浸传感器/MQTT 输入融合。
 - 无内置 7×24 连续录像；无邮件/推送/HA 原生通知（MQTT 可外接）；健康告警只有接口无页面/主动推送。
-- 扩展点为**安装期发现**（`entry_points`）+ 装配期校验 + 1.5 组件热重载：安装/卸载插件或事件订阅者后仍需重启进程（热重载只切换已安装实现，不重新加载已导入的第三方包代码）；`CAMWATCH_*_IMPL` 改动在 `detector` / `vlm` / `pose` / `face` / `face_gate` / `notify_policy` / `notifier` 上可经 `POST /api/admin/components/reload` 热生效，`stream` / `tracker` / `clip_encoder` 用 `Camera.component_overrides` 按路生效或重启；事件总线为进程内派发（`EventBus` 支持 sync/queue，不持久化不跨进程，跨进程仍用 MQTT 等组件）；组件支持多实现（`detector`/`vlm` failover、`notifier` fan-out）与按摄像头覆盖，其余仍单实现；存储后端注入点已具备但内置仅 SQLite。
+- 扩展点为**安装期发现**（`entry_points`）+ 装配期校验 + 1.5 组件热重载：安装/卸载插件或事件订阅者后仍需重启进程（热重载只切换已安装实现，不重新加载已导入的第三方包代码）；`CAMWATCH_*_IMPL` 改动在 `detector` / `vlm` / `pose` / `face` / `face_gate` / `notify_policy` / `notifier` 上可经 `POST /api/admin/components/reload` 热生效，`stream` / `tracker` / `clip_encoder` 用 `Camera.component_overrides` 按路生效或重启；事件总线为进程内派发（`EventBus` 支持 sync/queue，不持久化不跨进程，跨进程仍用 MQTT 等组件）；组件支持多实现（`detector`/`vlm` failover、`notifier` fan-out）与按摄像头覆盖，其余仍单实现；宠物 re-ID 解析器 `CAMWATCH_PET_REID_IMPL` 在启动装配时加载，修改需重启生效；存储后端注入点已具备但内置仅 SQLite。
 - 无多角色/HTTPS/凭据加密/活体检测；登录鉴权为单管理员（admin），可配服务级 Bearer 令牌。
 - 真实摄像头与真实 VLM 场景的误报率/漏报率/端到端延迟尚未由仓库内测试证明；本地测试全部使用 stub 与合成流，`test_mqtt_notify.py` 的 live broker 用例默认跳过。
 
@@ -709,7 +724,7 @@ cd app
 bash scripts/check_js.sh   # 前端 ES module 语法校验（需要 node；vendor 跳过）
 .venv/bin/python -m pytest -q
 .venv/bin/python -m pytest -q --cov --cov-report=term-missing   # 覆盖率（CI 门禁 --cov-fail-under=89）
-# 当前基线（2026-12-24）：542 collected, 542 passed, 1 skipped（MQTT live 用例；示例插件已真装）
+# 当前基线（2026-12-24）：556 collected, 555 passed, 1 skipped（MQTT live 用例；示例插件已真装）
 ```
 
 真实模式链路验收顺序：流可达（测试流/ffprobe）→ 采样帧增长 → YOLO 命中增长 → 触发加密采样 → VLM 调用与事件落库 → 证据图/片段/标注/通知符合配置 → 健康接口无持续告警。准确率建议用「评估与漏报」页记录人工确认与漏报区间后按分层指标实测，不达标不建议作为唯一安全报警器。
@@ -717,7 +732,7 @@ bash scripts/check_js.sh   # 前端 ES module 语法校验（需要 node；vendo
 ### 13.3 覆盖率基线与门禁
 
 - 配置：`pyproject.toml` 的 `[tool.coverage.run]`（`source=["camwatch"]`、`branch=true`，`omit` 排除 `camwatch/web/*` 与 `__main__.py`）；本地默认 `pytest` 不加载覆盖率，只有显式 `--cov` 或 CI 才统计。
-- 测量方式（2026-12-24 基线）：`cd app && .venv/bin/python -m pytest -q --cov --cov-report=term-missing`，结果 **总覆盖率 90.0%**（10650 语句；多次全量运行间存在约 0.5–0.8 个百分点的分支覆盖抖动，源于后台线程路径的时序差异，明细见 `term-missing`）；契约 1.5 新增模块 `guards.py` / `failover.py` / `validation.py` / `reload.py` / `overrides.py` 均已纳入统计（`tests/test_validation_guard.py`、`tests/test_reload_failover.py` 覆盖）。
+- 测量方式（2026-12-24 基线）：`cd app && .venv/bin/python -m pytest -q --cov --cov-report=term-missing`，结果 **总覆盖率 90.4%**（11383 语句；多次全量运行间存在约 0.5–0.8 个百分点的分支覆盖抖动，源于后台线程路径的时序差异，明细见 `term-missing`）；契约 1.5 新增模块 `guards.py` / `failover.py` / `validation.py` / `reload.py` / `overrides.py` 与 M4 新增模块 `pets.py`（95.4%）/ `api/routes/pets.py`（96.5%）/ `storage/sqlite/pets.py` / `config_parts/_pets.py` 均已纳入统计（`tests/test_validation_guard.py`、`tests/test_reload_failover.py`、`tests/test_pets.py` 覆盖）。
 - CI 门禁：仅在 Ubuntu + 3.12 主环境（`test` 矩阵中的一个组合）运行 `--cov --cov-report=term-missing --cov-fail-under=89`（阈值比基线低约 1.0 个百分点作缓冲，只拦回退，不强制新代码追高）；3.11 与 macOS 任务只跑功能用例。依赖 `pytest-cov==7.1.0` / `coverage==7.18.0` 已锁定在 `requirements-dev.lock` 与 `pyproject.toml` dev extras，不进入运行时依赖。
 - 低覆盖模块清单（2026-12-24 P2 补测后快照，< 85%；仅供后续补测排序）：`recording/manager.py` 71.2%、`pipeline/worker_parts/_schedule.py` 74.4%、`pipeline/worker_parts/_evidence.py` 78.2%、`streaming/source.py` 80.5%、`vision/identity.py` 81.3%、`streaming/shared.py` 82.2%、`vision/vlm/contract.py` 82.6%、`api/state.py` 84.1%、`pipeline/supervisor.py` 84.1%、`config_parts/_env.py` 84.6%。此前 < 70% 的模块已通过 P2 新增的 pytest 单元测试覆盖（encoder/skimage_compat/detector/routes.rules/cli/pose/roi/discovery/recognizer/notify/routes.cameras/routes.system/routes.spaces 等），剩余缺口集中在长流程状态机（录像分段/调度规则/证据组装/流共享）与真实模式重依赖分支。
 - 函数长度守卫：`tests/test_function_length_guard.py` 用 AST 检查 `camwatch/` 生产代码全部函数/方法 ≤120 行（无白名单）；D4.3 已以行为保持重构拆分 `recognize` / `ThreeBandPolicy.decide` / `_step_rule` / `VlmClient.analyze` / `_finish_vlm` / `CameraWorker.__init__` / `build_state` / `create_app` 与 `RecordingManager._run`（拆后最大 117 行）。

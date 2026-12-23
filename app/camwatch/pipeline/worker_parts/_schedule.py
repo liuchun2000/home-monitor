@@ -538,6 +538,11 @@ class ScheduleMixin(WorkerBase):
         )
         if hits:
             rt.yolo_hits += 1
+            # M4：记录命中的关联物类名（写入 evidence.gates.hit_classes），供宠物状态机
+            # 按物种归组（cat/dog）与后续排障回看“到底是哪类目标触发的”。
+            rt.gate_notes["hit_classes"] = sorted({
+                str(getattr(d, "class_name", "") or "") for d in hits
+            } - {""})
             with self._status_lock:
                 self._status.yolo_hits += 1
 

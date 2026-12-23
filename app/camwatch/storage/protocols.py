@@ -19,12 +19,22 @@ from __future__ import annotations
 from typing import Any, Iterator, Protocol, runtime_checkable
 
 from ..auth import SessionRecord, UserRecord
-from ..models import AnnotationEvent, Camera, EventRule, Incident, MissReport, Space
+from ..models import (
+    AnnotationEvent,
+    Camera,
+    EventRule,
+    Incident,
+    MissReport,
+    PetEvent,
+    PetProfile,
+    PetState,
+    Space,
+)
 
 __all__ = [
     "SpaceRepository", "CameraRepository", "DashboardRepository", "RuleRepository",
     "IncidentRepository", "EvaluationRepository", "UserRepository", "SessionRepository",
-    "CooldownRepository", "Storage",
+    "CooldownRepository", "PetRepository", "Storage",
 ]
 
 
@@ -177,6 +187,34 @@ class CooldownRepository(Protocol):
     def set_cooldown(self, camera_id: str, rule_id: str, until_wall: float) -> None: ...
     def delete_cooldown(self, camera_id: str, rule_id: str) -> None: ...
     def delete_camera_cooldowns(self, camera_id: str) -> None: ...
+
+
+@runtime_checkable
+class PetRepository(Protocol):
+    """可选仓储能力（M4 宠物丢失跨摄像头状态机）：宠物档案、存在状态与状态事件。
+
+    刻意**不并入** ``Storage`` 必选协议：第三方存储实现不提供宠物状态机时，
+    宿主照常启动，宠物服务降级为 ``available=False``（``/api/pets`` 返回 503，
+    ``/api/health`` 的 ``pets.available=false``）。内置 SQLite 实现提供全部方法。
+    """
+
+    def list_pets(self, space_id: str | None = None) -> list[PetProfile]: ...
+    def get_pet(self, pet_id: str) -> PetProfile | None: ...
+    def save_pet(self, pet: PetProfile) -> PetProfile: ...
+    def delete_pet(self, pet_id: str) -> bool: ...
+    def list_pet_states(self, space_id: str | None = None) -> list[PetState]: ...
+    def get_pet_state(self, pet_id: str) -> PetState | None: ...
+    def save_pet_state(self, state: PetState) -> PetState: ...
+    def delete_pet_state(self, pet_id: str) -> None: ...
+    def add_pet_event(self, event: PetEvent) -> PetEvent: ...
+    def list_pet_events(
+        self,
+        *,
+        pet_id: str | None = None,
+        space_id: str | None = None,
+        limit: int = 100,
+    ) -> list[PetEvent]: ...
+    def delete_pet_events(self, pet_id: str) -> int: ...
 
 
 @runtime_checkable

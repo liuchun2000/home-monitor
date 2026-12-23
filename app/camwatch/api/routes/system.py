@@ -111,6 +111,8 @@ def _health_payload(st: AppState) -> dict[str, Any]:
         # D 组：片段存储用量 + 录制运行态（供运维与健康告警查看）
         "storage": st.recorder.storage_status() if st.recorder is not None else None,
         "recording": st.recorder.stats() if st.recorder is not None else None,
+        # M4：宠物丢失跨摄像头状态机（可用性/解析器/订阅与后台线程/事件计数）
+        "pets": st.pets.stats() if st.pets is not None else {"available": False},
     }
 
 
