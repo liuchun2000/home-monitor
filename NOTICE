@@ -1,0 +1,95 @@
+NOTICE — camwatch 第三方组件与许可声明
+=====================================
+
+本项目（camwatch）的主许可为 GNU Affero General Public License v3.0
+（AGPL-3.0-only），全文见同目录 LICENSE 文件。
+
+Copyright (c) 2026 camwatch contributors.
+
+本文件依 AGPL-3.0 及所涉第三方许可的要求，列出随项目分发或运行依赖的关键
+第三方组件、版权归属与许可条款。
+
+
+1. Ultralytics（AGPL-3.0）—— 强传染性上游依赖
+------------------------------------------------
+组件：ultralytics 8.3.70（YOLO 检测 / 姿态估计，以及其内置的 ByteTrack 跟踪）
+来源：https://github.com/ultralytics/ultralytics
+许可：GNU Affero General Public License v3.0（AGPL-3.0，全文见 LICENSE）
+
+Ultralytics 的许可条款要求：使用其代码、模型、架构或基于其训练所得模型的项目，
+须以 AGPL-3.0 开放相应源码，或向 Ultralytics 购买 Enterprise License。
+本项目因此整体采用 AGPL-3.0，不得改用 MIT / Apache-2.0 等宽松许可，除非先完整
+替换检测、姿态与跟踪链路。
+
+
+2. hls.js（Apache-2.0）—— 随包分发的第三方前端库
+------------------------------------------------
+路径：camwatch/web/vendor/hls.min.js
+来源：https://github.com/video-dev/hls.js
+许可：Apache License, Version 2.0（https://www.apache.org/licenses/LICENSE-2.0）
+
+以下为 hls.js 上游版权与许可声明（压缩文件已去除注释，但许可条款不变）：
+
+Copyright (c) 2017 Dailymotion (http://www.dailymotion.com)
+Licensed under the Apache License, Version 2.0 (the "License"); you may not use
+this file except in compliance with the License. You may obtain a copy of the
+License at http://www.apache.org/licenses/LICENSE-2.0
+Unless required by applicable law or agreed to in writing, software distributed
+under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+CONDITIONS OF ANY KIND, either express or implied. See the License for the
+specific language governing permissions and limitations under the License.
+
+src/remux/mp4-generator.js and src/demux/exp-golomb.ts implementation in this
+project are derived from the HLS library for video.js
+(https://github.com/videojs/videojs-contrib-hls). That work is also covered by
+the Apache 2 License, following copyright:
+Copyright (c) 2013-2015 Brightcove
+
+
+3. 模型权重与商业使用限制（重要）
+--------------------------------
+仓库不携带任何模型权重（*.pt / *.onnx 已被 .gitignore 忽略），权重在运行时下载：
+
+- YOLO 权重（yolov8n.pt / yolov8n-pose.pt）：由 Ultralytics 自动下载，其使用
+  受 Ultralytics AGPL-3.0 或 Enterprise License 约束。
+- InsightFace 预训练模型（buffalo_l）：insightface 代码为 MIT，但官方预训练模型
+  仅限非商业学术研究使用；任何商业软件 / 硬件 / SaaS / 企业生产部署须向
+  InsightFace AI 单独获取模型授权，或替换为自有合法授权的 ONNX 模型 / 关闭人脸
+  比对功能。项目采用 AGPL-3.0 并不改变该模型自身的授权限制。
+
+
+4. 可选依赖的许可选择
+--------------------
+- paho-mqtt 2.1.0（MQTT 告警发布，可选 notify 依赖）
+  来源：https://github.com/eclipse/paho.mqtt.python
+  上游为双许可 EPL-2.0 OR BSD-3-Clause（Eclipse Distribution License 1.0）；
+  本项目选择 BSD-3-Clause（EDL-1.0）分支。
+
+- lapx 0.13.1（ByteTrack 线性分配，vision 依赖）：MIT
+- insightface 0.7.3（face 依赖）：代码 MIT；模型限制见第 3 节
+- onnxruntime 1.20.1（face 依赖）：MIT
+
+
+5. 其余运行与开发依赖（宽松许可，按锁定版本）
+--------------------------------------------
+组件                     版本         许可
+fastapi                  0.115.6      MIT
+uvicorn[standard]        0.34.0       BSD-3-Clause
+pydantic                 2.10.4       MIT
+tzdata                   2024.2       Apache-2.0
+opencv-python-headless   4.10.0.84    Apache-2.0
+numpy                    1.26.4       BSD-3-Clause
+httpx                    0.28.1       BSD-3-Clause
+pillow                   13.0.0       MIT-CMU
+pillow-heif              1.9.0        BSD-3-Clause
+pytest                   9.2.0        MIT
+
+版本以 app/pyproject.toml、app/requirements.txt 与 app/requirements-dev.txt 为准；
+依赖的传递许可由各自上游许可证文件规定。
+
+
+6. 再分发与网络服务义务
+----------------------
+按 AGPL-3.0 第 5 节，再分发本项目（含修改版）时须保留 LICENSE 与本 NOTICE，并
+附带对应源码。按第 13 节，若通过计算机网络向用户提供交互服务，须向这些用户
+提供相应源码的访问方式。

@@ -139,5 +139,6 @@ cd app
 - [docs/MEDIAMTX_GUIDE.md](docs/MEDIAMTX_GUIDE.md) — MediaMTX 推流/拉流/认证/录像指南
 - [docs/USAGE.md](docs/USAGE.md) — 本机操作速查：启停脚本、本地视频推流、emqx 告警订阅
 - [deploy/README.md](deploy/README.md) — Docker Compose 部署速查
+- 许可证与第三方声明：[../LICENSE](../LICENSE)（AGPL-3.0-only）、[../NOTICE](../NOTICE)（含 Ultralytics / hls.js / insightface 模型限制）
 
 > 旧版真实模式部署步骤见 `docs/REAL_MODE_SETUP.md`；与代码冲突时以 `docs/OVERVIEW_AND_DEPLOY.md` 和代码为准。
