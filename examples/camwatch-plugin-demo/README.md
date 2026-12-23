@@ -4,7 +4,9 @@ camwatch 官方示例插件包，用最小代码演示：
 
 - 通过 `[project.entry-points."camwatch.components"]` 被宿主自动发现；
 - 在工厂函数与组件类上声明 `camwatch_contract = "1.1"`（P0-2 运行时协商）；
-- 实现三个扩展点：`detector.demo`、`notifier.demo`、`face_gate.demo`；
+- 实现三个组件扩展点：`detector.demo`、`notifier.demo`、`face_gate.demo`；
+- 通过 `camwatch.routes` 注册 REST 路由与前端面板：`routes.demo`（`/api/plugins/demo/*` + 导航项「示例面板」）；
+- 使用宿主插件配置命名空间 `CAMWATCH_PLUGIN_DEMO_<KEY>`；
 - 可选实现 `close()`，由 `AppState.shutdown()` 统一释放。
 
 ## 四步跑通
@@ -27,8 +29,13 @@ CAMWATCH_NOTIFIER_IMPL=demo CAMWATCH_PLUGIN_DEMO_OUT=/tmp/events.jsonl camwatch 
 | `detector.demo` | `FrameDeltaDetector` | numpy 帧差，相邻帧变化超过阈值报一个 `person`（首帧建基线） | `CAMWATCH_PLUGIN_DEMO_THRESHOLD`（默认 0.02） |
 | `notifier.demo` | `JsonlNotifier` | 把 `Incident` 追加写为 JSONL 行 | `CAMWATCH_PLUGIN_DEMO_OUT`（留空则空操作） |
 | `face_gate.demo` | `PassThroughGate` | 固定返回 `FaceGateDecision(KNOWN, passed=True)` | 无 |
+| `routes.demo` | `camwatch_plugin_demo.routes` | 提供 `GET /api/plugins/demo/ping` 与 `/ui.js`，并声明 `UI` 让前端导航出现「示例面板」 | 无 |
 
 插件自有配置统一走宿主提供的命名空间 `CAMWATCH_PLUGIN_<插件名>_<键名>`：示例里 `build_notifier` 用 `settings.plugin("demo").get("out")`（等价于 `camwatch.plugins.plugin_config("demo").get("out")`），每次读取实时查环境变量，无需重启即可被新建组件感知；宿主不解析这些键，也不会在接口里暴露其值。
+
+## 路由与前端面板
+
+`camwatch.routes` 的入口值指向**模块**（不是对象）：模块暴露 `router: APIRouter`、可选 `camwatch_contract` 与可选 `UI = {"label": ..., "hint": ...}`。宿主会把 router 统一挂到 `/api/plugins/demo` 前缀下（插件内部只写相对路径），并自动套用登录鉴权与 CSRF 保护。声明 `UI` 后，前端启动时拉取 `/api/plugins`，在左侧导航追加「示例面板」，切过去时动态 `import('/api/plugins/demo/ui.js')` 并调用其 `mount(ctx)`。写一个带页面和接口的插件不需要改主仓任何代码，详见宿主 `docs/PLUGIN_DEVELOPMENT.md` §5。
 
 ## 可选扩展点：FaceLibrary
 

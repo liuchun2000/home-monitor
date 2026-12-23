@@ -23,6 +23,7 @@ from .. import __version__
 from ..config import Settings
 from ..logrotate import SizeTotalRotatingFileHandler
 from .deps import get_state, set_state
+from .plugin_routes import discover_plugin_routes
 from .routes import router as api_router
 
 logger = logging.getLogger(__name__)
@@ -114,6 +115,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(title="camwatch", version=__version__, lifespan=lifespan)
     app.include_router(api_router)
+    # P1-3：第三方插件 REST 路由（camwatch.routes entry_points），统一挂到 /api/plugins/<name>
+    app.include_router(discover_plugin_routes())
 
     # 登录鉴权（方案 A）：浏览器 Session Cookie + 服务令牌 Bearer 双通道。
     # 保护全部 /api（白名单：/api/health、/api/auth/login|me|logout）与 API 文档；

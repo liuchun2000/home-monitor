@@ -22,6 +22,34 @@ export const TITLES = {
   faces: ['家人库', '人脸比对是陌生人判定的确定性依据，VLM 只做辅助描述']
 };
 
+const PLUGIN_LOADERS = {};
+
+/* 第三方插件面板：注册导航按钮 + 视图 section + 加载回调（由 modules/plugins.js 调用）。
+   视图名为 plugin:<name>；切换沿用 setView/loadView 的既有显隐逻辑。 */
+export function registerPluginView(name, label, hint, loader) {
+  const view = 'plugin:' + name;
+  TITLES[view] = [label, hint || ''];
+  PLUGIN_LOADERS[name] = loader;
+  const nav = document.getElementById('nav');
+  if (nav && !nav.querySelector(`button[data-view="${view}"]`)) {
+    const btn = document.createElement('button');
+    btn.dataset.view = view;
+    btn.textContent = label;
+    btn.addEventListener('click', () => setView(view));
+    nav.appendChild(btn);
+  }
+  const main = document.querySelector('main');
+  if (main && !document.getElementById('view-plugin-' + name)) {
+    const sec = document.createElement('section');
+    sec.id = 'view-plugin-' + name;
+    sec.hidden = true;
+    const panel = document.createElement('div');
+    panel.className = 'plugin-panel';
+    sec.appendChild(panel);
+    main.appendChild(sec);
+  }
+}
+
 export function setView(view) {
   if (!TITLES[view]) return;
   document.querySelectorAll('#nav button').forEach(b => b.classList.toggle('on', b.dataset.view === view));
@@ -62,4 +90,9 @@ export function loadView() {
   if (S.view === 'rules') loadRules();
   if (S.view === 'spaces') loadSpaces();
   if (S.view === 'faces') loadFaces();
+  if (S.view.startsWith('plugin:')) {
+    const name = S.view.slice('plugin:'.length);
+    const loader = PLUGIN_LOADERS[name];
+    if (loader) loader(name);
+  }
 }

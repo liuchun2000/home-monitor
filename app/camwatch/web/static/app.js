@@ -19,6 +19,7 @@ import * as rules from './modules/rules.js';
 import * as incidents from './modules/incidents.js';
 import * as faces from './modules/faces.js';
 import * as evaluation from './modules/evaluation.js';
+import * as plugins from './modules/plugins.js';
 
 const { S, $, api, toast } = core;
 const { queueTagHtml } = status;
@@ -27,7 +28,7 @@ const { loadRuleDefaults } = rules;
 const { loadView } = routing;
 
 /* 暴露给 HTML 内联事件处理器 / 动态渲染的 onclick 字符串（拆分前为全局函数）。 */
-const MODULES = { core, auth, media, dashboard, routing, status, spaces, cameras, onvif, rules, incidents, faces, evaluation };
+const MODULES = { core, auth, media, dashboard, routing, status, spaces, cameras, onvif, rules, incidents, faces, evaluation, plugins };
 for (const mod of Object.values(MODULES)) {
   for (const [name, value] of Object.entries(mod)) {
     if (typeof value === 'function') window[name] = value;
@@ -91,6 +92,7 @@ async function reloadAll() {
       api('/api/spaces'), api('/api/cameras'), api('/api/rules'), loadRuleDefaults(),
     ]);
     fillSpaceSelect();
+    await plugins.bootPlugins();
     loadView();
   } catch (e) {
     /* 401/403 已由 core.js 统一回调切到登录或改密界面；此处不再抛出未处理拒绝 */

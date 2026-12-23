@@ -29,11 +29,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 
 # --------------------------------------------------------------------------- 路由清单快照
-# 57 个端点的 (method, /api/path)。拆分前后必须完全一致；新增/删改会让它失败，
+# 58 个端点的 (method, /api/path)。拆分前后必须完全一致；新增/删改会让它失败，
 # 需人工确认后更新基线——这正是契约的意义。
 EXPECTED_ROUTES: set[tuple[str, str]] = {
     ("GET", "/api/health"),
     ("GET", "/api/health/alerts"),
+    ("GET", "/api/plugins"),
     ("GET", "/api/spaces"),
     ("POST", "/api/spaces"),
     ("PUT", "/api/spaces/{space_id}"),
@@ -107,13 +108,13 @@ def _route_snapshot() -> set[tuple[str, str]]:
 
 
 def test_contract_route_registry() -> None:
-    """路由清单：57 个端点的 (method, path) 完整且不变。"""
+    """路由清单：58 个端点的 (method, path) 完整且不变。"""
     snap = _route_snapshot()
     missing = EXPECTED_ROUTES - snap
     extra = snap - EXPECTED_ROUTES
     assert not missing, f"拆分/改动中丢失的路由: {sorted(missing)}"
     assert not extra, f"出现未登记的新路由（确认后更新基线）: {sorted(extra)}"
-    assert len(snap) == 57, f"端点总数应为 57，实际 {len(snap)}"
+    assert len(snap) == 58, f"端点总数应为 58，实际 {len(snap)}"
 
 
 # --------------------------------------------------------------------------- 响应结构快照

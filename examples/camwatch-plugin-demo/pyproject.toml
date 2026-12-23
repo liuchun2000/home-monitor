@@ -17,5 +17,8 @@ dependencies = []
 "notifier.demo" = "camwatch_plugin_demo:build_notifier"
 "face_gate.demo" = "camwatch_plugin_demo:build_face_gate"
 
+[project.entry-points."camwatch.routes"]
+"routes.demo" = "camwatch_plugin_demo.routes"
+
 [tool.setuptools.packages.find]
 where = ["src"]

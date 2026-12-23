@@ -18,6 +18,7 @@ from ...rule_specs import (
 )
 from ...timeutil import get_timezone_name
 from ..deps import AppState, get_state
+from ..plugin_routes import snapshot as plugin_snapshot
 from ._common import _merge  # noqa: F401 - 兼容旧 import（tests/test_per_camera_track.py）
 
 router = APIRouter(prefix="/api")
@@ -77,6 +78,8 @@ def _health_payload(st: AppState) -> dict[str, Any]:
             "capabilities": comp["capabilities"],
             "errors": comp["errors"],
         },
+        # P1-3 插件可观测性：已挂载的插件路由清单与加载失败原因
+        "plugins": plugin_snapshot(),
         # G 组：前端实时预览配置（auto/hls/snapshot + HLS 基地址）
         "preview": {
             "mode": mode,
