@@ -17,8 +17,8 @@ import threading
 from typing import Any, Callable
 
 from ..config import Settings
-from ..db import Database
 from ..models import Camera, CameraStatus, EventRule, Incident, PipelineState
+from ..storage import Storage
 from ..vision.detector import Detector
 from ..vision.vlm import VlmAnalyzer
 from .sampler import CameraWorker
@@ -60,7 +60,7 @@ class Supervisor:
     def __init__(
         self,
         settings: Settings,
-        db: Database,
+        db: Storage,
         detector: Detector | None,
         vlm: VlmAnalyzer,
         *,

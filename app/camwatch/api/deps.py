@@ -22,12 +22,12 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from ..config import Settings
-from ..db import Database
 from ..health import HealthMonitor
 from ..models import NotificationPolicy
 from ..notify import Notifier, PolicyNotifier
 from ..pipeline.supervisor import Supervisor
 from ..recording import RecordingManager
+from ..storage import Database, Storage
 from ..streaming.synthetic import SyntheticStream
 from ..vision.detector import Detector, StubDetector, YoloDetector
 from ..vision.face import StubFaceRecognizer
@@ -56,7 +56,7 @@ def _close_component(name: str, comp: Any) -> None:
 @dataclass
 class AppState:
     settings: Settings
-    db: Database
+    db: Storage
     detector: Detector | None
     vlm: VlmAnalyzer
     supervisor: Supervisor

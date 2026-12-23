@@ -21,8 +21,8 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable
 
 from ..config import Settings
-from ..db import Database
 from ..models import Camera, CameraStatus, EventRule, Incident, PipelineState, TriggerMode
+from ..storage import Storage
 from ..vision.detector import Detector
 from ..vision.identity import IdentityTracker
 from ..vision.vlm import VlmAnalyzer
@@ -62,7 +62,7 @@ class CameraWorker(StreamMixin, ScheduleMixin, GateMixin, VlmMixin, EvidenceMixi
         camera: Camera,
         rules: list[EventRule],
         settings: Settings,
-        db: Database,
+        db: Storage,
         detector: Detector | None,
         vlm: VlmAnalyzer,
         *,
