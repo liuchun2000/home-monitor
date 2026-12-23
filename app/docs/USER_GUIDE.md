@@ -140,16 +140,16 @@ CAMWATCH_STUB=1 python -m camwatch.cli
 
 ### 4.1 环境与依赖
 
-- 常开的 macOS / Linux 主机，Python **3.11 或 3.12**（`pyproject.toml` 约束 `>=3.11,<3.13`；`numpy==1.26.4` 无 3.13 预编译 wheel，勿用系统默认 3.13）；建议 16 GB 内存（本地 7B 视觉模型较吃内存）。
+- 常开的 macOS / Linux 主机，Python **3.11 或 3.12**（`pyproject.toml` 约束 `>=3.11,<3.13`；`numpy<2`（锁 1.26.4）无 3.13 预编译 wheel，勿用系统默认 3.13）；建议 16 GB 内存（本地 7B 视觉模型较吃内存）。
 - 摄像头与主机网络可达，优先 H.264 编码。
-- 依赖固定在 `requirements.txt`（同时也登记在 `pyproject.toml` 的 `core` / `vision` / `face` / `notify` / `dev` 分组中；带 hash 的跨平台锁见 `requirements-runtime.lock` / `requirements-dev.lock`）：
+- 依赖固定在 `requirements.txt`（`pyproject.toml` 以兼容范围 `>=x,<y` 声明核心与 `vision` / `face` / `notify` / `dev` 分组，便于与第三方插件共享环境；精确版本由带 hash 的跨平台锁 `requirements-runtime.lock` / `requirements-dev.lock` 固定）：
 
 | 包 | 版本 | 用途 |
 |---|---|---|
-| fastapi | 0.115.6 | 管理 REST API + 静态页面 |
-| uvicorn[standard] | 0.34.0 | ASGI 服务器 |
-| pydantic | 2.10.4 | 配置与领域模型校验 |
-| opencv-python-headless | 4.10.0.84 | 拉流、取帧、JPEG 编码 |
+| fastapi | 0.115.14 | 管理 REST API + 静态页面 |
+| uvicorn[standard] | 0.34.3 | ASGI 服务器 |
+| pydantic | 2.14.4 | 配置与领域模型校验 |
+| opencv-python-headless | 4.11.0.86 | 拉流、取帧、JPEG 编码 |
 | numpy | 1.26.4 | 帧数组运算 |
 | ultralytics | 8.3.70 | YOLO 检测（额外安装 torch/torchvision） |
 | httpx | 0.28.1 | 调 OpenAI 兼容 VLM |
@@ -861,7 +861,7 @@ cd app
 .venv/bin/python -m pytest -q
 .venv/bin/python -m ruff check .
 .venv/bin/python -m mypy camwatch
-.venv/bin/python -m pytest -q --cov --cov-report=term-missing   # 覆盖率基线 79.5%，CI 门禁 --cov-fail-under=79
+.venv/bin/python -m pytest -q --cov --cov-report=term-missing   # 覆盖率基线 90.4%，CI 门禁 --cov-fail-under=89
 # 当前基线（2026-12-23）：342 collected, 341 passed, 1 skipped（需要真实 MQTT broker 的 --live 用例；examples 示例插件已真装；本机无 node 时前端语法用例会额外跳过）
 # 或指定文件：
 .venv/bin/python -m pytest -q tests/test_pipeline.py tests/test_pose_face.py \

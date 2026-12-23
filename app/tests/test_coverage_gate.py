@@ -5,12 +5,14 @@ from __future__ import annotations
 import tomllib
 from pathlib import Path
 
+from packaging.requirements import Requirement
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 APP_ROOT = REPO_ROOT / "app"
 
-# CI 门禁阈值（%）：当前基线 80.6%（线程时序小幅抖动），阈值低于基线约 1.6 个百分点，只拦回退、不要求新代码追高
-MIN_COVERAGE = 79
-BASELINE_TEXT = "80.6%"
+# CI 门禁阈值（%）：当前基线 90.4%（分支覆盖统计，线程时序小幅抖动），阈值低于基线约 1.4 个百分点，只拦回退、不要求新代码追高
+MIN_COVERAGE = 89
+BASELINE_TEXT = "90.4%"
 
 
 def _pyproject() -> dict:
@@ -40,31 +42,44 @@ def _lock_pins(name: str) -> dict[str, str]:
     return pins
 
 
-def test_coverage_dependencies_are_pinned_everywhere() -> None:
-    dev_deps = _pyproject()["project"]["optional-dependencies"]["dev"]
-    req_dev = (APP_ROOT / "requirements-dev.lock").read_text(encoding="utf-8")
+def test_coverage_dependencies_declared_as_ranges_and_locked() -> None:
+    """pyproject 用兼容范围声明（不 == 钉死，便于与第三方插件共享环境），确定性由锁文件承担。"""
+    project = _pyproject()["project"]
+    dev_deps = project["optional-dependencies"]["dev"]
+    dev_requirements = {Requirement(dep).name.lower(): Requirement(dep) for dep in dev_deps}
+    req_dev = _lock_pins("requirements-dev.lock")
     for name in ("pytest-cov", "coverage"):
-        assert any(dep.startswith(f"{name}==") for dep in dev_deps), name
-        assert any(line.startswith(f"{name}==") for line in req_dev.splitlines()), name
-    # 运行时依赖不应混入测试工具
-    runtime = _pyproject()["project"]["dependencies"]
+        req = dev_requirements[name]
+        assert any(s.operator == ">=" for s in req.specifier), f"{name} 应有下限: {req}"
+        assert any(s.operator == "<" for s in req.specifier), f"{name} 应有兼容上限: {req}"
+        assert name in req_dev and req_dev[name] in req.specifier, f"{name} 锁版本不在声明范围内"
+    # 所有声明依赖都应是范围（含下限、不含 ==）；运行时依赖不应混入测试工具
+    for dep in project["dependencies"] + dev_deps:
+        req = Requirement(dep)
+        assert "==" not in str(req.specifier), f"pyproject 不应精确钉版: {dep}"
+        assert any(s.operator == ">=" for s in req.specifier), f"缺少下限: {dep}"
+    runtime = project["dependencies"]
     assert not any(dep.startswith(("pytest-cov", "coverage")) for dep in runtime)
 
 
 def test_locks_cover_pyproject_with_hashes() -> None:
-    """锁文件由 pyproject.toml 派生：核心依赖与 dev 依赖逐个带版本与 hash，运行时锁不含开发/重依赖工具。"""
+    """锁文件由 pyproject.toml 派生：每个声明依赖在锁中有确定版本与 hash 且落在声明范围内，运行时锁不含开发/重依赖工具。"""
     project = _pyproject()["project"]
     dev_pins = _lock_pins("requirements-dev.lock")
     runtime_pins = _lock_pins("requirements-runtime.lock")
 
     for dep in project["dependencies"] + project["optional-dependencies"]["dev"]:
-        name, version = dep.split("==", 1)
-        name = name.split("[", 1)[0].lower()
-        assert dev_pins.get(name) == version, f"requirements-dev.lock 缺 {dep}"
+        req = Requirement(dep)
+        name = req.name.lower()
+        locked = dev_pins.get(name)
+        assert locked is not None, f"requirements-dev.lock 缺 {name}"
+        assert locked in req.specifier, f"{name}=={locked} 不满足 pyproject 声明 {req.specifier}"
     for dep in project["dependencies"]:
-        name, version = dep.split("==", 1)
-        name = name.split("[", 1)[0].lower()
-        assert runtime_pins.get(name) == version, f"requirements-runtime.lock 缺 {dep}"
+        req = Requirement(dep)
+        name = req.name.lower()
+        locked = runtime_pins.get(name)
+        assert locked is not None, f"requirements-runtime.lock 缺 {name}"
+        assert locked in req.specifier, f"{name}=={locked} 不满足 pyproject 声明 {req.specifier}"
 
     for tool in ("pytest", "pytest-cov", "coverage", "ruff", "mypy", "ultralytics", "torch"):
         assert tool not in runtime_pins, f"requirements-runtime.lock 不应包含 {tool}"

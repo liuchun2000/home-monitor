@@ -1,7 +1,7 @@
 # camwatch 项目总览与部署指南
 
 > **文档定位**：本文是项目总览、功能现状与部署方式的**唯一现行口径**。
-> 适用代码基线：`2026-12-24`（`camwatch.__version__ = 0.2.0`，单一来源见 `camwatch/__init__.py`），全量测试 `431 collected / 430 passed / 1 skipped`（跳过项为需要真实 MQTT broker 的 `--live` 测试；CI 真装 `examples/camwatch-plugin-demo` 后运行），CI（`.github/workflows/ci.yml`）分三类 job：`lint`（ruff + mypy + 前端 `node --check`，覆盖 104 个文件，并校验 `requirements-*.lock` 与 `pyproject.toml` 一致）、`test` 矩阵（Ubuntu Python 3.11/3.12 + macOS 3.12 smoke，按 `--require-hashes` 锁文件安装）、`package`（构建 wheel 校验 PEP 639 许可元数据与 `project.urls`，干净环境安装后跑 `camwatch --check`）；覆盖率门禁 `--cov-fail-under=79` 仅在 Ubuntu + 3.12 主环境启用（当前基线 80.6%，见 §13.3）。
+> 适用代码基线：`2026-12-24`（`camwatch.__version__ = 0.2.0`，单一来源见 `camwatch/__init__.py`），全量测试 `520 collected / 519 passed / 1 skipped`（跳过项为需要真实 MQTT broker 的 `--live` 测试；CI 真装 `examples/camwatch-plugin-demo` 后运行），CI（`.github/workflows/ci.yml`）分三类 job：`lint`（ruff + mypy + 前端 `node --check`，覆盖 104 个文件，并校验 `requirements-*.lock` 与 `pyproject.toml` 一致）、`test` 矩阵（Ubuntu Python 3.11/3.12 + macOS 3.12 smoke，按 `--require-hashes` 锁文件安装）、`package`（构建 wheel 校验 PEP 639 许可元数据与 `project.urls`，干净环境安装后跑 `camwatch --check`）；覆盖率门禁 `--cov-fail-under=89` 仅在 Ubuntu + 3.12 主环境启用（当前基线 90.4%，见 §13.3）。
 >
 > 与 `README.md`、`REAL_MODE_SETUP.md`、`USER_GUIDE.md` 中旧内容冲突时，以**本文 + 当前代码**为准；功能状态、安装与部署运维以本文为准，参数/配置/界面/API 以 `USER_GUIDE.md` 为准，本机脚本与现场操作以 `USAGE.md` 为准，第三方组件扩展以 [PLUGIN_DEVELOPMENT.md](PLUGIN_DEVELOPMENT.md) 为准；`docs/` 下其余文档保留为专题资料。
 > 本文所有"状态"均按代码实际实现标注；"预置默认"与"线上库当前值"分开描述，避免把现场调过的参数当成代码默认。
@@ -293,11 +293,12 @@ camwatch --check                       # 与 python -m camwatch.cli --check 等�
 camwatch --check --deep                # 追加构造组件校验形状与签名（有副作用：加载模型/重依赖）
 ```
 
-依赖文件分工：
-- `requirements-runtime.lock`：纯核心运行时依赖（不含 ruff / mypy / torch / ultralytics / insightface），带 sha256 hash、universal 解析（Ubuntu/macOS、Python 3.11/3.12），安装用 `pip install --require-hashes -r requirements-runtime.lock`；
-- `requirements-dev.lock`：核心依赖 + `dev` 组（pytest / pytest-cov / coverage / ruff / mypy 等），同样带 hash，CI 与本地测试用 `pip install --require-hashes -r requirements-dev.lock`；
-- `requirements.txt`：真实模式全量固定清单（含 ultralytics/torch，Docker 镜像继续使用；torch 需按平台/CUDA 选择 wheel，不纳入 hash 锁）；
-- 两份锁文件由 `cd app && bash scripts/update_locks.sh` 生成（`uv pip compile`，uv 版本固定在 CI 的 `0.5.20`），`bash scripts/update_locks.sh --check` 校验漂移，CI `lint` 任务在依赖变更未同步锁文件时直接失败。
+依赖声明与文件分工：
+- `pyproject.toml`：核心依赖与 extras 用**兼容范围**声明（`>=x,<y`，0.x 以下一 minor、`>=1.0` 以下一 major 为兼容边界，numpy 固定 `<2`），不精确钉版，便于第三方插件与宿主共享依赖环境；
+- `requirements-runtime.lock`：把兼容范围解析结果**固定为精确版本**并带 sha256 hash、universal 解析（Ubuntu/macOS、Python 3.11/3.12），仅核心运行时依赖（不含 ruff / mypy / torch / ultralytics / insightface），安装用 `pip install --require-hashes -r requirements-runtime.lock`；部署确定性由锁文件承担；
+- `requirements-dev.lock`：核心依赖 + `dev` 组（pytest / pytest-cov / coverage / ruff / mypy 等）的锁定结果，同样带 hash，CI 与本地测试用 `pip install --require-hashes -r requirements-dev.lock`；
+- `requirements.txt`：真实模式全量运行时清单（含 ultralytics/torch，Docker 镜像继续使用；torch 需按平台/CUDA 选择 wheel，不纳入 hash 锁），版本与当前运行时锁保持一致；
+- 两份锁文件由 `cd app && bash scripts/update_locks.sh` 生成（`uv pip compile`，uv 版本在 CI 固定为 `0.5.20`），`bash scripts/update_locks.sh --check` 校验漂移，CI `lint` 任务在 pyproject 改动未同步锁文件时直接失败；升级依赖即重跑该脚本、提交新锁并跑全量测试（`tests/test_coverage_gate.py` 校验每个锁版本落在声明范围内）。
 
 包元数据按 PEP 639 声明 `license = "AGPL-3.0-only"` 与 `license-files = ["LICENSE", "NOTICE"]`：`app/LICENSE`、`app/NOTICE` 与仓库根同名文件逐字节一致（由 `tests/test_packaging_metadata.py` 守护），wheel 元数据含 `License-Expression`、`License-File`、`Project-URL`（Homepage/Repository/Issues/Documentation）与 classifiers，许可文件随 wheel 安装到 `dist-info/licenses/`；Docker 构建上下文为 `app/`，这些许可文件也会随镜像分发。
 
@@ -692,8 +693,8 @@ cd app
 .venv/bin/python -m mypy camwatch
 bash scripts/check_js.sh   # 前端 ES module 语法校验（需要 node；vendor 跳过）
 .venv/bin/python -m pytest -q
-.venv/bin/python -m pytest -q --cov --cov-report=term-missing   # 覆盖率（CI 门禁 --cov-fail-under=79）
-# 当前基线（2026-12-24）：431 collected, 430 passed, 1 skipped（MQTT live 用例；示例插件已真装）
+.venv/bin/python -m pytest -q --cov --cov-report=term-missing   # 覆盖率（CI 门禁 --cov-fail-under=89）
+# 当前基线（2026-12-24）：520 collected, 519 passed, 1 skipped（MQTT live 用例；示例插件已真装）
 ```
 
 真实模式链路验收顺序：流可达（测试流/ffprobe）→ 采样帧增长 → YOLO 命中增长 → 触发加密采样 → VLM 调用与事件落库 → 证据图/片段/标注/通知符合配置 → 健康接口无持续告警。准确率建议用「评估与漏报」页记录人工确认与漏报区间后按分层指标实测，不达标不建议作为唯一安全报警器。
@@ -701,9 +702,9 @@ bash scripts/check_js.sh   # 前端 ES module 语法校验（需要 node；vendo
 ### 13.3 覆盖率基线与门禁
 
 - 配置：`pyproject.toml` 的 `[tool.coverage.run]`（`source=["camwatch"]`、`branch=true`，`omit` 排除 `camwatch/web/*` 与 `__main__.py`）；本地默认 `pytest` 不加载覆盖率，只有显式 `--cov` 或 CI 才统计。
-- 测量方式（2026-12-24 基线）：`cd app && .venv/bin/python -m pytest -q --cov --cov-report=term-missing`，结果 **总覆盖率 80.6%**（9531 语句；多次全量运行间存在约 0.5–0.8 个百分点的分支覆盖抖动，源于后台线程路径的时序差异，明细见 `term-missing`）。
-- CI 门禁：仅在 Ubuntu + 3.12 主环境（`test` 矩阵中的一个组合）运行 `--cov --cov-report=term-missing --cov-fail-under=79`（阈值比基线低 1 个百分点作缓冲，只拦回退，不强制新代码追高）；3.11 与 macOS 任务只跑功能用例。依赖 `pytest-cov==7.1.0` / `coverage==7.18.0` 已锁定在 `requirements-dev.lock` 与 `pyproject.toml` dev extras，不进入运行时依赖。
-- 低覆盖模块清单（2026-12-24 快照，< 70%；仅供后续补测排序，本轮不补测业务逻辑）：`recording/encoder.py` 18.6%、`vision/face/skimage_compat.py` 26.9%、`vision/detector.py` 36.5%、`api/routes/rules.py` 48.6%、`cli.py` 52.2%、`vision/pose.py` 52.9%、`discovery.py` 55.7%、`vision/face/recognizer.py` 57.6%、`api/routes/cameras.py` 58.6%、`api/routes/system.py` 64.9%、`vision/roi.py` 65.2%、`notify.py` 66.1%、`api/routes/spaces.py` 69.6%。共性原因是真实模式重依赖分支（YOLO/InsightFace/FFmpeg 编码器、ONVIF 探测）与 CLI 启动参数路径未被 stub 测试覆盖。
+- 测量方式（2026-12-24 基线）：`cd app && .venv/bin/python -m pytest -q --cov --cov-report=term-missing`，结果 **总覆盖率 90.4%**（9531 语句；多次全量运行间存在约 0.5–0.8 个百分点的分支覆盖抖动，源于后台线程路径的时序差异，明细见 `term-missing`）。
+- CI 门禁：仅在 Ubuntu + 3.12 主环境（`test` 矩阵中的一个组合）运行 `--cov --cov-report=term-missing --cov-fail-under=89`（阈值比基线低约 1.4 个百分点作缓冲，只拦回退，不强制新代码追高）；3.11 与 macOS 任务只跑功能用例。依赖 `pytest-cov==7.1.0` / `coverage==7.18.0` 已锁定在 `requirements-dev.lock` 与 `pyproject.toml` dev extras，不进入运行时依赖。
+- 低覆盖模块清单（2026-12-24 P2 补测后快照，< 85%；仅供后续补测排序）：`recording/manager.py` 71.2%、`pipeline/worker_parts/_schedule.py` 74.4%、`pipeline/worker_parts/_evidence.py` 78.2%、`streaming/source.py` 80.5%、`vision/identity.py` 81.3%、`streaming/shared.py` 82.2%、`vision/vlm/contract.py` 82.6%、`api/state.py` 84.1%、`pipeline/supervisor.py` 84.1%、`config_parts/_env.py` 84.6%。此前 < 70% 的模块已通过 P2 新增的 pytest 单元测试覆盖（encoder/skimage_compat/detector/routes.rules/cli/pose/roi/discovery/recognizer/notify/routes.cameras/routes.system/routes.spaces 等），剩余缺口集中在长流程状态机（录像分段/调度规则/证据组装/流共享）与真实模式重依赖分支。
 - 函数长度守卫：`tests/test_function_length_guard.py` 用 AST 检查 `camwatch/` 生产代码全部函数/方法 ≤120 行（无白名单）；D4.3 已以行为保持重构拆分 `recognize` / `ThreeBandPolicy.decide` / `_step_rule` / `VlmClient.analyze` / `_finish_vlm` / `CameraWorker.__init__` / `build_state` / `create_app` 与 `RecordingManager._run`（拆后最大 117 行）。
 - 一致性由 `tests/test_coverage_gate.py` 与 `tests/test_function_length_guard.py` 守护（配置 / 依赖锁定 / CI 阈值 / 文档基线 / 函数长度）。
 

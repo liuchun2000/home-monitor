@@ -51,7 +51,7 @@ pip install -r requirements.txt
 cp .env.example .env
 ```
 
-依赖版本固定在 `requirements.txt`：fastapi 0.115.6、uvicorn 0.34.0、pydantic 2.10.4、opencv-python-headless 4.10.0.84、numpy 1.26.4、ultralytics 8.3.70、httpx 0.28.1。
+依赖版本固定在 `requirements.txt`（与 `requirements-runtime.lock` 当前锁定版本一致）：fastapi 0.115.14、uvicorn 0.34.3、pydantic 2.14.4、opencv-python-headless 4.11.0.86、numpy 1.26.4、ultralytics 8.3.70、httpx 0.28.1；`pyproject.toml` 中以兼容范围（`>=x,<y`）声明，精确版本由锁文件固定。
 
 > 二次开发可用标准包安装：`pip install -e .`（核心）或 `pip install -e ".[vision,notify]"` / `".[face]"` / `".[dev]"`，之后直接运行 `camwatch --check`。组件扩展（替换 detector 等）见 `camwatch/registry.py` 与 [`OVERVIEW_AND_DEPLOY.md` §6.1](OVERVIEW_AND_DEPLOY.md#61-安装)。
 
