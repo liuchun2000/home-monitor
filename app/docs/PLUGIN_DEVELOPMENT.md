@@ -48,6 +48,8 @@ REST 路由与事件订阅同样走 entry_points，不改主仓代码：
 
 **所有插件只应导入 `camwatch.plugins`（或 `camwatch.contracts`）与 `camwatch.registry`**，不要依赖 `camwatch.vision.*`、`camwatch.pipeline.*`、`camwatch.api.*`、`camwatch.notify*` 等内部实现路径（它们是 0.x 阶段可重构的内部结构）。
 
+**依赖约束**：宿主 `pyproject.toml` 以兼容范围（`>=x,<y`）声明依赖而不精确钉版，部署/CI 的确定性由带 hash 的锁文件（`requirements-*.lock`）固定；插件应在自己的 `pyproject.toml` 中声明所需依赖，尽量只设 `>=` 下限、避免把宿主同样声明的包（`fastapi`/`pydantic`/`numpy` 等）锁死到单一版本，以免与宿主或其它插件冲突；插件与宿主共享同一解释器环境，重依赖（`torch`/`ultralytics`/`insightface`）按需声明为 extras 而非硬依赖。
+
 公开契约的**单一定义源**是 `camwatch.contracts`：十类组件的 Protocol 与数据模型均定义于此，内部实现模块反向导入并 re-export，因此 0.x 重构内部包路径不会改变公开符号的身份与签名。`camwatch.plugins` 是面向插件作者的稳定门面（re-export `camwatch.contracts` 与插件配置工具），两者导出的契约对象为同一对象（`is` 相同）。装配期结构校验的成员清单也由 `contracts.CONTRACT_PROTOCOLS` + `contracts.contract_methods(kind)` 从 Protocol 自动派生（`registry.COMPONENT_METHODS` 即该派生结果），给 Protocol 新增方法后校验清单自动同步，不存在两份手工清单漂移。
 
 工厂参数类型注解请使用只读视图协议 `SettingsView` / `CameraView` / `IncidentView` / `NotificationPolicyView`（宿主实际传入的内部对象结构化满足这些视图），不要直接导入 `camwatch.config.Settings` / `camwatch.models.Camera` / `Incident` / `NotificationPolicy`。

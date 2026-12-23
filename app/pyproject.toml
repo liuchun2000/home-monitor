@@ -29,34 +29,40 @@ classifiers = [
 # numpy==1.26.4 / opencv-python-headless==4.10.0.84 无 Python 3.13 的预编译 wheel，
 # 在 3.13 上会退化为源码编译并失败，因此显式限制上限
 requires-python = ">=3.11,<3.13"
+# 依赖声明采用「兼容范围」而非精确钉版：作为可被 pip install 的插件宿主，
+# 第三方插件可与宿主共享依赖环境而不被单一补丁版本锁死。
+# 可复现的确定性由锁文件保证（requirements-dev.lock / requirements-runtime.lock，
+# 由 scripts/update_locks.sh 从本文件生成，CI 用 --check 校验漂移；部署按锁定版本安装）。
+# 上限按语义化兼容边界：0.x 以下一 minor 为界，>=1.0 以下一 major 为界；
+# numpy 固定 <2（opencv 4.x 仅支持 1.x）。
 dependencies = [
-    "fastapi==0.115.6",
-    "uvicorn[standard]==0.34.0",
-    "pydantic==2.10.4",
-    "tzdata==2024.2",
-    "opencv-python-headless==4.10.0.84",
-    "numpy==1.26.4",
-    "httpx==0.28.1",
-    "pillow-heif==1.9.0",
+    "fastapi>=0.115.6,<0.116",
+    "uvicorn[standard]>=0.34.0,<0.35",
+    "pydantic>=2.10.4,<3",
+    "tzdata>=2024.2",
+    "opencv-python-headless>=4.10.0.84,<5",
+    "numpy>=1.26.4,<2",
+    "httpx>=0.28.1,<0.29",
+    "pillow-heif>=1.9.0,<1.10",
 ]
 
 [project.optional-dependencies]
 # 真实模式所需的 YOLO 检测/姿态与 ByteTrack 跟踪（AGPL-3.0 上游依赖）
-vision = ["ultralytics==8.3.70", "lapx==0.13.1"]
+vision = ["ultralytics>=8.3.70,<9", "lapx>=0.13.1,<1"]
 # 可选人脸比对（模型许可需单独确认）
-face = ["insightface==0.7.3", "onnxruntime==1.20.1"]
+face = ["insightface>=0.7.3,<1", "onnxruntime>=1.20.1,<2"]
 # 可选 MQTT 告警发布
-notify = ["paho-mqtt==2.1.0"]
+notify = ["paho-mqtt>=2.1.0,<3"]
 # 开发与测试（与 requirements-dev.lock 对应；锁文件由 scripts/update_locks.sh 从本文件生成）
 dev = [
-    "pytest==9.2.0",
-    "pytest-cov==7.1.0",
-    "coverage==7.18.0",
-    "pillow==13.0.0",
-    "pillow-heif==1.9.0",
-    "paho-mqtt==2.1.0",
-    "ruff==0.17.8",
-    "mypy==2.5.0",
+    "pytest>=9.2.0,<10",
+    "pytest-cov>=7.1.0,<8",
+    "coverage>=7.18.0,<8",
+    "pillow>=13.0.0,<14",
+    "pillow-heif>=1.9.0,<1.10",
+    "paho-mqtt>=2.1.0,<3",
+    "ruff>=0.17.8,<0.18",
+    "mypy>=2.5.0,<3",
 ]
 
 [project.scripts]

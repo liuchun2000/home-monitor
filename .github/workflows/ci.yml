@@ -76,7 +76,7 @@ jobs:
         working-directory: app
         run: |
           if [ "${{ matrix.runner }}" = "ubuntu-latest" ] && [ "${{ matrix.python }}" = "3.12" ]; then
-            pytest -q --durations=15 --cov --cov-report=term-missing --cov-fail-under=79
+            pytest -q --durations=15 --cov --cov-report=term-missing --cov-fail-under=89
           else
             pytest -q --durations=15
           fi

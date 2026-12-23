@@ -153,6 +153,10 @@ def test_demo_event_subscriber_in_bus_and_health(monkeypatch: pytest.MonkeyPatch
     set_state(state)
     try:
         subs = {x["label"]: x for x in state.event_subscribers}
+        assert "incident.demo" in subs, (
+            "示例插件缺少 camwatch.events 入口 incident.demo（本机安装的是旧版元数据），"
+            "请重新执行 pip install --no-deps ./examples/camwatch-plugin-demo"
+        )
         assert subs["incident.demo"]["contract"] == "1.1"
         assert subs["incident.demo"]["priority"] == 0
         assert "incident.demo" not in state.event_subscriber_errors

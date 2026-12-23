@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # 依赖锁文件生成与漂移校验（D4.1）
 #
-# 唯一声明源：pyproject.toml
+# 唯一声明源：pyproject.toml（声明兼容范围 >=x,<y，不精确钉版，便于第三方插件共享依赖环境）
+# 锁文件把解析结果固定为精确版本并带 hash，保证部署与 CI 的确定性（升级依赖即重跑本脚本并提交锁）：
 #   - requirements-dev.lock：核心依赖 + [dev] extras（开发/测试/CI，带 hash，跨平台 universal）
 #   - requirements-runtime.lock：仅核心运行时依赖（不含 torch/ultralytics/insightface，带 hash）
 #
