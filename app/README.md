@@ -130,7 +130,7 @@ cd app
 .venv/bin/python -m pytest -q
 .venv/bin/python -m ruff check .
 .venv/bin/python -m mypy camwatch
-# 当前基线（2026-12-23）：265 collected, 264 passed, 1 skipped（需要真实 MQTT broker 的 --live 用例）
+# 当前基线（2026-12-23）：282 collected, 281 passed, 1 skipped（需要真实 MQTT broker 的 --live 用例）
 
 # 有本机 MQTT broker 时手动补跑 --live 回环（默认 127.0.0.1:60102，可用 CAMWATCH_MQTT_HOST/PORT 覆盖）
 .venv/bin/python tests/test_mqtt_notify.py --live

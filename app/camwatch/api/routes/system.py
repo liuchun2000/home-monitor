@@ -68,11 +68,13 @@ def _health_payload(st: AppState) -> dict[str, Any]:
         # C3：全局 VLM 队列的实时状态（未装配时为 None）
         "vlm_queue": st.vlm_executor.stats() if st.vlm_executor is not None else None,
         "errors": comp["errors"],
-        # 插件可观测性：契约版本、当前每类生效的实现名与可用实现列表
+        # 插件可观测性：契约版本、当前每类生效的实现名/声明契约、可用列表与可选能力
         "components": {
             "contract_version": comp["contract_version"],
             "impls": comp["impls"],
+            "contracts": comp["contracts"],
             "available": comp["available"],
+            "capabilities": comp["capabilities"],
             "errors": comp["errors"],
         },
         # G 组：前端实时预览配置（auto/hls/snapshot + HLS 基地址）

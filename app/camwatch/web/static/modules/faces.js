@@ -6,6 +6,12 @@ import { closeEvidenceModal } from './media.js';
 export async function loadFaces() {
   S.faces = await api('/api/faces');
   $('faceDir').textContent = S.faces.dir;
+  /* library_capable=false：人脸组件只实现识别（FaceRecognizer），未实现家人库管理
+     （FaceLibrary）。隐藏增删改入口，只读展示；后端写接口会返回 501 并带明确提示。 */
+  const libOk = S.faces.library_capable !== false;
+  if (!libOk) {
+    ['faceName', 'faceFile', 'btnUploadFace'].forEach(id => { const el = $(id); if (el) el.disabled = true; });
+  }
   const people = Object.entries(S.faces.people || {});
   const photos = S.faces.photos || {};
   $('faceBody').innerHTML = people.length
@@ -17,11 +23,13 @@ export async function loadFaces() {
           const tip = `${n} / ${f}${ts ? ' · 上传于 ' + ts : ''}`;
           return `<div class="face-thumb"><img data-face-src="${esc(url)}" data-face-title="${esc(tip)}" alt="${esc(n)} 已录入照片，点击放大" title="点击放大 · ${esc(tip)}" onclick="showFacePhoto(this)"/><button class="del" title="删除这张照片" onclick="deleteFacePhoto('${esc(n)}','${esc(f)}')">×</button><span class="ts">${esc(ts)}</span></div>`;
         }).join('');
-        const addBtn = `<button class="face-add" title="给「${esc(n)}」追加照片（可多选）" onclick="appendFacePhotos('${esc(n)}')">+</button>`;
-        return `<div class="card" style="margin:0"><div style="display:flex;align-items:center;gap:8px"><b>${esc(n)}</b><button class="btn sm ghost" title="修改姓名" onclick="renameFace('${esc(n)}')">改名</button><button class="btn sm danger" title="删除此人所有照片" onclick="deleteFacePerson('${esc(n)}')">删除此人</button></div><div class="muted" style="font-size:12px">${c} 张有效人脸${c < 3 ? '<span style="color:var(--warn)"> · 建议补到 3~5 张不同角度</span>' : ''}</div><div class="face-thumbs">${imgs}${addBtn}</div></div>`;
+        const addBtn = libOk ? `<button class="face-add" title="给「${esc(n)}」追加照片（可多选）" onclick="appendFacePhotos('${esc(n)}')">+</button>` : '';
+        const ops = libOk ? `<button class="btn sm ghost" title="修改姓名" onclick="renameFace('${esc(n)}')">改名</button><button class="btn sm danger" title="删除此人所有照片" onclick="deleteFacePerson('${esc(n)}')">删除此人</button>` : '';
+        return `<div class="card" style="margin:0"><div style="display:flex;align-items:center;gap:8px"><b>${esc(n)}</b>${ops}</div><div class="muted" style="font-size:12px">${c} 张有效人脸${c < 3 ? '<span style="color:var(--warn)"> · 建议补到 3~5 张不同角度</span>' : ''}</div><div class="face-thumbs">${imgs}${addBtn}</div></div>`;
       }).join('')
     : `<div class="empty">家人库为空。陌生人规则的「家人库空时见到人即陌生人」开关开启时，检出人脸即触发事件；关掉则库空跳过（宁可放过，也不误报）。</div>`;
   if (!S.faces.enabled) $('faceBody').innerHTML += `<div class="empty" style="color:var(--warn)">当前未启用人脸比对（CAMWATCH_FACE_ENABLED=0 或演示模式）。</div>`;
+  if (S.faces.enabled && !libOk) $('faceBody').innerHTML += `<div class="empty" style="color:var(--warn)">当前人脸组件（${esc(S.faces.backend || '未知')}）只实现了识别（FaceRecognizer），未实现家人库管理接口（FaceLibrary），无法录入/改名/删除家人；请改用内置 insightface 实现，或为插件实现 camwatch.plugins.FaceLibrary。</div>`;
   if (S.faces.fallback) $('faceBody').innerHTML += `<div class="empty" style="color:var(--warn)">${esc(S.faces.message || '人脸比对不可用，陌生人规则已退回纯 VLM 判断')}</div>`;
   fillFaceImages();
 }

@@ -154,9 +154,10 @@ class GateMixin(WorkerBase):
     ) -> Any:
         """调用人脸识别器，并索取 top-2 最接近的家人参考照片（不确定带用）。
 
-        兼容不同签名的组件/测试桩：依次尝试 (含摄像头级 min_face_px 的完整参数) →
-        (reference_top_k+threshold) → (threshold) → (boxes only)，只有 TypeError 才降级，
-        避免把模型内部异常吞掉。老测试桩不认 min_face_px 会自动降一级。
+        契约（CONTRACT_VERSION 1.1 起）：``FaceRecognizer.recognize`` 的完整签名即
+        第一段 attempts（boxes/threshold/reference_top_k/min_face_px）。下面保留的逐级
+        降级只为兼容 1.0 时期的旧测试桩与旧插件，2.0 契约将移除；只有 TypeError 才降级，
+        避免把模型内部异常吞掉。新插件请直接按 ``camwatch.plugins.FaceRecognizer`` 实现。
         """
         attempts: tuple[dict[str, Any], ...] = (
             {"boxes": boxes, "threshold": threshold, "reference_top_k": 2,

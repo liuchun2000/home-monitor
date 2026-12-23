@@ -302,11 +302,12 @@ def test_public_plugin_contracts() -> None:
     import camwatch.plugins as plugins
     from camwatch.pipeline.worker_parts import _gate_policy
 
-    assert plugins.CONTRACT_VERSION == "1.0"
+    assert plugins.CONTRACT_VERSION == "1.1"
     assert set(plugins.COMPONENT_KINDS) == set(registry.DEFAULT_IMPL)
     for name in (
         "Detector", "Detection", "TrackableDetector", "VlmAnalyzer", "VlmVerdict",
         "PoseEstimator", "FallAssessment", "FaceRecognizer", "FaceAssessment",
+        "FaceLibrary", "supports_face_library",
         "Notifier", "FaceGatePolicy", "FaceGateContext", "FaceGateDecision",
         "FaceGateLog", "FaceDecision",
     ):
@@ -336,7 +337,7 @@ def test_health_exposes_component_impls() -> None:
         resp = client.get("/api/health")
         assert resp.status_code == 200, resp.text
         comp = resp.json()["components"]
-        assert comp["contract_version"] == "1.0"
+        assert comp["contract_version"] == "1.1"
         assert set(comp["impls"]) == set(registry.DEFAULT_IMPL)
         assert set(comp["available"]) == set(registry.DEFAULT_IMPL)
         for kind, impl in comp["impls"].items():
