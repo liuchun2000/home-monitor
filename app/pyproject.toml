@@ -72,16 +72,15 @@ ignore = ["E701", "E702", "E731", "E741"]
 "camwatch/api/routes/__init__.py" = ["F401"]
 "tests/*.py" = ["F401", "F821", "I001"]
 
-# 渐进式类型检查：先覆盖公开契约、配置、领域模型与装配层，
-# 待 vision/pipeline 的 mixin 与 Any 契约收敛后再逐步放宽 exclude。
+# 类型检查：camwatch 生产代码全量纳入（含 pipeline/vision/streaming/api/routes），
+# 仅排除 tests/；mixin 间共享的协作方法在 worker_parts 的 WorkerBase 下用
+# `if TYPE_CHECKING:` 声明，运行时零开销。
 [tool.mypy]
 python_version = "3.11"
 ignore_missing_imports = true
 follow_imports = "silent"
 warn_unused_ignores = true
 exclude = [
-    "camwatch/pipeline/",
-    "camwatch/api/routes/",
     "tests/",
 ]
 
