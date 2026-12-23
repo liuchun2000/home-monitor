@@ -149,7 +149,9 @@ class CameraWorker(StreamMixin, ScheduleMixin, GateMixin, VlmMixin, EvidenceMixi
         self._cooldown_lock = threading.RLock()
         # VLM 降级探测的全局节流：一个摄像头下多个规则共享一个探测节拍，
         # 避免 VLM 持续不可用时 N 个规则各探一次把失败调用放大 N 倍。
-        self._last_probe_ts = 0.0
+        # 用 -inf 而非 0.0 作「从未探测」哨兵：monotonic 起点随系统 uptime 变化，
+        # 在刚启动的 CI runner 上 now < 探测间隔时 0.0 会误判为已占用节拍。
+        self._last_probe_ts = float("-inf")
         self._probe_lock = threading.Lock()
         self._status = CameraStatus(
             camera_id=camera.id,
