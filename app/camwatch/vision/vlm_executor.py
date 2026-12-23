@@ -105,6 +105,18 @@ class GlobalVlmExecutor:
             self._dispatcher.start()
 
     # ---------------------------------------------------------------- public
+    def swap_inner(self, new_inner: VlmAnalyzer) -> VlmAnalyzer:
+        """热替换内层 VLM 实现（1.5 组件重载）：返回旧实例供调用方延迟关闭。
+
+        已排队但尚未执行的任务在 ``_run`` 中读取 ``self.inner``，因此替换后新执行的
+        任务使用新实现；正在执行中的请求仍用旧实例完成。
+        """
+        with self._cv:
+            old = self.inner
+            self.inner = new_inner
+            self._cv.notify_all()
+        return old
+
     def frame_limit(self, prompt: str = "", references: int = 0) -> int:
         """透传真实客户端的动态帧预算，供 worker 在提交前主动抽帧。
 

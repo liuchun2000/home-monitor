@@ -65,9 +65,20 @@ def list_cameras(st: StateDep) -> list[Camera]:
 
 
 
+def _validate_component_overrides(overrides: Any) -> None:
+    """1.5：校验摄像头级组件覆盖（未知 kind/实现直接 400）。"""
+    from ...overrides import validate_camera_overrides
+
+    try:
+        validate_camera_overrides(overrides)
+    except ValueError as exc:
+        raise HTTPException(400, f"组件覆盖非法: {exc}") from exc
+
+
 @router.post("/cameras", response_model=Camera)
 def create_camera(payload: CameraBase, st: StateDep) -> Camera:
     _validate_camera_rules(payload.rules)
+    _validate_component_overrides(payload.component_overrides)
     if payload.space_id and st.db.get_space(payload.space_id) is None:
         raise HTTPException(400, "space_id 不存在")
     cam = Camera(**payload.model_dump())
@@ -87,6 +98,8 @@ def update_camera(camera_id: str, payload: dict[str, Any], st: StateDep) -> Came
     if cam is None:
         raise HTTPException(404, "摄像头不存在")
     _validate_camera_rules(payload.get("rules"))
+    if "component_overrides" in payload:
+        _validate_component_overrides(payload.get("component_overrides"))
     if "notify_policy" in payload:
         _validate_notify_policy(payload.get("notify_policy"))
     if "space_id" in payload and payload["space_id"] and st.db.get_space(payload["space_id"]) is None:
@@ -128,6 +141,10 @@ def delete_camera(camera_id: str, st: StateDep) -> dict[str, bool]:
     st.db.delete_camera(camera_id)
     # 清掉该路遗留的冷却记录，避免重建同 id 摄像头/重启进程后恢复出幽灵冷却。
     st.db.delete_camera_cooldowns(camera_id)
+    # M5：清掉该路的区域绑定与持久化规则状态（无 ZoneRepository 能力时自动跳过）。
+    from ...zones import cleanup_camera_zones
+
+    cleanup_camera_zones(st.db, camera_id)
     _cleanup_evidence_files(removed, st.settings.clips_dir)
     # 目录里可能还有未绑定事件的临时片段 capture_*.mp4 与残留证据图，整目录清理。
     _remove_camera_tree(st.settings.clips_dir, camera_id)

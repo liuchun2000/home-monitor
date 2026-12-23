@@ -12,7 +12,7 @@ import uuid
 from enum import Enum
 from typing import Any
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, computed_field, field_validator, model_validator
 
 from .timeutil import now_iso, to_local_iso  # noqa: F401  now_iso 重新导出，兼容旧 import
 
@@ -379,6 +379,10 @@ class CameraBase(_TimeLocalized):
     notify_policy: NotificationPolicy | None = None
     # ONVIF 设备信息（点击「设备信息」按钮带鉴权获取并缓存，供发现列表复用）
     onvif_info: OnvifDeviceInfo | None = None
+    # 1.5：按摄像头覆盖组件实现（{kind: impl}；kind 见 camwatch.overrides.OVERRIDABLE_KINDS，
+    # 如 {"stream": "acme"}）。未配置的 kind 回退全局 CAMWATCH_<KIND>_IMPL；保存后因进入
+    # Supervisor 签名而自动重建该路 worker（L1 热生效）。
+    component_overrides: dict[str, str] = Field(default_factory=dict)
     rules: list[CameraRule] = Field(default_factory=list)
 
 
@@ -489,6 +493,400 @@ class IncidentBase(_TimeLocalized):
 
 class Incident(IncidentBase):
     id: str = Field(default_factory=new_id)
+
+
+# --------------------------------------------------------------------------- watch zone (M5)
+ZONE_KINDS = ("region", "window", "water_leak")
+ZONE_POINTS_MIN = 3
+ZONE_POINTS_MAX = 32
+
+
+def zone_bbox(points: list[list[float]]) -> tuple[float, float, float, float]:
+    """归一化多边形点集 → 外接矩形 (x1, y1, x2, y2)，坐标均夹在 0~1。"""
+    xs = [float(p[0]) for p in points]
+    ys = [float(p[1]) for p in points]
+    return max(0.0, min(xs)), max(0.0, min(ys)), min(1.0, max(xs)), min(1.0, max(ys))
+
+
+def _polygon_area(points: list[list[float]]) -> float:
+    area = 0.0
+    n = len(points)
+    for i in range(n):
+        x1, y1 = float(points[i][0]), float(points[i][1])
+        x2, y2 = float(points[(i + 1) % n][0]), float(points[(i + 1) % n][1])
+        area += x1 * y2 - x2 * y1
+    return abs(area) / 2.0
+
+
+class WatchZoneBase(_TimeLocalized):
+    """空间级关注区域（M5）：归一化多边形，供该空间内摄像头按绑定裁剪后送 VLM。"""
+    space_id: str
+    name: str
+    description: str = ""
+    kind: str = "region"
+    points: list[list[float]] = Field(default_factory=list)
+    enabled: bool = True
+
+    @field_validator("space_id")
+    @classmethod
+    def _check_zone_space(cls, value: str) -> str:
+        value = (value or "").strip()
+        if not value:
+            raise ValueError("space_id 不能为空")
+        return value
+
+    @field_validator("name")
+    @classmethod
+    def _check_zone_name(cls, value: str) -> str:
+        value = (value or "").strip()
+        if not value or len(value) > 64:
+            raise ValueError("区域名称需为 1~64 个字符")
+        return value
+
+    @field_validator("kind")
+    @classmethod
+    def _check_zone_kind(cls, value: str) -> str:
+        value = (value or "region").strip().lower()
+        if value not in ZONE_KINDS:
+            raise ValueError(f"区域类型必须是 {' / '.join(ZONE_KINDS)}")
+        return value
+
+    @field_validator("points")
+    @classmethod
+    def _check_zone_points(cls, value: Any) -> list[list[float]]:
+        if not isinstance(value, list) or not (ZONE_POINTS_MIN <= len(value) <= ZONE_POINTS_MAX):
+            raise ValueError(f"区域多边形需 {ZONE_POINTS_MIN}~{ZONE_POINTS_MAX} 个点")
+        out: list[list[float]] = []
+        for item in value:
+            if not isinstance(item, (list, tuple)) or len(item) != 2:
+                raise ValueError("区域每个点须为 [x, y]（归一化 0~1）")
+            try:
+                x, y = float(item[0]), float(item[1])
+            except (TypeError, ValueError) as exc:
+                raise ValueError("区域坐标必须是数字") from exc
+            if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
+                raise ValueError("区域坐标须归一化到 0~1")
+            out.append([round(x, 5), round(y, 5)])
+        if _polygon_area(out) <= 1e-6:
+            raise ValueError("区域多边形面积不能为 0")
+        return out
+
+
+class WatchZone(WatchZoneBase):
+    id: str = Field(default_factory=new_id)
+    created_at: str = Field(default_factory=now_iso)
+    updated_at: str = Field(default_factory=now_iso)
+
+
+class ZoneBindingBase(_TimeLocalized):
+    """绑定：把某个空间区域应用到指定摄像头的指定规则（一条规则一路最多绑定一个区域）。"""
+    zone_id: str
+    camera_id: str
+    rule_id: str
+    enabled: bool = True
+
+    @field_validator("zone_id", "camera_id", "rule_id")
+    @classmethod
+    def _check_zone_ref(cls, value: str) -> str:
+        value = (value or "").strip()
+        if not value:
+            raise ValueError("zone_id / camera_id / rule_id 不能为空")
+        return value
+
+
+class ZoneBinding(ZoneBindingBase):
+    id: str = Field(default_factory=new_id)
+    created_at: str = Field(default_factory=now_iso)
+    updated_at: str = Field(default_factory=now_iso)
+
+
+class ZoneState(_TimeLocalized):
+    """规则状态持久化（M5）：schedule 规则最近一次判定结果，跨 worker 重建/进程重启保留。"""
+    camera_id: str
+    rule_id: str
+    zone_id: str = ""
+    last_verdict: bool | None = None
+    last_ts: str = ""
+    updated_at: str = Field(default_factory=now_iso)
+
+    @field_validator("camera_id", "rule_id")
+    @classmethod
+    def _check_state_ref(cls, value: str) -> str:
+        value = (value or "").strip()
+        if not value:
+            raise ValueError("camera_id / rule_id 不能为空")
+        return value
+
+
+# --------------------------------------------------------------------------- sensor fusion (M6)
+# 外部传感器（水浸/门窗）：经 MQTT 订阅或 HTTP 接口输入，持久化最新状态与历史事件；
+# 与绑定同一空间区域的 schedule 规则（窗户/漏水）融合：传感器确认触发立即复核，
+# VLM 未命中但传感器 active 时按传感器结论判定为事件，二者冲突时保留事件并标注。
+SENSOR_KINDS = ("water_leak", "window")
+SENSOR_ZONE_KINDS = {"water_leak": "water_leak", "window": "window"}
+SENSOR_STATES: dict[str, tuple[str, ...]] = {
+    "water_leak": ("wet", "dry"),
+    "window": ("open", "closed"),
+}
+SENSOR_ACTIVE_STATES = {"water_leak": ("wet",), "window": ("open",)}
+SENSOR_EVENT = "sensor"
+
+
+def sensor_state_active(kind: str, state: str) -> bool:
+    """传感器状态是否表示「异常/触发」：水浸 wet、门窗 open 为 active。"""
+    return state in SENSOR_ACTIVE_STATES.get(kind, ())
+
+
+class SensorReadingBase(_TimeLocalized):
+    """一条传感器读数/事件输入（HTTP 与 MQTT 共用形状）。"""
+    space_id: str
+    sensor_id: str
+    kind: str = "water_leak"
+    state: str = "dry"
+    zone_id: str = ""
+    source: str = "http"
+    ts: str = Field(default_factory=now_iso)
+
+    @field_validator("space_id", "sensor_id")
+    @classmethod
+    def _check_sensor_ref(cls, value: str, info: Any) -> str:
+        value = (value or "").strip()
+        if not value:
+            raise ValueError(f"{info.field_name} 不能为空")
+        if info.field_name == "sensor_id" and len(value) > 64:
+            raise ValueError("sensor_id 最长 64 字符")
+        return value
+
+    @field_validator("zone_id")
+    @classmethod
+    def _check_sensor_zone(cls, value: str) -> str:
+        return (value or "").strip()
+
+    @field_validator("kind")
+    @classmethod
+    def _check_sensor_kind(cls, value: str) -> str:
+        value = (value or "").strip().lower()
+        if value not in SENSOR_KINDS:
+            raise ValueError(f"传感器类型必须是 {' / '.join(SENSOR_KINDS)}")
+        return value
+
+    @field_validator("state")
+    @classmethod
+    def _check_sensor_state(cls, value: str) -> str:
+        value = (value or "").strip().lower()
+        if not value:
+            raise ValueError("传感器状态不能为空")
+        return value
+
+    @field_validator("source")
+    @classmethod
+    def _check_sensor_source(cls, value: str) -> str:
+        return ((value or "http").strip().lower() or "http")[:32]
+
+    @model_validator(mode="after")
+    def _check_sensor_kind_state(self) -> "SensorReadingBase":
+        options = SENSOR_STATES.get(self.kind, ())
+        if self.state not in options:
+            raise ValueError(
+                f"传感器类型 {self.kind} 的状态必须是 {' / '.join(options)}，实际 {self.state!r}"
+            )
+        return self
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def active(self) -> bool:
+        return sensor_state_active(self.kind, self.state)
+
+
+class SensorEvent(SensorReadingBase):
+    """传感器历史事件（sensor_events 表；不可变审计记录）。"""
+    id: str = Field(default_factory=new_id)
+
+
+class SensorState(_TimeLocalized):
+    """每个（空间, 传感器）的最新状态（sensor_states 表，主键 space_id + sensor_id）。"""
+    space_id: str
+    sensor_id: str
+    zone_id: str = ""
+    kind: str = "water_leak"
+    state: str = "dry"
+    source: str = "http"
+    last_ts: str = Field(default_factory=now_iso)
+    updated_at: str = Field(default_factory=now_iso)
+
+    @field_validator("space_id", "sensor_id")
+    @classmethod
+    def _check_sensor_state_ref(cls, value: str) -> str:
+        value = (value or "").strip()
+        if not value:
+            raise ValueError("space_id / sensor_id 不能为空")
+        return value
+
+    @field_validator("kind")
+    @classmethod
+    def _check_state_kind(cls, value: str) -> str:
+        value = (value or "").strip().lower()
+        if value not in SENSOR_KINDS:
+            raise ValueError(f"传感器类型必须是 {' / '.join(SENSOR_KINDS)}")
+        return value
+
+    @field_validator("state")
+    @classmethod
+    def _check_state_value(cls, value: str) -> str:
+        value = (value or "").strip().lower()
+        if not value:
+            raise ValueError("传感器状态不能为空")
+        return value
+
+    @model_validator(mode="after")
+    def _check_state_vocab(self) -> "SensorState":
+        options = SENSOR_STATES.get(self.kind, ())
+        if self.state not in options:
+            raise ValueError(
+                f"传感器类型 {self.kind} 的状态必须是 {' / '.join(options)}，实际 {self.state!r}"
+            )
+        return self
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def active(self) -> bool:
+        return sensor_state_active(self.kind, self.state)
+
+
+# --------------------------------------------------------------------------- pet presence (M4)
+# 宠物丢失跨摄像头状态机：按「空间 + 物种」归组（边界约定），个体区分通过 reid_key +
+# 可选 re-ID 插件返回的 identity；状态机未知→在家→丢失→在家（回到）。
+PET_STATE_UNKNOWN = "unknown"
+PET_STATE_HOME = "home"
+PET_STATE_LOST = "lost"
+PET_STATES = (PET_STATE_UNKNOWN, PET_STATE_HOME, PET_STATE_LOST)
+PET_EVENT_LOST = "pet_lost"
+PET_EVENT_RETURNED = "pet_returned"
+PET_EVENT_TYPES = (PET_EVENT_LOST, PET_EVENT_RETURNED)
+PET_LOST_AFTER_MIN_S, PET_LOST_AFTER_MAX_S = 0.0, 604800.0  # 0~7 天
+
+
+def _clean_species(value: Any) -> str:
+    text = str(value or "").strip().lower()
+    if not text:
+        raise ValueError("物种不能为空（如 cat / dog）")
+    if len(text) > 32:
+        raise ValueError("物种名过长（最多 32 字符）")
+    return text
+
+
+class PetProfileBase(_TimeLocalized):
+    """宠物档案：归属某个空间与物种；同空间同物种默认视为同一只（按物种归组）。
+
+    - ``reid_key`` 非空时表示个体身份键：识别到 identity 时只匹配该键的档案；
+    - ``lost_after_s`` 为空时沿用全局 ``CAMWATCH_PET_LOST_AFTER_S``。
+    """
+    space_id: str
+    name: str
+    species: str = "cat"
+    description: str = ""
+    enabled: bool = True
+    lost_after_s: float | None = Field(
+        default=None, ge=PET_LOST_AFTER_MIN_S, le=PET_LOST_AFTER_MAX_S
+    )
+    reid_key: str = ""
+
+    @field_validator("name")
+    @classmethod
+    def _check_pet_name(cls, value: str) -> str:
+        text = str(value or "").strip()
+        if not text:
+            raise ValueError("宠物名称不能为空")
+        if len(text) > 64:
+            raise ValueError("宠物名称过长（最多 64 字符）")
+        return text
+
+    @field_validator("species", mode="before")
+    @classmethod
+    def _check_pet_species(cls, value: Any) -> str:
+        return _clean_species(value)
+
+    @field_validator("reid_key", mode="before")
+    @classmethod
+    def _check_reid_key(cls, value: Any) -> str:
+        text = str(value or "").strip().lower()
+        return text[:64]
+
+
+class PetProfile(PetProfileBase):
+    id: str = Field(default_factory=new_id)
+    created_at: str = Field(default_factory=now_iso)
+    updated_at: str = Field(default_factory=now_iso)
+
+
+class PetStateBase(_TimeLocalized):
+    """宠物当前存在状态（持久化在 pet_states，每个档案一条）。"""
+    pet_id: str
+    space_id: str = ""
+    state: str = PET_STATE_UNKNOWN
+    last_seen_ts: str = ""
+    last_seen_camera_id: str = ""
+    last_seen_incident_id: str = ""
+    last_seen_identity: str = ""
+    lost_since_ts: str = ""
+
+    @field_validator("state")
+    @classmethod
+    def _check_pet_state(cls, value: str) -> str:
+        if value not in PET_STATES:
+            raise ValueError(f"未知宠物状态 {value!r}，可选: {', '.join(PET_STATES)}")
+        return value
+
+    @field_validator("last_seen_ts", "lost_since_ts", mode="before")
+    @classmethod
+    def _localize_pet_seen(cls, value: Any) -> Any:
+        return to_local_iso(value)
+
+
+class PetState(PetStateBase):
+    updated_at: str = Field(default_factory=now_iso)
+
+
+class PetEvent(_TimeLocalized):
+    """状态转换事件记录（pet_lost / pet_returned），同步经 EventBus 派发。"""
+    id: str = Field(default_factory=new_id)
+    pet_id: str
+    space_id: str = ""
+    event_type: str = PET_EVENT_LOST
+    camera_id: str = ""
+    state: str = PET_STATE_LOST
+    last_seen_ts: str = ""
+    lost_after_s: float = 0.0
+    ts: str = Field(default_factory=now_iso)
+    detail: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("event_type")
+    @classmethod
+    def _check_event_type(cls, value: str) -> str:
+        if value not in PET_EVENT_TYPES:
+            raise ValueError(f"未知宠物事件类型 {value!r}，可选: {', '.join(PET_EVENT_TYPES)}")
+        return value
+
+
+class PetObservation(_TimeLocalized):
+    """一条宠物被看到的观测（由 pet_appear 事件派生、re-ID 插件或手动接口提交）。"""
+    space_id: str = ""
+    camera_id: str = ""
+    species: str = "cat"
+    identity: str = ""
+    ts: str = ""
+    incident_id: str = ""
+    rule_id: str = ""
+
+    @field_validator("species", mode="before")
+    @classmethod
+    def _check_obs_species(cls, value: Any) -> str:
+        return _clean_species(value)
+
+    @field_validator("identity", mode="before")
+    @classmethod
+    def _check_obs_identity(cls, value: Any) -> str:
+        return str(value or "").strip().lower()[:64]
 
 
 # --------------------------------------------------------------------------- runtime status

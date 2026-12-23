@@ -39,6 +39,7 @@ import logging
 import queue
 import sys
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -73,19 +74,27 @@ def _handler_name(handler: Handler) -> str:
 class EventBus:
     """轻量进程内事件总线：``subscribe`` 注册，``emit`` / ``emit_incident`` 派发。"""
 
-    def __init__(self, *, async_mode: str = "sync", max_queue: int = MAX_QUEUE_DEFAULT) -> None:
+    def __init__(
+        self, *, async_mode: str = "sync", max_queue: int = MAX_QUEUE_DEFAULT,
+        handler_warn_s: float = 0.0,
+    ) -> None:
         if async_mode not in ("sync", "queue"):
             raise ValueError(f"未知派发模式 {async_mode!r}，可选: sync, queue")
         if max_queue <= 0:
             raise ValueError("max_queue 必须为正整数")
         self._mode = async_mode
         self._max_queue = int(max_queue)
+        self._handler_warn_s = max(0.0, float(handler_warn_s))
         self._lock = threading.RLock()
         self._send_lock = threading.Lock()
         self._subs: list[_Subscription] = []
         self._seq = 0
         self._closed = False
         self._dropped = 0
+        self._handler_calls = 0
+        self._handler_errors = 0
+        self._handler_time_total_s = 0.0
+        self._last_handler_error = ""
         self._queue: queue.Queue[tuple[str, Any] | None] | None = None
         self._worker: threading.Thread | None = None
 
@@ -154,13 +163,27 @@ class EventBus:
                 key=lambda s: (-s.priority, s.seq),
             )
         for sub in subs:
+            started = time.monotonic()
             try:
                 sub.handler(payload)
             except Exception as exc:  # noqa: BLE001 - 单个订阅者失败不影响其它订阅者与主链路
+                with self._lock:
+                    self._handler_errors += 1
+                    self._last_handler_error = f"{event}:{_handler_name(sub.handler)}: {exc}"[:300]
                 logger.warning(
                     "事件 %s 处理器 %s 失败: %s", event, _handler_name(sub.handler), exc,
                     exc_info=True,
                 )
+            finally:
+                elapsed = max(0.0, time.monotonic() - started)
+                with self._lock:
+                    self._handler_calls += 1
+                    self._handler_time_total_s += elapsed
+                if self._handler_warn_s > 0 and elapsed > self._handler_warn_s:
+                    logger.warning(
+                        "事件 %s 处理器 %s 耗时 %.2fs，超过阈值 %.2fs（同步派发时会拖慢落库链路）",
+                        event, _handler_name(sub.handler), elapsed, self._handler_warn_s,
+                    )
 
     # ------------------------------------------------------------- 队列模式
     def _ensure_worker(self) -> None:
@@ -193,6 +216,39 @@ class EventBus:
         """队列模式下因队列满被丢弃的最旧事件数。"""
         with self._lock:
             return self._dropped
+
+    @property
+    def mode(self) -> str:
+        """派发模式：``sync``（默认，同步调用）或 ``queue``（有界队列 + 后台线程）。"""
+        return self._mode
+
+    @property
+    def queue_depth(self) -> int:
+        """队列模式下当前待派发事件数（同步模式为 0）。"""
+        q = self._queue
+        return q.qsize() if q is not None else 0
+
+    def stats(self) -> dict[str, Any]:
+        """运行态快照（供 /api/health 暴露总线模式、积压、丢弃与处理器错误/耗时）。"""
+        with self._lock:
+            sub_count = len(self._subs)
+            calls = self._handler_calls
+            return {
+                "mode": self._mode,
+                "max_queue": self._max_queue,
+                "subscribers": sub_count,
+                "queue_depth": self.queue_depth,
+                "dropped": self._dropped,
+                "handler_warn_s": self._handler_warn_s,
+                "handler_calls": calls,
+                "handler_errors": self._handler_errors,
+                "handler_time_total_s": round(self._handler_time_total_s, 4),
+                "avg_handler_ms": round(
+                    (self._handler_time_total_s / calls) * 1000.0, 2
+                ) if calls else 0.0,
+                "last_handler_error": self._last_handler_error,
+                "closed": self._closed,
+            }
 
     def close(self) -> None:
         """关闭总线：队列模式排空已入队事件后停止后台线程；幂等。"""
@@ -235,11 +291,18 @@ class LoadedEventSubscriber:
 
 
 def iter_event_entry_points() -> list[Any]:
-    """返回 ``camwatch.events`` 组的 entry_points 列表；元数据损坏时宽容返回空列表。"""
+    """返回 ``camwatch.events`` 组的 entry_points 列表（已应用插件白名单）。
+
+    元数据损坏时宽容返回空列表；``CAMWATCH_PLUGIN_ALLOWLIST`` 非空时仅放行
+    匹配的 ``<event>.<name>`` 入口（与 ``camwatch.components`` 共用白名单）。
+    """
+    from .registry import entry_point_allowed
+
     try:
-        return list(importlib.metadata.entry_points(group=EVENT_ENTRY_POINT_GROUP))
+        eps = list(importlib.metadata.entry_points(group=EVENT_ENTRY_POINT_GROUP))
     except Exception:  # noqa: BLE001 - 元数据损坏不该阻断启动/自检
         return []
+    return [ep for ep in eps if entry_point_allowed(str(getattr(ep, "name", "") or ""))]
 
 
 def _split_entry_point_name(raw: str) -> tuple[str, str] | None:

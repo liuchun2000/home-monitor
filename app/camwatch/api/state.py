@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from typing import Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
 from fastapi import Depends
 
@@ -32,6 +32,11 @@ from ..storage import Storage
 from ..vision.detector import Detector
 from ..vision.vlm import VlmAnalyzer
 from ..vision.vlm_executor import GlobalVlmExecutor
+
+if TYPE_CHECKING:
+    from ..ha import HaDiscoveryService
+    from ..pets import PetPresenceService
+    from ..sensors import SensorFusionService
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +88,16 @@ class AppState:
     # 1.4：已订阅的第三方事件处理器元信息与加载/契约错误（camwatch.events entry_points）
     event_subscribers: list[dict[str, Any]] = field(default_factory=list)
     event_subscriber_errors: dict[str, str] = field(default_factory=dict)
+    # 1.5：契约深度校验报告 / 实现来源审计 / 守卫代理统计（供 /api/health 暴露）
+    component_validations: dict[str, dict[str, Any]] = field(default_factory=dict)
+    component_sources: dict[str, dict[str, Any]] = field(default_factory=dict)
+    component_guards: dict[str, Any] = field(default_factory=dict)
+    # M4：宠物丢失跨摄像头状态机（可选仓储能力 PetRepository；缺席时 available=False）
+    pets: PetPresenceService | None = None
+    # M6：外部传感器输入与 VLM 融合（可选仓储能力 SensorRepository；缺席时 available=False）
+    sensors: SensorFusionService | None = None
+    # M7：Home Assistant 原生集成（MQTT Discovery 发布；未启用时 running=False）
+    ha: HaDiscoveryService | None = None
 
     def component_status(self) -> dict[str, Any]:
         """真实可用性 + 插件可观测性：impls 反映实际生效实现，失败原因写进 errors。"""
@@ -120,6 +135,17 @@ class AppState:
             )
             for k in COMPONENT_KINDS
         }
+        guards: dict[str, Any] = {}
+        for key, guard in self.component_guards.items():
+            if isinstance(guard, dict):
+                guards[key] = dict(guard)
+                continue
+            stats = getattr(guard, "stats", None)
+            if callable(stats):
+                try:
+                    guards[key] = dict(stats())
+                except Exception:  # noqa: BLE001 - 统计失败不影响健康接口
+                    guards[key] = {}
         return {
             "pose_ready": self.pose is not None,
             "face_ready": self.face is not None,
@@ -132,6 +158,10 @@ class AppState:
             "available": {kind: available(kind) for kind in COMPONENT_KINDS},
             # 组件可选能力：face_library=当前 face 组件是否实现 FaceLibrary（家人库管理）
             "capabilities": {"face_library": supports_face_library(self.face)},
+            # 1.5：结构化契约校验报告、实现来源审计、守卫运行态（熔断/违约/失败计数）
+            "validation": {k: dict(v) for k, v in self.component_validations.items()},
+            "sources": {k: dict(v) for k, v in self.component_sources.items()},
+            "guards": guards,
         }
 
     def shutdown(self) -> None:
@@ -153,6 +183,15 @@ class AppState:
             ("face_gate", self.face_gate_policy),
         ):
             _close_component(name, comp)
+        # M7：先停 HA Discovery 发布（退订事件并发离线可用性），再停传感器与宠物。
+        if self.ha is not None:
+            self.ha.close()
+        # M6：先停传感器 MQTT 订阅，再停宠物后台评估线程、关闭总线与数据库。
+        if self.sensors is not None:
+            self.sensors.close()
+        # M4：先停宠物后台评估线程并取消事件订阅，再关闭总线与数据库。
+        if self.pets is not None:
+            self.pets.close()
         if self.event_bus is not None:
             self.event_bus.close()
         self.db.close()

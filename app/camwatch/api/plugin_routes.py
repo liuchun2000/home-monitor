@@ -21,7 +21,13 @@
 ``@router.get("/status")``）。固定前缀保证所有插件接口都落在 ``/api`` 下，被现有鉴权
 中间件（Cookie + CSRF / Bearer）统一保护，插件无法绕开登录。
 
-单个插件导入或契约校验失败只记录到 ``snapshot()["errors"]`` 并告警，不影响主应用启动。
+单个插件导入或契约校验失败、名字非法/同名冲突、路由越界或 UI 与路由不一致只记录到
+``snapshot()["errors"]`` 并告警，跳过该插件，不影响主应用启动。安全边界：
+  - 插件名仅允许 ``[a-z][a-z0-9_-]{0,63}``，所有路由固定挂到 ``/api/plugins/<name>``，
+    禁止 ``..``/``.`` 段、反斜杠与重复路径，无法越出自身命名空间；
+  - 同名插件（多个 ``routes.<name>`` entry_points）全部拒绝，避免路由/面板互相覆盖；
+  - 面板入口固定为 ``/api/plugins/<name>/ui.js``，``UI`` 只能声明 ``label``/``hint``，
+    声明 UI 的插件必须自己注册 ``GET /ui.js``；宿主/插件路由受同一鉴权中间件保护。
 前端通过 ``GET /api/plugins`` 取清单，对声明了 ``UI`` 的插件动态 ``import()`` 其
 ``/api/plugins/<name>/ui.js`` 并调用导出的 ``mount(ctx)``。
 """
@@ -30,6 +36,7 @@ from __future__ import annotations
 
 import importlib.metadata
 import logging
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -42,6 +49,10 @@ logger = logging.getLogger(__name__)
 ENTRY_POINT_GROUP = "camwatch.routes"
 PLUGIN_ROUTE_PREFIX = "/api/plugins/"
 UI_ENTRY_SUFFIX = "/ui.js"
+# 插件名同时用于路由前缀、前端视图 id 与面板入口 URL：严格白名单避免路径遍历/选择器注入。
+PLUGIN_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
+# UI 仅作为导航元数据；入口 URL 由宿主按 name 固定生成，插件不可改写。
+UI_ALLOWED_KEYS = frozenset({"label", "hint"})
 
 
 @dataclass(frozen=True)
@@ -89,34 +100,123 @@ def _entry_points() -> Any:
         return ()
 
 
+def _normalize_plugin_name(raw: str) -> tuple[str | None, str]:
+    """从 entry point 名 ``routes.<name>`` 解析并校验插件名；非法返回显式原因。"""
+    if not raw.lower().startswith("routes."):
+        return None, ""
+    name = raw.split(".", 1)[1].strip().lower()
+    if not name:
+        return None, f"插件路由入口 {raw!r} 缺少 <name>（约定 routes.<name>）"
+    if not PLUGIN_NAME_RE.fullmatch(name):
+        return None, (
+            f"插件路由名 {name!r} 非法：须以小写字母开头，仅含小写字母/数字/_/-，"
+            "长度 1~64（用于路由前缀与前端面板标识，禁止路径遍历/特殊字符）"
+        )
+    return name, ""
+
+
+def _validate_router(router_obj: Any, name: str) -> tuple[APIRouter, bool]:
+    """校验插件 router 的路径安全边界与路由冲突，返回 (router, 是否提供 GET /ui.js)。
+
+    规则：
+      - 必须是 APIRouter 且至少注册一条路由；
+      - 每个路径必须以 ``/`` 开头，禁止 ``.`` / ``..`` 段、``//``、反斜杠与控制字符，
+        保证固定前缀 ``/api/plugins/<name>`` 不可被越出；
+      - 同一 router 内 ``(method, path)`` 不得重复注册（否则后者被静默遮蔽）；
+      - ``/ui.js`` 为前端面板保留入口，仅接受 GET 路由（组合后即 ``/api/plugins/<name>/ui.js``）。
+    """
+    if not isinstance(router_obj, APIRouter):
+        raise ValueError("插件路由模块需暴露 router: APIRouter")
+    routes = list(getattr(router_obj, "routes", None) or [])
+    if not routes:
+        raise ValueError(f"插件路由 {name!r} 的 router 未注册任何路由")
+    seen: set[tuple[str, str]] = set()
+    ui_ready = False
+    for route in routes:
+        path = str(getattr(route, "path", "") or "")
+        if not path.startswith("/"):
+            raise ValueError(f"插件路由路径非法（必须以 / 开头）: {path!r}")
+        if "\\" in path or "//" in path or any(ord(ch) < 32 for ch in path):
+            raise ValueError(f"插件路由路径非法（含越界/控制字符）: {path!r}")
+        segments = [seg for seg in path.split("/") if seg]
+        if any(seg in (".", "..") for seg in segments):
+            raise ValueError(f"插件路由路径越界（禁止 . / .. 段）: {path!r}")
+        methods = {str(m).upper() for m in (getattr(route, "methods", None) or {"GET"})}
+        for method in sorted(methods):
+            key = (method, path)
+            if key in seen:
+                raise ValueError(f"插件路由冲突：{method} {path} 重复注册")
+            seen.add(key)
+        if path == UI_ENTRY_SUFFIX and "GET" in methods:
+            ui_ready = True
+    return router_obj, ui_ready
+
+
+def _validate_ui(ui: Any, name: str, *, ui_route_ready: bool) -> dict[str, Any]:
+    """校验可选 UI 声明并返回元数据；入口 URL 固定由宿主生成，不接受插件自定义。"""
+    if ui is None:
+        return {}
+    if not isinstance(ui, dict):
+        raise ValueError("UI 声明必须是 dict（可选键 label / hint）")
+    extra = sorted(set(ui.keys()) - UI_ALLOWED_KEYS)
+    if extra:
+        raise ValueError(
+            f"UI 声明含不支持的键 {extra}：仅允许 label / hint；"
+            f"面板入口固定为 {PLUGIN_ROUTE_PREFIX}{name}{UI_ENTRY_SUFFIX}，不可由插件改写"
+        )
+    ui_meta = dict(ui)
+    if ui_meta and not ui_route_ready:
+        raise ValueError(
+            f"插件声明了 UI 但 router 未提供 GET {UI_ENTRY_SUFFIX}（前端固定入口 "
+            f"{PLUGIN_ROUTE_PREFIX}{name}{UI_ENTRY_SUFFIX}）；请在该插件 router 注册 GET /ui.js"
+        )
+    return ui_meta
+
+
 def discover_plugin_routes() -> APIRouter:
     """加载所有 ``routes.<name>`` entry_points，返回聚合后的插件路由。
 
-    每个插件挂到 ``/api/plugins/<name>``；不兼容契约或加载失败记入 errors 并跳过。
-    调用会刷新模块级快照，``/api/plugins`` 与 ``/api/health`` 读它。
+    每个插件挂到 ``/api/plugins/<name>``；名字非法、同名冲突、契约不兼容、路由越界/冲突
+    或 UI 与路由不一致时记入 errors 并跳过。调用会刷新模块级快照，``/api/plugins`` 与
+    ``/api/health`` 读它。
     """
     global _loaded, _errors
     aggregated = APIRouter()
     loaded: list[LoadedPluginRoute] = []
     errors: dict[str, str] = {}
+
+    # 先按规范化名字分组：同名入口（多发行包/重复声明）全部拒绝，避免任一插件抢占
+    # /api/plugins/<name> 路由或前端面板；名字非法同样显式记错。
+    groups: dict[str, list[Any]] = {}
     for ep in _entry_points():
         raw = str(getattr(ep, "name", "") or "")
         if not raw.lower().startswith("routes."):
             continue
-        name = raw.split(".", 1)[1].strip().lower()
-        if not name:
+        name, problem = _normalize_plugin_name(raw)
+        if name is None:
+            key = raw or "<unnamed>"
+            errors[key] = problem
+            logger.warning("插件路由入口 %s 非法，已跳过: %s", key, problem)
             continue
+        groups.setdefault(name, []).append(ep)
+
+    for name, eps in groups.items():
+        if len(eps) > 1:
+            errors[name] = (
+                f"插件路由同名冲突：存在 {len(eps)} 个同名入口 routes.{name}，"
+                "为避免路由与前端面板相互覆盖已全部跳过（请卸载或改名其中一个）"
+            )
+            logger.warning("插件路由名 %s 冲突（%d 个同名入口），已全部跳过", name, len(eps))
+            continue
+        ep = eps[0]
         try:
             mod = ep.load()
-            router_obj = getattr(mod, "router", None)
-            if not isinstance(router_obj, APIRouter):
-                raise ValueError("插件路由模块需暴露 router: APIRouter")
+            router_obj, ui_route_ready = _validate_router(getattr(mod, "router", None), name)
             declared = registry.contract_of(mod) or registry.contract_of(router_obj)
             ok, reason = registry.check_contract(declared)
             if not ok:
                 raise registry.PluginContractError(f"routes 插件 {name!r} 契约不兼容: {reason}")
-            ui = getattr(mod, "UI", None)
-            ui_meta = ui if isinstance(ui, dict) else {}
+            ui_meta = _validate_ui(getattr(mod, "UI", None), name, ui_route_ready=ui_route_ready)
             label = str(ui_meta.get("label") or name)
             hint = str(ui_meta.get("hint") or "")
             aggregated.include_router(

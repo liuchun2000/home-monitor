@@ -29,6 +29,20 @@ class SyntheticStream:
         self._frame_no = 0
         self._last_error = ""
         self._opened = True
+        # 与 VideoStream 对齐的健康参数默认值；宿主可通过 configure_health 下发覆盖
+        self.max_age_s = 0.0
+        self.max_consecutive_failures = 3
+        self.failure_burst = 5
+        self.failure_window_s = 60.0
+        self.frozen_timeout_s = 90.0
+
+    def configure_health(self, config: Any) -> None:
+        """可选能力 ``ConfigurableStreamSource``：接收宿主健康参数。"""
+        self.max_age_s = max(0.0, float(config.max_age_s))
+        self.max_consecutive_failures = max(1, int(config.max_consecutive_failures))
+        self.failure_burst = max(1, int(config.failure_burst))
+        self.failure_window_s = max(1.0, float(config.failure_window_s))
+        self.frozen_timeout_s = max(0.0, float(config.frozen_timeout_s))
 
     # ---------------------------------------------------------------- lifecycle
     @property

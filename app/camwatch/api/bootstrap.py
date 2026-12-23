@@ -59,6 +59,10 @@ class _Assembler:
         self.component_errors: dict[str, str] = {}
         self.effective_impls: dict[str, str | None] = {k: None for k in DEFAULT_IMPL}
         self.component_contracts: dict[str, str | None] = {k: None for k in DEFAULT_IMPL}
+        # 1.5：契约深度校验报告 / 实现来源审计 / 守卫代理（供 /api/health 与 --check）
+        self.component_validations: dict[str, dict[str, Any]] = {}
+        self.component_sources: dict[str, dict[str, Any]] = {}
+        self.component_guards: dict[str, Any] = {}
         # 1.4：第三方事件订阅结果（camwatch.events entry_points，按事件名/订阅者名记录）
         self.event_subscribers: list[dict[str, Any]] = []
         self.event_errors: dict[str, str] = {}
@@ -67,12 +71,56 @@ class _Assembler:
         self.effective_impls[kind] = None
         self.component_contracts[kind] = None
 
+    def _guard(
+        self, kind: str, comp: Any, resolved_name: str, declared: str | None,
+        *, key: str | None = None,
+    ) -> Any:
+        """契约深度校验 + 来源审计 + 守卫代理（1.5）。
+
+        校验不通过（含 async 契约方法）抛 ``PluginContractError`` 交给调用方走降级；
+        通过则包装为 ``ComponentGuard``（异常归一化/返回值校验/熔断/close 超时）。
+        """
+        from ..guards import guard_component
+        from ..registry import PluginContractError, component_source, validate_component
+
+        report = validate_component(
+            kind, comp, name=resolved_name, contract=declared, deep=True
+        )
+        slot = key or kind
+        self.component_validations[slot] = report.as_dict()
+        if not report.ok:
+            errors = [i for i in report.issues if i.severity == "error"]
+            detail = "；".join(
+                f"{i.method or '契约'}: {i.message}" for i in errors
+            )
+            if any(i.code in ("signature", "async_method") for i in errors):
+                detail = f"契约方法签名不兼容: {detail}"
+            close = getattr(comp, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:  # noqa: BLE001 - 拒绝阶段关闭失败不覆盖原错误
+                    pass
+            raise PluginContractError(
+                f"{kind} 实现 {resolved_name!r} 契约结构不兼容: {detail}", declared=declared
+            )
+        self.component_sources[slot] = component_source(kind, resolved_name)
+        guard = guard_component(
+            kind, comp, name=resolved_name, contract=declared,
+            failure_threshold=self.s.component_guard_threshold,
+            cooldown_s=self.s.component_guard_cooldown_s,
+            close_timeout_s=self.s.component_guard_close_timeout_s,
+        )
+        self.component_guards[slot] = guard
+        return guard
+
     def resolve(self, kind: str, name: str, *, fallback_to_default: bool) -> Any:
         """按注册点装配组件；契约解析与校验统一委托 registry，失败走降级路径。
 
         契约不兼容的插件在构造前即被拒绝（工厂体不会执行）；若工厂未声明而组件
         类/实例声明了不兼容契约，则先调用可选 close() 再拒绝。未声明在 1.x 期间
-        按兼容处理并告警一次，contracts 记为 "undeclared"。
+        按兼容处理并告警一次，contracts 记为 "undeclared"。1.5 起装配成功后经
+        ``_guard`` 做结构化校验、记录来源并包装 ComponentGuard。
         """
         from ..registry import build_component_info
 
@@ -82,9 +130,10 @@ class _Assembler:
             comp, declared, resolved_name = build_component_info(
                 kind, name, s, default=default
             )
+            guarded = self._guard(kind, comp, resolved_name, declared)
             self.component_contracts[kind] = declared or "undeclared"
             self.effective_impls[kind] = resolved_name
-            return comp
+            return guarded
         except Exception as exc:  # noqa: BLE001
             self.component_errors[kind] = str(exc)
             if not fallback_to_default:
@@ -96,6 +145,7 @@ class _Assembler:
                 comp, declared, resolved_name = build_component_info(
                     kind, "", s, default=default
                 )
+                guarded = self._guard(kind, comp, resolved_name, declared)
             except Exception as exc2:  # noqa: BLE001 - 默认实现也失败时不能让启动崩溃
                 self.component_errors[kind] = f"{exc}；默认实现 {default} 亦不可用: {exc2}"
                 logger.warning(
@@ -105,7 +155,95 @@ class _Assembler:
                 return None
             self.effective_impls[kind] = resolved_name
             self.component_contracts[kind] = declared or self.contract_version
-            return comp
+            return guarded
+
+    def resolve_chain(
+        self, kind: str, single_name: str, names: list[str], *, fallback_to_default: bool = True
+    ) -> Any:
+        """failover 多实现装配（1.5）：`CAMWATCH_<KIND>_IMPLS` 非空时构建有序链。
+
+        每个成员独立解析/深校验/守卫包装；单个成员失败记入 component_errors 并跳过，
+        全部失败时走单实现解析（回退默认实现）。健康接口的 validation/sources/guards
+        写入聚合信息（含 members 明细）。
+        """
+        if not names:
+            return self.resolve(kind, single_name, fallback_to_default=fallback_to_default)
+        from ..failover import FailoverChain
+        from ..guards import guard_component
+        from ..registry import (
+            PluginContractError,
+            build_component_info,
+            component_source,
+            validate_component,
+        )
+
+        s = self.s
+        members: list[Any] = []
+        resolved: list[str] = []
+        guards: list[Any] = []
+        reports: list[dict[str, Any]] = []
+        sources: list[dict[str, Any]] = []
+        contracts: list[str | None] = []
+        for name in names:
+            try:
+                raw, declared, resolved_name = build_component_info(
+                    kind, name, s, default=self.default_impl[kind]
+                )
+                report = validate_component(
+                    kind, raw, name=resolved_name, contract=declared, deep=True
+                )
+                reports.append(report.as_dict())
+                if not report.ok:
+                    detail = "；".join(
+                        f"{i.method or '契约'}: {i.message}"
+                        for i in report.issues if i.severity == "error"
+                    )
+                    close = getattr(raw, "close", None)
+                    if callable(close):
+                        try:
+                            close()
+                        except Exception:  # noqa: BLE001 - 拒绝阶段关闭失败不覆盖原错误
+                            pass
+                    raise PluginContractError(
+                        f"{kind} 实现 {resolved_name!r} 契约结构不兼容: {detail}",
+                        declared=declared,
+                    )
+                guard = guard_component(
+                    kind, raw, name=resolved_name, contract=declared,
+                    failure_threshold=s.component_guard_threshold,
+                    cooldown_s=s.component_guard_cooldown_s,
+                    close_timeout_s=s.component_guard_close_timeout_s,
+                )
+            except Exception as exc:  # noqa: BLE001 - 单个成员失败不阻断其它成员
+                self.component_errors[f"{kind}:{name}"] = str(exc)
+                logger.warning("%s 实现 %r 不可用，已跳过: %s", kind, name, exc)
+                continue
+            members.append(guard)
+            guards.append(guard)
+            resolved.append(resolved_name)
+            contracts.append(declared)
+            sources.append(component_source(kind, resolved_name))
+        if not members:
+            logger.warning("%s 多实现配置 %r 均不可用，回退默认/单实现", kind, names)
+            return self.resolve(kind, "", fallback_to_default=fallback_to_default)
+        chain = FailoverChain(kind, guards, resolved)
+        if len(members) == 1:
+            chain = FailoverChain(kind, guards, resolved)  # 保持 failover 统计结构一致
+        self.effective_impls[kind] = ",".join(resolved)
+        self.component_contracts[kind] = contracts[0] or "undeclared"
+        self.component_validations[kind] = {
+            "kind": kind.lower(), "name": ",".join(resolved),
+            "contract": contracts[0], "ok": True, "status": "ok", "deep": True,
+            "issues": [], "members": reports,
+        }
+        self.component_sources[kind] = {
+            "kind": kind.lower(), "name": ",".join(resolved),
+            "builtin": all(bool(src.get("builtin")) for src in sources),
+            "module": "", "distribution": "", "version": "",
+            "members": sources,
+        }
+        self.component_guards[kind] = chain
+        return chain
 
     def resolve_lazy(self, kind: str, name: str) -> None:
         """解析并校验「延迟构造」类实现（stream/tracker/clip_encoder），不构造实例。
@@ -114,13 +252,18 @@ class _Assembler:
         此处只做解析与契约校验并写入可观测字段；构造期再次经 registry 校验，
         插件不可用会在实际使用点退回到内置默认并告警。
         """
-        from ..registry import resolve_checked
+        from ..registry import component_source, resolve_checked
 
         default = self.default_impl[kind]
         try:
             info = resolve_checked(kind, name, default=default)
             self.component_contracts[kind] = info.contract or "undeclared"
             self.effective_impls[kind] = info.name
+            self.component_validations[kind] = {
+                "kind": kind, "name": info.name, "contract": info.contract,
+                "ok": True, "status": "lazy", "deep": False, "issues": [],
+            }
+            self.component_sources[kind] = component_source(kind, info.name)
         except Exception as exc:  # noqa: BLE001
             self.component_errors[kind] = str(exc)
             logger.warning("%s 实现 %r 不可用，使用默认 %s: %s", kind, name, default, exc)
@@ -142,6 +285,10 @@ class _Assembler:
             try:
                 comp, declared, resolved_name = build_component_info(
                     "notifier", name, s, default=self.default_impl["notifier"]
+                )
+                comp = self._guard(
+                    "notifier", comp, resolved_name, declared,
+                    key=f"notifier:{name}",
                 )
             except Exception as exc:  # noqa: BLE001 - 单个通道失败不阻断其它通道
                 self.component_errors[f"notifier:{name}"] = str(exc)
@@ -189,16 +336,34 @@ class _Assembler:
             stream_factory = lambda: SyntheticStream()
             self.effective_impls["stream"] = "synthetic"
             self.component_contracts["stream"] = self.contract_version
+            # 1.5：演示模式的四个 Stub 视觉组件同样经校验与守卫包装，健康接口口径一致
+            detector = self._guard("detector", detector, "stub", self.contract_version)
+            vlm = self._guard("vlm", vlm, "stub", self.contract_version)
+            pose = self._guard("pose", pose, "stub", self.contract_version)
+            face = self._guard("face", face, "stub", self.contract_version)
             for kind in ("detector", "vlm", "pose", "face"):
                 self.effective_impls[kind] = "stub"
                 self.component_contracts[kind] = self.contract_version
+                self.component_sources[kind] = {
+                    "kind": kind, "name": "stub", "builtin": True,
+                    "module": __name__, "distribution": "camwatch",
+                    "version": self.contract_version,
+                }
         else:
             # B3：视觉/通知五类组件经注册点装配（内置默认实现 + 第三方 entry_points）；
             # face_gate 策略在 if/else 外统一装配，演示模式也可替换。
             # 关键组件（detector/vlm/notifier）失败退回默认；可选初筛（pose/face）失败
             # 置 None 退回 P0 行为，与 D3 语义一致；所有失败原因写进 component_errors。
-            detector = self.resolve("detector", s.detector_impl, fallback_to_default=True)
-            vlm = self.resolve("vlm", s.vlm_impl, fallback_to_default=True)
+            from ..registry import parse_component_impls
+
+            detector = self.resolve_chain(
+                "detector", s.detector_impl, parse_component_impls(s, "detector"),
+                fallback_to_default=True,
+            )
+            vlm = self.resolve_chain(
+                "vlm", s.vlm_impl, parse_component_impls(s, "vlm"),
+                fallback_to_default=True,
+            )
             if s.pose_enabled:
                 pose = self.resolve("pose", s.pose_impl, fallback_to_default=False)
             if s.face_enabled:
@@ -217,7 +382,9 @@ class _Assembler:
         def _make_track_detector() -> Any:
             from ..registry import build_component
 
-            comp, _ = build_component("detector", "", s, default=self.default_impl["detector"])
+            comp, _ = build_component(
+                "detector", "", s, default=self.default_impl["detector"], wrap_guard=True
+            )
             return comp
 
         return (
@@ -277,13 +444,25 @@ class _Assembler:
 
         # D2：事件总线。通知策略订阅者优先级最高（裁决只做一次且先于其它副作用），
         # on_incident 适配为总线派发，Supervisor/Sampler/worker 无需感知总线存在。
-        event_bus = EventBus()
+        bus_error = ""
+        try:
+            event_bus = EventBus(
+                async_mode=s.event_bus_mode or "sync",
+                max_queue=s.event_bus_max_queue,
+                handler_warn_s=s.event_handler_warn_s,
+            )
+        except ValueError as exc:
+            bus_error = str(exc)
+            logger.warning("事件总线配置非法，退回同步模式: %s", exc)
+            event_bus = EventBus()
         event_bus.subscribe(INCIDENT_EVENT, policy_notifier.publish, priority=100)
         # 1.4：第三方事件订阅（camwatch.events entry_points）；默认 priority=0 在通知策略
         # 之后收到已裁决放行的事件，加载/契约失败只记 event_errors 并跳过。
         loaded, errors = discover_event_subscribers(event_bus)
         self.event_subscribers = [sub.as_dict() for sub in loaded]
         self.event_errors = errors
+        if bus_error:
+            self.event_errors["event_bus"] = bus_error
         return notifier, policy_notifier, notifier_members, event_bus
 
     def component_members(self, notifier_members: list[str]) -> dict[str, list[str]]:
@@ -335,6 +514,12 @@ def build_state(settings: Settings | None = None, *, db: Storage | None = None) 
         db, notify_policy_engine
     )
     on_incident = event_bus.emit_incident
+    # M4：宠物丢失跨摄像头状态机（可选仓储能力 PetRepository；缺席时自动降级为不可用）。
+    # 订阅 incident 事件并按配置启后台评估线程；AppState.shutdown() 统一 close。
+    from ..pets import PetPresenceService
+
+    pets = PetPresenceService(s, db, event_bus)
+    pets.start()
 
     # D 组：事件触发录像（门控通过即录片段）+ 保留策略；ffmpeg 缺失时自动降级为不录制。
     recorder = RecordingManager(s, db)
@@ -347,6 +532,18 @@ def build_state(settings: Settings | None = None, *, db: Storage | None = None) 
         track_factory=track_factory, pose=pose, face=face,
         on_incident=on_incident, recorder=recorder, face_gate_policy=face_gate_policy,
     )
+    # M6：外部传感器输入与 VLM 融合（可选仓储能力 SensorRepository；按配置启 MQTT 订阅）。
+    from ..sensors import SensorFusionService
+
+    sensors = SensorFusionService(
+        s, db, event_bus, worker_lookup=lambda: supervisor.workers
+    )
+    sensors.start()
+    # M7：Home Assistant 原生集成：MQTT Discovery 发布（默认关；复用 MQTT 连接配置）+ 事件订阅推送。
+    from ..ha import HaDiscoveryService
+
+    ha = HaDiscoveryService(s, db, event_bus, notifier=notifier)
+    ha.start()
     return AppState(
         s, db, detector, vlm_for_workers, supervisor, stub, pose, face,
         face_gate_policy=face_gate_policy, notifier=notifier,
@@ -361,4 +558,10 @@ def build_state(settings: Settings | None = None, *, db: Storage | None = None) 
         component_members=assembler.component_members(notifier_members),
         event_subscribers=assembler.event_subscribers,
         event_subscriber_errors=assembler.event_errors,
+        component_validations=assembler.component_validations,
+        component_sources=assembler.component_sources,
+        component_guards=assembler.component_guards,
+        pets=pets,
+        sensors=sensors,
+        ha=ha,
     )

@@ -83,7 +83,7 @@ def test_builtin_notify_policy_kind() -> None:
     assert registry.DEFAULT_IMPL["notify_policy"] == "default"
     assert "default" in registry.available("notify_policy")
     info = registry.preflight("notify_policy", "")
-    assert info["compatible"] is True and info["contract"] == "1.4"
+    assert info["compatible"] is True and info["contract"] == "1.5"
     assert "notify_policy" in COMPONENT_KINDS
     assert len(COMPONENT_KINDS) == 10
     assert isinstance(DefaultNotifyPolicy(), NotifyPolicy)
@@ -186,10 +186,10 @@ def test_entrypoint_policy_assembled_and_health(use_impl: Any) -> None:
         assert "notify_policy" not in state.component_errors, state.component_errors
         comp = state.component_status()
         assert comp["impls"]["notify_policy"] == "__fake_policy__"
-        assert comp["contracts"]["notify_policy"] == "1.4"
-        assert comp["contract_version"] == "1.4"
+        assert comp["contracts"]["notify_policy"] == "1.5"
+        assert comp["contract_version"] == "1.5"
         assert isinstance(state.notifier, PolicyNotifier)
-        assert type(state.notifier._engine).__name__ == "AlwaysPassPolicy"
+        assert type(state.notifier._engine.inner).__name__ == "AlwaysPassPolicy"
         # 默认策略下 enabled 的 default_policy 会走引擎裁决；reason 来自自定义策略
         inc = _incident(severity="critical")
         state.notifier.publish(inc)
@@ -220,8 +220,8 @@ def test_incompatible_policy_rejected_and_falls_back(
         assert "主版本不兼容" in state.component_errors["notify_policy"]
         comp = state.component_status()
         assert comp["impls"]["notify_policy"] == "default"
-        assert comp["contracts"]["notify_policy"] == "1.4"
-        assert type(state.notifier._engine).__name__ == "DefaultNotifyPolicy"
+        assert comp["contracts"]["notify_policy"] == "1.5"
+        assert type(state.notifier._engine.inner).__name__ == "DefaultNotifyPolicy"
     finally:
         state.shutdown()
         shutil.rmtree(tmp, ignore_errors=True)
@@ -238,7 +238,7 @@ def test_constructor_error_falls_back_to_default(use_impl: Any) -> None:
         assert "notify_policy" in state.component_errors
         comp = state.component_status()
         assert comp["impls"]["notify_policy"] == "default"
-        assert type(state.notifier._engine).__name__ == "DefaultNotifyPolicy"
+        assert type(state.notifier._engine.inner).__name__ == "DefaultNotifyPolicy"
     finally:
         state.shutdown()
         shutil.rmtree(tmp, ignore_errors=True)

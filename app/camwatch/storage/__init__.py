@@ -22,11 +22,14 @@ from .protocols import (
     DashboardRepository,
     EvaluationRepository,
     IncidentRepository,
+    PetRepository,
     RuleRepository,
+    SensorRepository,
     SessionRepository,
     SpaceRepository,
     Storage,
     UserRepository,
+    ZoneRepository,
 )
 from .sqlite import DASHBOARD_MAX_CAMERAS, SCHEMA_VERSION, Database
 
@@ -34,6 +37,7 @@ __all__ = [
     "Database", "SCHEMA_VERSION", "DASHBOARD_MAX_CAMERAS",
     "SpaceRepository", "CameraRepository", "DashboardRepository", "RuleRepository",
     "IncidentRepository", "EvaluationRepository", "UserRepository", "SessionRepository",
-    "CooldownRepository", "Storage",
+    "CooldownRepository", "PetRepository", "ZoneRepository", "SensorRepository",
+    "Storage",
     "StorageConfigError", "available_backends", "build_storage", "validate_storage",
 ]

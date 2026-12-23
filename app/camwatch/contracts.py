@@ -425,6 +425,111 @@ class FaceDecision(StrEnum):
     SKIP = "skip"
 
 
+@runtime_checkable
+class FaceAssessmentView(Protocol):
+    """人脸识别结果的只读视图（``FaceGateContext.fa``；宿主传入 ``FaceAssessment``）。"""
+
+    @property
+    def known(self) -> bool: ...
+
+    @property
+    def unknown(self) -> bool: ...
+
+    @property
+    def best_name(self) -> str: ...
+
+    @property
+    def similarity(self) -> float: ...
+
+    @property
+    def faces(self) -> int: ...
+
+    @property
+    def reason(self) -> str: ...
+
+    @property
+    def gallery_size(self) -> int: ...
+
+    @property
+    def per_face(self) -> list[dict[str, Any]]: ...
+
+    @property
+    def reference_photos(self) -> list[dict[str, Any]]: ...
+
+    @property
+    def embeddings(self) -> list[Any]: ...
+
+    def as_dict(self) -> dict[str, Any]: ...
+
+
+@runtime_checkable
+class FaceRuleView(Protocol):
+    """人脸门控读取的规则只读视图（``FaceGateContext.rule``；宿主传入 ``EventRule``）。"""
+
+    @property
+    def id(self) -> str: ...
+
+    @property
+    def name(self) -> str: ...
+
+    @property
+    def face_threshold(self) -> float: ...
+
+    @property
+    def face_empty_as_stranger(self) -> bool: ...
+
+    @property
+    def face_authoritative(self) -> bool: ...
+
+
+@runtime_checkable
+class IdentityAnchorView(Protocol):
+    """轨迹身份锚点只读视图（``FaceGateContext.id_dec.anchor``）。"""
+
+    @property
+    def label(self) -> str: ...
+
+    @property
+    def kind(self) -> str: ...
+
+    @property
+    def similarity(self) -> float: ...
+
+    @property
+    def face_px(self) -> float: ...
+
+    @property
+    def det_score(self) -> float: ...
+
+    @property
+    def hits(self) -> int: ...
+
+    def as_dict(self) -> dict[str, Any]: ...
+
+
+@runtime_checkable
+class IdentityDecisionView(Protocol):
+    """轨迹身份决策只读视图（``FaceGateContext.id_dec``；可为 None）。"""
+
+    @property
+    def kind(self) -> str: ...
+
+    @property
+    def label(self) -> str: ...
+
+    @property
+    def source(self) -> str: ...
+
+    @property
+    def reason(self) -> str: ...
+
+    @property
+    def decided(self) -> bool: ...
+
+    @property
+    def anchor(self) -> IdentityAnchorView | None: ...
+
+
 def decision_from_note(note: dict[str, Any] | None) -> FaceDecision | None:
     """从 `gate_notes["face"]` 读取决策；缺字段或未知值返回 None。"""
     if not note:
@@ -456,17 +561,24 @@ class FaceGateContext:
     规则级阈值（face_threshold / face_empty_as_stranger / face_authoritative 等）
     随 `rule` 传入，全局参数随 `settings` 传入；策略对象本身无规则状态，
     因此进程级单例也能正确处理每条规则与摄像头级 overrides。
+
+    字段均使用公开契约类型/只读视图，第三方插件无需了解内部模型结构：
+      - ``fa``：``FaceAssessmentView``（宿主传入 ``FaceAssessment``）；
+      - ``hits``：``list[Detection]``（当前帧 person 检出，同 ``Detector.detect`` 输出）；
+      - ``rule``：``FaceRuleView``（宿主传入 ``EventRule``）；
+      - ``settings``：``SettingsView``（宿主传入 ``Settings``）；
+      - ``id_dec``：``IdentityDecisionView | None``（轨迹身份跟踪决策）。
     """
 
     camera_name: str
-    fa: Any
-    hits: list[Any]
-    rule: Any
-    settings: Any
+    fa: FaceAssessmentView
+    hits: list[Detection]
+    rule: FaceRuleView
+    settings: SettingsView
     band: float
     ceiling: float
     arbitration: bool
-    id_dec: Any = None
+    id_dec: IdentityDecisionView | None = None
     no_face_log: bool = False
 
 
@@ -497,6 +609,32 @@ class FaceGatePolicy(Protocol):
 
 
 # --------------------------------------------------------------------------- 结构类扩展点
+@dataclass(frozen=True)
+class StreamHealthConfig:
+    """宿主下发给流源的健康判定 / 重建参数快照（只读配置，不暴露内部 Settings）。
+
+    对应 ``_tune_stream`` 过去用 ``setattr`` 强灌的 5 个内部字段；现由可选能力
+    ``ConfigurableStreamSource.configure_health(config)`` 显式接收。
+    """
+
+    max_age_s: float = 0.0
+    max_consecutive_failures: int = 3
+    failure_burst: int = 5
+    failure_window_s: float = 60.0
+    frozen_timeout_s: float = 90.0
+
+
+@runtime_checkable
+class ConfigurableStreamSource(Protocol):
+    """``StreamSource`` 的可选能力：接收宿主健康参数（不是必需成员）。
+
+    实现 ``configure_health(config)`` 的流源会在构造后被宿主调用一次；未实现的流源
+    保持自身默认健康参数，宿主不再用 ``setattr`` 写入任何未声明的内部字段。
+    """
+
+    def configure_health(self, config: StreamHealthConfig) -> None: ...
+
+
 @runtime_checkable
 class StreamSource(Protocol):
     """摄像头流源：提供最新帧与健康观测（替代内置 ``VideoStream``）。
@@ -507,7 +645,9 @@ class StreamSource(Protocol):
         至少含 ``reconnects`` / ``last_frame_age_s`` 等键（缺失按 0）；
         宿主会把它同步到 ``/api/status``，并读取 ``buffer_s``/延迟队列等可选键；
       - ``close() -> None``：停止取帧并释放连接；
-      - 可选 ``ensure_fresh(max_age_s)``：宿主在需要时调用（缺失则跳过）。
+      - 可选 ``ensure_fresh(max_age_s)``：宿主在需要时调用（缺失则跳过）；
+      - 可选 ``configure_health(config: StreamHealthConfig) -> None``（见
+        ``ConfigurableStreamSource``）：接收重建寿命/失败阈值等健康参数。
     """
 
     def read(self, *, latest: bool = True) -> Any | None: ...
@@ -531,6 +671,38 @@ class ClipEncoder(Protocol):
     def write(self, frame: Any) -> None: ...
 
     def close(self) -> None: ...
+
+
+# --------------------------------------------------------------------------- 宠物 re-ID 扩展点（1.5 / M4）
+@runtime_checkable
+class PetObservationView(Protocol):
+    """宠物观测只读视图（re-ID 解析器输入；宿主实际传入 ``camwatch.models.PetObservation``）。
+
+    - ``space_id`` / ``camera_id``：观测归属空间与摄像头；
+    - ``species``：物种（已归一化为小写，如 cat / dog）；
+    - ``identity``：事件载荷或人工标注里自带的身份串（可为空）；
+    - ``incident_id`` / ``rule_id`` / ``ts``：来源事件与观测时刻（配置时区 ISO）。
+    """
+
+    space_id: str
+    camera_id: str
+    species: str
+    identity: str
+    ts: str
+    incident_id: str
+    rule_id: str
+
+
+class PetIdentityResolver(Protocol):
+    """个体 re-ID 解析器契约（entry_points 组 ``camwatch.pet_reid``）。
+
+    入口值可为实现 ``resolve(observation) -> str | None`` 的对象，或同签名可调用函数；
+    返回个体身份键（非空字符串，大小写不敏感）与 ``PetProfile.reid_key`` 匹配；
+    无法识别返回 None（退回物种级：仅匹配未设 reid_key 的档案）。
+    可选声明 ``camwatch_contract``（与插件组件同一套版本协商）。
+    """
+
+    def resolve(self, observation: PetObservationView) -> str | None: ...
 
 
 # --------------------------------------------------------------------------- 契约成员单一定义源
@@ -578,6 +750,10 @@ __all__ = [
     "supports_face_library",
     "Notifier", "NotifyPolicy", "NotifyDecision",
     "FaceDecision", "FaceGateContext", "FaceGateDecision", "FaceGateLog",
-    "FaceGatePolicy", "decision_from_note", "decision_from_rt",
-    "StreamSource", "Tracker", "ClipEncoder",
+    "FaceGatePolicy", "FaceAssessmentView", "FaceRuleView",
+    "IdentityAnchorView", "IdentityDecisionView",
+    "decision_from_note", "decision_from_rt",
+    "StreamSource", "ConfigurableStreamSource", "StreamHealthConfig",
+    "Tracker", "ClipEncoder",
+    "PetObservationView", "PetIdentityResolver",
 ]

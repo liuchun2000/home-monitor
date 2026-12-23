@@ -12,6 +12,15 @@
 
 from __future__ import annotations
 
-from ..contracts import ClipEncoder, StreamSource, Tracker
+from ..contracts import (
+    ClipEncoder,
+    ConfigurableStreamSource,
+    StreamHealthConfig,
+    StreamSource,
+    Tracker,
+)
 
-__all__ = ["StreamSource", "Tracker", "ClipEncoder"]
+__all__ = [
+    "StreamSource", "ConfigurableStreamSource", "StreamHealthConfig",
+    "Tracker", "ClipEncoder",
+]

@@ -26,8 +26,10 @@ ROOT = Path(__file__).resolve().parents[1]
         "supports_face_library",
         "Notifier", "NotifyDecision", "NotifyPolicy",
         "FaceDecision", "FaceGateContext", "FaceGateLog", "FaceGateDecision", "FaceGatePolicy",
+        "FaceAssessmentView", "FaceRuleView", "IdentityAnchorView", "IdentityDecisionView",
         "decision_from_note", "decision_from_rt",
-        "StreamSource", "Tracker", "ClipEncoder",
+        "StreamSource", "ConfigurableStreamSource", "StreamHealthConfig",
+        "Tracker", "ClipEncoder",
         "COMPONENT_KINDS", "ComponentKind",
     ],
 )
@@ -163,3 +165,30 @@ def test_importing_plugins_does_not_pull_internal_packages() -> None:
         capture_output=True, text=True, cwd=ROOT, check=False,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_face_gate_context_uses_public_views_not_any() -> None:
+    """FaceGateContext 的 fa/hits/rule/settings/id_dec 均收敛为公开契约类型/只读视图。"""
+    import typing
+
+    from camwatch.models import EventRule
+    from camwatch.vision.identity import AnchorState, IdentityDecision
+
+    hints = typing.get_type_hints(contracts.FaceGateContext)
+    assert hints["fa"] is contracts.FaceAssessmentView
+    assert hints["hits"] == list[contracts.Detection]
+    assert hints["rule"] is contracts.FaceRuleView
+    assert hints["settings"] is contracts.SettingsView
+    assert typing.get_args(hints["id_dec"]) == (contracts.IdentityDecisionView, type(None))
+    for field in ("fa", "hits", "rule", "settings", "id_dec"):
+        assert hints[field] is not Any, field
+
+    rule = EventRule(name="陌生人", face_threshold=0.5)
+    fa = contracts.FaceAssessment(faces=1, similarity=0.2)
+    anchor = AnchorState(camera_id="c1", track_id=1, label="陌生人", kind="stranger")
+    dec = IdentityDecision(kind="stranger", label="陌生人", source="anchor", anchor=anchor)
+    assert isinstance(rule, plugins.FaceRuleView) and rule.face_threshold == 0.5
+    assert isinstance(fa, plugins.FaceAssessmentView)
+    assert isinstance(anchor, plugins.IdentityAnchorView)
+    assert isinstance(dec, plugins.IdentityDecisionView)
+    assert isinstance(Settings(), plugins.SettingsView)

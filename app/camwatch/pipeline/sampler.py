@@ -22,10 +22,12 @@ from typing import Any, Callable
 
 from ..config import Settings
 from ..models import Camera, CameraStatus, EventRule, Incident, PipelineState, TriggerMode
+from ..sensors import restore_rule_sensors
 from ..storage import Storage
 from ..vision.detector import Detector
 from ..vision.identity import IdentityTracker
 from ..vision.vlm import VlmAnalyzer
+from ..zones import load_camera_zones, restore_rule_verdicts
 from .ring import FrameItem, FrameRing
 
 logger = logging.getLogger(__name__)
@@ -73,8 +75,11 @@ class CameraWorker(StreamMixin, ScheduleMixin, GateMixin, VlmMixin, EvidenceMixi
         on_incident: Callable[[Incident], Any] | None = None,
         recorder: Any = None,
         face_gate_policy: Any = None,
+        extra_closers: list[Any] | None = None,
     ) -> None:
         self.camera = camera
+        # 1.5：按摄像头覆盖构建的组件（pose/face/face_gate），worker 停止时统一 close()
+        self._extra_closers: list[Any] = list(extra_closers or [])
         self.settings = settings
         self.db = db
         self.detector = detector
@@ -101,6 +106,14 @@ class CameraWorker(StreamMixin, ScheduleMixin, GateMixin, VlmMixin, EvidenceMixi
     def _init_buffers(self, rules: list[EventRule], settings: Settings) -> None:
         """初始化规则运行时、帧缓冲与预取配置。"""
         self.runtimes: dict[str, RuleRuntime] = {r.id: RuleRuntime(r) for r in rules}
+        # M5：按摄像头+规则加载空间级区域（启用绑定+启用区域），并恢复 schedule 规则状态。
+        self.rule_zones: dict[str, Any] = load_camera_zones(self.db, self.camera.id, [r.id for r in rules])
+        for rid, rt in self.runtimes.items():
+            zone = self.rule_zones.get(rid)
+            rt.zone_id_applied = zone.id if zone is not None else ""
+        restore_rule_verdicts(self.db, settings, self.camera.id, self.runtimes)
+        # M6：恢复绑定区域最近传感器状态到规则运行时（不触发强制复核，避免启动即刷 VLM）。
+        restore_rule_sensors(self.db, self.camera.id, self.runtimes)
         # C1：仅当存在 motion 模式规则且全局开关开启时才算帧差，零多余开销。
         motion_rules = [r for r in rules if r.trigger_mode == TriggerMode.MOTION]
         self.motion_rules = motion_rules
@@ -168,13 +181,17 @@ class CameraWorker(StreamMixin, ScheduleMixin, GateMixin, VlmMixin, EvidenceMixi
         # track_factory 构造独立实例。绝不在此硬编码回退到 YoloDetector：否则第三方
         # detector 在开启跟踪时会被静默旁路，破坏组件可替换性。
         # 1.2：显式 CAMWATCH_TRACKER_IMPL 优先（工厂 (settings, camera) -> 跟踪器）
-        tracker_impl = (getattr(settings, "tracker_impl", "") or "").strip().lower()
+        from ..overrides import camera_override
+
+        override = camera_override(camera, "tracker")
+        tracker_impl = override or (getattr(settings, "tracker_impl", "") or "").strip().lower()
         if tracker_impl:
             from .. import registry
 
             try:
                 candidate, _ = registry.build_component(
-                    "tracker", tracker_impl, settings, camera, default="yolo"
+                    "tracker", tracker_impl, settings, camera, default="yolo",
+                    wrap_guard=True,
                 )
                 if hasattr(candidate, "track"):
                     self._track_detector = candidate
@@ -290,6 +307,14 @@ class CameraWorker(StreamMixin, ScheduleMixin, GateMixin, VlmMixin, EvidenceMixi
                 self.recorder.cancel_camera(self.camera.id)
             except Exception:  # noqa: BLE001
                 pass
+        for comp in getattr(self, "_extra_closers", []):
+            close = getattr(comp, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception as exc:  # noqa: BLE001 - 清理覆盖组件失败不影响停止
+                    logger.warning("摄像头 %s 覆盖组件关闭失败: %s", self.camera.id, exc)
+        self._extra_closers = []
         self._update_status(state=PipelineState.STOPPED, message="已停止")
 
 

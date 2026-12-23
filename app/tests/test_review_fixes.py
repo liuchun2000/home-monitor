@@ -218,7 +218,7 @@ def test_bad_shape_plugin_rejected_and_closed(monkeypatch: pytest.MonkeyPatch) -
         assert closed == [1], "拒绝前应调用可选 close()"
 
         state = build_state(s)
-        assert type(state.detector).__name__ == "YoloDetector"
+        assert type(state.detector.inner).__name__ == "YoloDetector"
         assert "缺少契约方法 detect" in state.component_errors["detector"]
         assert state.component_status()["impls"]["detector"] == "yolo"
     finally:

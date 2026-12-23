@@ -14,6 +14,9 @@ import * as routing from './modules/routing.js';
 import * as status from './modules/status.js';
 import * as spaces from './modules/spaces.js';
 import * as cameras from './modules/cameras.js';
+import * as pets from './modules/pets.js';
+import * as zones from './modules/zones.js';
+import * as sensors from './modules/sensors.js';
 import * as onvif from './modules/onvif.js';
 import * as rules from './modules/rules.js';
 import * as incidents from './modules/incidents.js';
@@ -28,7 +31,7 @@ const { loadRuleDefaults } = rules;
 const { loadView } = routing;
 
 /* 暴露给 HTML 内联事件处理器 / 动态渲染的 onclick 字符串（拆分前为全局函数）。 */
-const MODULES = { core, auth, media, dashboard, routing, status, spaces, cameras, onvif, rules, incidents, faces, evaluation, plugins };
+const MODULES = { core, auth, media, dashboard, routing, status, spaces, cameras, pets, zones, sensors, onvif, rules, incidents, faces, evaluation, plugins };
 for (const mod of Object.values(MODULES)) {
   for (const [name, value] of Object.entries(mod)) {
     if (typeof value === 'function') window[name] = value;
@@ -41,7 +44,8 @@ window.S = S;
 /* 阶段4：主提交动作包一层按钮 busy 态，防止重复点击造成重复提交。 */
 const BUSY_ACTIONS = {
   saveRule: 'btnSaveRule', saveCamera: 'btnSaveCamera', saveAnnotation: 'btnSaveAnnotation',
-  createSpace: 'btnCreateSpace', createCamera: 'btnCreateCamera',
+  createSpace: 'btnCreateSpace', createCamera: 'btnCreateCamera', createPet: 'btnCreatePet',
+  createZone: 'btnCreateZone', createZoneBinding: 'btnCreateBinding',
   createMissReport: 'btnSaveMiss', uploadFace: 'btnUploadFace', confirmDashAdd: 'btnDashAdd',
 };
 for (const [name, btnId] of Object.entries(BUSY_ACTIONS)) {

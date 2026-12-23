@@ -19,6 +19,15 @@ export async function loadSpaces() {
 
 export function fillSpaceSelect() {
   $('camSpace').innerHTML = S.spaces.map(s => `<option value="${s.id}">${esc(s.name)}</option>`).join('');
+  // 宠物页「所属空间」与区域页「所属空间」下拉（M4/M5）
+  for (const id of ['petSpace', 'zoneSpace']) {
+    const sel = $(id);
+    if (sel) {
+      const curSel = sel.value;
+      sel.innerHTML = S.spaces.map(s => `<option value="${s.id}">${esc(s.name)}</option>`).join('');
+      sel.value = curSel;
+    }
+  }
   const inc = $('incCam');
   const cur = inc.value;
   inc.innerHTML = '<option value="">全部</option>' + S.cameras.map(c => `<option value="${c.id}">${esc(c.name)}</option>`).join('');

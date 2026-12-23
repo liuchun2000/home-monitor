@@ -89,8 +89,28 @@
   .tag.bad{color:var(--bad);border-color:#fecaca;background:#fef2f2}
   .tag.warn{color:var(--warn);border-color:#fed7aa;background:#fffbeb}
   .tag.info{color:var(--info);border-color:#a5f3fc;background:#ecfeff}
-  .rule-binding{display:inline-flex;align-items:center;flex-wrap:wrap;gap:4px;margin:2px 6px 2px 0}
-  .rule-binding .cooldown-countdown,.rule-binding .btn{white-space:nowrap}
+  /* 摄像头列表：固定列宽比例（总宽 100%），规则列留足宽度让"事件+冷却+重置"同行，
+     操作列按钮分两行；窄屏时表格内部横向滚动 */
+  .cam-table{table-layout:fixed;width:100%;min-width:1080px}
+  .cam-table th{white-space:nowrap;background:#f9fafb}
+  .cam-table td{overflow-wrap:anywhere}
+  .cam-table tbody tr:hover{background:#fafbfc}
+  .cam-table .col-cam{width:13%}
+  .cam-table .col-space{width:7%}
+  .cam-table .col-src{width:6%}
+  .cam-table .col-url{width:23%}
+  .cam-table .col-age{width:8%}
+  .cam-table .col-rules{width:21%}
+  .cam-table .col-ops{width:22%}
+  .cam-actions{display:flex;flex-direction:column;gap:4px}
+  .cam-actions-row{display:flex;flex-wrap:nowrap;align-items:center;gap:4px}
+  .cam-actions .btn{white-space:nowrap}
+  /* 摄像头绑定规则每行一个（独立块），同一规则的事件/冷却标签/重置按钮保持在同一行 */
+  .rule-binding{display:flex;align-items:center;flex-wrap:nowrap;gap:4px;margin:0 0 3px;white-space:nowrap}
+  .rule-binding:last-child{margin-bottom:0}
+  .rule-binding .tag,.rule-binding .cooldown-countdown,.rule-binding .btn{white-space:nowrap}
+  /* 规则名过长时截断显示省略号（悬停 title 看全名），不挤占冷却标签/重置按钮 */
+  .rule-binding .rule-name{flex:0 1 auto;min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis}
   .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
   .cam-link{color:var(--accent);cursor:pointer;text-decoration:none;border-bottom:1px dashed var(--accent)}
   .cam-link:hover{color:#1d4ed8}

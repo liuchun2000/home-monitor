@@ -8,9 +8,12 @@ from .cooldowns import CooldownsMixin
 from .dashboard import DashboardMixin
 from .incidents import IncidentsMixin
 from .miss_reports import MissReportsMixin
+from .pets import PetsMixin
 from .rules import RulesMixin
+from .sensors import SensorsMixin
 from .spaces import SpacesMixin
 from .users import SessionsMixin, UsersMixin
+from .zones import ZonesMixin
 
 
 class Database(
@@ -24,6 +27,9 @@ class Database(
     UsersMixin,
     SessionsMixin,
     CooldownsMixin,
+    PetsMixin,
+    ZonesMixin,
+    SensorsMixin,
 ):
     """SQLite 持久层门面：接口与拆分前单文件 ``Database`` 完全一致。"""
 

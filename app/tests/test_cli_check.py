@@ -199,7 +199,7 @@ def test_check_plugins_deep_and_multi_notifier_and_incompatible(
         if kind == "clip_encoder" and deep and len(args) >= 2:
             Path(args[1]).write_bytes(b"tmp")  # 模拟深预检产出文件，应由 _check_plugins 清理
         compat = not (kind == "notifier" and name == "b")
-        return {"name": name, "compatible": compat, "contract": "1.4", "reason": "" if compat else "主版本不兼容"}
+        return {"name": name, "compatible": compat, "contract": "1.5", "reason": "" if compat else "主版本不兼容"}
 
     monkeypatch.setattr(registry, "preflight", _fake_preflight)
     monkeypatch.setattr(plugins, "COMPONENT_KINDS", ("detector", "clip_encoder", "stream", "tracker", "notifier"))

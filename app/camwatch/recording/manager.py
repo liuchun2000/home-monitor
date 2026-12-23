@@ -33,6 +33,7 @@ class RecordingManager:
     ) -> None:
         self.settings = settings
         self.db = db
+        self._injected_factory = encoder_factory
         self.clips_dir = Path(settings.clips_dir)
         # 只有使用默认 ffmpeg 编码器时才需要系统 ffmpeg；注入自定义 encoder_factory
         # 或通过 CAMWATCH_CLIP_ENCODER_IMPL 装了第三方编码器时不检查 ffmpeg。
@@ -81,6 +82,47 @@ class RecordingManager:
             logger.warning("事件录像已禁用：找不到 ffmpeg（CAMWATCH_FFMPEG=%s）", binary)
         return self._ffmpeg_ok
 
+    def _camera_encoder_override(self, camera_id: str) -> str:
+        """按摄像头读取 clip_encoder 覆盖实现名（无库/无配置返回空串）。"""
+        if self.db is None:
+            return ""
+        try:
+            cam = self.db.get_camera(camera_id)
+        except Exception:  # noqa: BLE001 - 读取失败按未覆盖处理
+            return ""
+        if cam is None:
+            return ""
+        from ..overrides import camera_override
+
+        return camera_override(cam, "clip_encoder")
+
+    def _encoder_factory_for(self, camera_id: str) -> EncoderFactory:
+        """选择该路摄像头的编码器工厂：按路覆盖 > 注入/全局插件 > 默认 ffmpeg。"""
+        if self._injected_factory is not None:
+            return self._injected_factory
+        impl = self._camera_encoder_override(camera_id)
+        if impl:
+            from .. import registry
+
+            try:
+                registry.resolve_checked("clip_encoder", impl, default="ffmpeg")
+            except Exception as exc:  # noqa: BLE001 - 覆盖不可用回退全局
+                logger.warning(
+                    "摄像头 %s 的 clip_encoder 覆盖实现 %r 不可用，回退全局编码器: %s",
+                    camera_id, impl, exc,
+                )
+                return self._encoder_factory
+
+            def factory(path: Path, width: int, height: int, fps: int) -> Any:
+                comp, _ = registry.build_component(
+                    "clip_encoder", impl, self.settings, path, width, height, fps,
+                    default="ffmpeg", wrap_guard=True,
+                )
+                return comp
+
+            return factory
+        return self._encoder_factory
+
     def _default_encoder_factory(self, path: Path, width: int, height: int, fps: int) -> Any:
         return FfmpegClipEncoder(
             path, width, height, fps,
@@ -100,7 +142,8 @@ class RecordingManager:
 
         def factory(path: Path, width: int, height: int, fps: int) -> Any:
             comp, _ = registry.build_component(
-                "clip_encoder", impl, settings, path, width, height, fps, default="ffmpeg"
+                "clip_encoder", impl, settings, path, width, height, fps, default="ffmpeg",
+                wrap_guard=True,
             )
             return comp
 
@@ -146,7 +189,8 @@ class RecordingManager:
         """门控通过时调用：立即开始录制（触发前帧 + 触发后实时帧）。"""
         if not bool(self.settings.clips_enabled):
             return None
-        if self._uses_default_encoder and not self._ffmpeg_available():
+        override_impl = self._camera_encoder_override(camera_id)
+        if self._uses_default_encoder and not override_impl and not self._ffmpeg_available():
             return None
         now = self._mono_fn()
         with self._lock:
@@ -305,7 +349,9 @@ class RecordingManager:
                 return
             target_w = max(64, min(int(getattr(s, "clip_width", 640) or 640), int(w0)))
             target_h = max(36, int(round(h0 * target_w / float(w0))))
-            encoder = self._encoder_factory(handle.tmp_path, target_w, target_h, fps)
+            encoder = self._encoder_factory_for(handle.camera_id)(
+                handle.tmp_path, target_w, target_h, fps
+            )
             last_frame = self._resize(first, target_w, target_h)
 
             def write(frame: Any) -> None:

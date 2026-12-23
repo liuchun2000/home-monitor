@@ -1,4 +1,4 @@
-"""事件订阅扩展点验收（契约 1.4）：camwatch.events entry_points 发现、契约校验、隔离与可观测。
+"""事件订阅扩展点验收（契约 1.4，1.5 仍兼容）：camwatch.events entry_points 发现、契约校验、隔离与可观测。
 
 覆盖：
   1. `<event>.<name>` 入口值可为 handler（工厂属性或模块级声明契约、可选 camwatch_priority）；

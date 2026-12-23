@@ -169,7 +169,7 @@ def test_recognize_only_plugin_routes_return_501(
     set_state(state)
     try:
         assert "face" not in state.component_errors, state.component_errors
-        assert type(state.face).__name__ == "RecognizeOnlyFace"
+        assert type(state.face.inner).__name__ == "RecognizeOnlyFace"
         client = TestClient(create_app(s))
 
         r = client.get("/api/faces")
@@ -195,7 +195,7 @@ def test_recognize_only_plugin_routes_return_501(
         # 组件能力在 /api/health 可见
         comp = client.get("/api/health").json()["components"]
         assert comp["capabilities"]["face_library"] is False
-        assert comp["contract_version"] == "1.4"
+        assert comp["contract_version"] == "1.5"
 
         # 删照片只删文件 + 目录统计，不要求 FaceLibrary
         photo = tmp / "faces" / "爸爸" / "1.jpg"

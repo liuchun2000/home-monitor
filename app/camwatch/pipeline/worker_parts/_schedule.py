@@ -6,7 +6,9 @@ import time
 from typing import Any
 
 from ...models import PipelineState, ReviewStatus, TriggerMode
+from ...sensors import clear_runtime_sensor
 from ...vision.vlm import VlmVerdict
+from ...zones import crop_frame_to_zone, zone_for_rule
 from .._worker_common import RuleRuntime, WorkerBase, logger
 from ..ring import FrameItem
 from ._gate_policy import FaceDecision, decision_from_rt
@@ -282,7 +284,9 @@ class ScheduleMixin(WorkerBase):
             return None
 
 
-    def _schedule_unchanged(self, rt: RuleRuntime, frame: Any, now: float) -> bool:
+    def _schedule_unchanged(
+        self, rt: RuleRuntime, frame: Any, now: float, *, force: bool = False
+    ) -> bool:
         """schedule 长周期规则：画面无变化则跳过本轮 VLM（保留最大复核间隔兜底）。
 
         只对 idle_interval_s >= schedule_gate_min_interval_s 的规则生效，
@@ -309,6 +313,10 @@ class ScheduleMixin(WorkerBase):
             except Exception:  # noqa: BLE001
                 changed = True
         rt.last_schedule_thumb = thumb
+        if force:
+            # M6：传感器确认触发（wet/open 或命中后恢复）跳过本轮无变化门控，立即送 VLM 复核
+            rt.last_schedule_check_ts = now
+            return False
         if changed:
             rt.last_schedule_check_ts = now
             return False
@@ -367,8 +375,13 @@ class ScheduleMixin(WorkerBase):
 
         if rule.trigger_mode == TriggerMode.SCHEDULE:
             # 无关联物事件：巡检到点取当前帧送 VLM（状态翻转才告警）。
+            # M5：绑定了启用区域的规则先裁剪到区域外接矩形，再做无变化门控与送 VLM。
+            frame = self._apply_zone(rt, frame)
+            # M6：传感器确认触发时跳过本轮无变化门控（消费一次强制标记）。
+            force = bool(rt.sensor_force_check)
+            rt.sensor_force_check = False
             # 长周期规则先做无变化门控，静止画面不再无条件周期调用 VLM。
-            if self._schedule_unchanged(rt, frame, now):
+            if self._schedule_unchanged(rt, frame, now, force=force):
                 self._update_status(
                     state=PipelineState.IDLE, rule=rule.id,
                     message=f"定时巡检 {rule.idle_interval_s:.0f}s/帧，画面无变化，跳过本轮 VLM 判定",
@@ -412,6 +425,37 @@ class ScheduleMixin(WorkerBase):
             return
 
         self._begin_triggered(rt, ts, hits, now, pose_independent, face_independent)
+
+    def _apply_zone(self, rt: RuleRuntime, frame: Any) -> Any:
+        """M5：schedule 规则按绑定区域裁剪帧（无区域/未启用/关闭 ROI 时原样返回）。
+
+        每次评估刷新绑定：区域 id 变化（改绑/停用/删除）会清掉内存中的
+        ``last_verdict`` 并从当前区域重新开始状态识别，同时更新证据门控 ``zone``。
+        """
+        rule_id = rt.rule.id
+        if not bool(self.settings.zone_roi_enabled):
+            rt.gate_notes.pop("zone", None)
+            return frame
+        zone = zone_for_rule(self.db, self.camera.id, rule_id)
+        zone_id = zone.id if zone is not None else ""
+        if zone_id != rt.zone_id_applied:
+            rt.zone_id_applied = zone_id
+            rt.last_verdict = None
+            rt.gate_notes.pop("zone", None)
+            # M6：区域切换后旧区域的传感器上下文不再适用，等待下次读数重新镜像。
+            clear_runtime_sensor(rt)
+            rt.gate_notes.pop("sensor", None)
+        if zone is None:
+            rt.gate_notes.pop("zone", None)
+            return frame
+        cropped, note = crop_frame_to_zone(
+            frame, zone, pad=float(self.settings.zone_roi_pad)
+        )
+        if note:
+            rt.gate_notes["zone"] = note
+        else:
+            rt.gate_notes.pop("zone", None)
+        return cropped
 
     def _step_non_idle(self, rt: RuleRuntime, ts: float, now: float) -> bool:
         """处理非 IDLE 态（资源等待 / 冷却 / VLM 轮询 / TRIGGERED 加密采样）；已处理返回 True。"""
@@ -538,6 +582,11 @@ class ScheduleMixin(WorkerBase):
         )
         if hits:
             rt.yolo_hits += 1
+            # M4：记录命中的关联物类名（写入 evidence.gates.hit_classes），供宠物状态机
+            # 按物种归组（cat/dog）与后续排障回看“到底是哪类目标触发的”。
+            rt.gate_notes["hit_classes"] = sorted({
+                str(getattr(d, "class_name", "") or "") for d in hits
+            } - {""})
             with self._status_lock:
                 self._status.yolo_hits += 1
 

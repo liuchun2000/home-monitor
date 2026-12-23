@@ -19,12 +19,27 @@ from __future__ import annotations
 from typing import Any, Iterator, Protocol, runtime_checkable
 
 from ..auth import SessionRecord, UserRecord
-from ..models import AnnotationEvent, Camera, EventRule, Incident, MissReport, Space
+from ..models import (
+    AnnotationEvent,
+    Camera,
+    EventRule,
+    Incident,
+    MissReport,
+    PetEvent,
+    PetProfile,
+    PetState,
+    SensorEvent,
+    SensorState,
+    Space,
+    WatchZone,
+    ZoneBinding,
+    ZoneState,
+)
 
 __all__ = [
     "SpaceRepository", "CameraRepository", "DashboardRepository", "RuleRepository",
     "IncidentRepository", "EvaluationRepository", "UserRepository", "SessionRepository",
-    "CooldownRepository", "Storage",
+    "CooldownRepository", "PetRepository", "ZoneRepository", "SensorRepository", "Storage",
 ]
 
 
@@ -180,6 +195,91 @@ class CooldownRepository(Protocol):
 
 
 @runtime_checkable
+class PetRepository(Protocol):
+    """可选仓储能力（M4 宠物丢失跨摄像头状态机）：宠物档案、存在状态与状态事件。
+
+    刻意**不并入** ``Storage`` 必选协议：第三方存储实现不提供宠物状态机时，
+    宿主照常启动，宠物服务降级为 ``available=False``（``/api/pets`` 返回 503，
+    ``/api/health`` 的 ``pets.available=false``）。内置 SQLite 实现提供全部方法。
+    """
+
+    def list_pets(self, space_id: str | None = None) -> list[PetProfile]: ...
+    def get_pet(self, pet_id: str) -> PetProfile | None: ...
+    def save_pet(self, pet: PetProfile) -> PetProfile: ...
+    def delete_pet(self, pet_id: str) -> bool: ...
+    def list_pet_states(self, space_id: str | None = None) -> list[PetState]: ...
+    def get_pet_state(self, pet_id: str) -> PetState | None: ...
+    def save_pet_state(self, state: PetState) -> PetState: ...
+    def delete_pet_state(self, pet_id: str) -> None: ...
+    def add_pet_event(self, event: PetEvent) -> PetEvent: ...
+    def list_pet_events(
+        self,
+        *,
+        pet_id: str | None = None,
+        space_id: str | None = None,
+        limit: int = 100,
+    ) -> list[PetEvent]: ...
+    def delete_pet_events(self, pet_id: str) -> int: ...
+
+
+
+@runtime_checkable
+class ZoneRepository(Protocol):
+    """可选仓储能力（M5 空间级区域 ROI 与规则状态持久化）：区域、绑定与 schedule 规则状态。
+
+    刻意**不并入** ``Storage`` 必选协议：第三方存储实现不提供区域能力时，宿主照常启动，
+    区域接口降级为 503（``/api/health`` 的 ``zones.available=false``），schedule 规则
+    退回全幅与内存状态；内置 SQLite 实现提供全部方法。
+    """
+
+    def list_zones(self, space_id: str | None = None) -> list[WatchZone]: ...
+    def get_zone(self, zone_id: str) -> WatchZone | None: ...
+    def save_zone(self, zone: WatchZone) -> WatchZone: ...
+    def delete_zone(self, zone_id: str) -> bool: ...
+    def list_zone_bindings(
+        self,
+        *,
+        zone_id: str | None = None,
+        camera_id: str | None = None,
+        rule_id: str | None = None,
+    ) -> list[ZoneBinding]: ...
+    def get_zone_binding(self, binding_id: str) -> ZoneBinding | None: ...
+    def save_zone_binding(self, binding: ZoneBinding) -> ZoneBinding: ...
+    def delete_zone_binding(self, binding_id: str) -> bool: ...
+    def get_zone_state(self, camera_id: str, rule_id: str) -> ZoneState | None: ...
+    def list_zone_states(self, *, camera_id: str | None = None) -> list[ZoneState]: ...
+    def save_zone_state(self, state: ZoneState) -> ZoneState: ...
+    def delete_zone_state(self, camera_id: str, rule_id: str) -> bool: ...
+    def delete_zone_states_for_camera(self, camera_id: str) -> int: ...
+
+@runtime_checkable
+@runtime_checkable
+class SensorRepository(Protocol):
+    """传感器输入（M6）：读数事件历史与最新状态（可选仓储能力，不并入 Storage）。"""
+
+    def add_sensor_event(self, event: SensorEvent) -> SensorEvent: ...
+    def list_sensor_events(
+        self,
+        *,
+        space_id: str | None = None,
+        zone_id: str | None = None,
+        sensor_id: str | None = None,
+        kind: str | None = None,
+        limit: int = 100,
+    ) -> list[SensorEvent]: ...
+    def list_sensor_states(
+        self,
+        *,
+        space_id: str | None = None,
+        zone_id: str | None = None,
+        kind: str | None = None,
+    ) -> list[SensorState]: ...
+    def get_sensor_state(self, space_id: str, sensor_id: str) -> SensorState | None: ...
+    def save_sensor_state(self, state: SensorState) -> SensorState: ...
+    def delete_sensor_state(self, space_id: str, sensor_id: str) -> bool: ...
+    def delete_sensors_for_space(self, space_id: str) -> int: ...
+
+
 class Storage(
     SpaceRepository,
     CameraRepository,

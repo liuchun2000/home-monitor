@@ -7,7 +7,7 @@ import { cooldownRemaining, tickCooldowns } from './status.js';
 /* ---------------- cameras ---------------- */
 function boundRuleHtml(cameraId, ruleId, ruleName, untilWall) {
   const remain = cooldownRemaining(untilWall);
-  return `<span class="rule-binding"><span class="tag">${esc(ruleName || ruleId)}</span>${remain > 0
+  return `<span class="rule-binding"><span class="tag rule-name" title="${esc(ruleName || ruleId)}">${esc(ruleName || ruleId)}</span>${remain > 0
     ? `<span class="tag warn cooldown-countdown" data-cooldown-until="${untilWall}" data-cooldown-camera="${esc(cameraId)}" data-cooldown-rule="${esc(ruleId)}" title="该绑定规则仍在冷却，重置可立即恢复巡检">冷却 ${remain}s</span><button type="button" class="btn sm" title="仅重置该摄像头下此规则的冷却" onclick="resetCooldown('${esc(cameraId)}','${esc(ruleId)}')">重置</button>`
     : ''}</span>`;
 }
@@ -16,7 +16,7 @@ function cameraRulesHtml(camera, ruleName, cooldownByRule) {
   return (camera.rules || []).map(r => boundRuleHtml(
     camera.id, r.rule_id, ruleName[r.rule_id] || r.rule_id,
     cooldownByRule.get(JSON.stringify([camera.id, r.rule_id])) || 0,
-  )).join(' ') || '<span class="muted">无</span>';
+  )).join('') || '<span class="muted">无</span>';
 }
 
 function cooldownMapFromStatus(statusRows) {
@@ -46,22 +46,26 @@ export async function loadCameras() {
   const cooldownByRule = cooldownMapFromStatus(S.status);
   $('camBody').className = S.cameras.length ? '' : 'empty';
   if (!S.cameras.length) { $('camBody').textContent = '还没有摄像头。'; return; }
-  $('camBody').innerHTML = `<table><thead><tr><th>名称</th><th>空间</th><th>来源</th><th>拉流地址</th><th>连接寿命</th><th>规则</th><th></th></tr></thead><tbody>
+  $('camBody').innerHTML = `<table class="cam-table"><thead><tr><th class="col-cam">名称</th><th class="col-space">空间</th><th class="col-src">来源</th><th class="col-url">拉流地址</th><th class="col-age">连接寿命</th><th class="col-rules">规则</th><th class="col-ops">操作</th></tr></thead><tbody>
     ${S.cameras.map(c => `<tr>
       <td><b>${esc(c.name)}</b><div class="muted" style="font-size:11px">${c.enabled ? '启用' : '停用'}</div>${deviceInfoBriefHtml(c.onvif_info)}</td>
       <td>${esc(spaceName[c.space_id] || '—')}</td>
       <td><span class="tag">${esc(c.source_type)}</span></td>
-      <td class="mono" style="max-width:280px;word-break:break-all">${esc(maskUrlPassword(c.pull_url) || '—')}</td>
+      <td class="mono" style="word-break:break-all">${esc(maskUrlPassword(c.pull_url) || '—')}</td>
       <td class="mono">${fmtMaxAge(c.stream_max_age_s)}</td>
-      <td data-camera-rules="${esc(c.id)}">${cameraRulesHtml(c, ruleName, cooldownByRule)}</td>
-      <td style="white-space:nowrap">
-        <button class="btn sm primary" onclick="openLiveStream('${c.id}')">实时监控</button>
-        <button class="btn sm" onclick="editCam('${c.id}')">编辑</button>
-        <button class="btn sm" onclick="showDeviceInfo('${c.id}')" title="用拉流地址里的凭据带鉴权读取 ONVIF 设备信息">设备信息</button>
-        <button class="btn sm" onclick="probeCam('${c.id}')">测试流</button>
-        <button class="btn sm" onclick="toggleCam('${c.id}', ${!c.enabled})">${c.enabled ? '停用' : '启用'}</button>
-        <button class="btn sm danger" onclick="delCam('${c.id}')">删除</button>
-      </td></tr>`).join('')}</tbody></table>`;
+      <td data-camera-rules="${esc(c.id)}" style="vertical-align:top">${cameraRulesHtml(c, ruleName, cooldownByRule)}</td>
+      <td><div class="cam-actions">
+        <div class="cam-actions-row">
+          <button class="btn sm primary" onclick="openLiveStream('${c.id}')">实时监控</button>
+          <button class="btn sm" onclick="editCam('${c.id}')">编辑</button>
+          <button class="btn sm" onclick="showDeviceInfo('${c.id}')" title="用拉流地址里的凭据带鉴权读取 ONVIF 设备信息">设备信息</button>
+        </div>
+        <div class="cam-actions-row">
+          <button class="btn sm" onclick="probeCam('${c.id}')">测试流</button>
+          <button class="btn sm" onclick="toggleCam('${c.id}', ${!c.enabled})">${c.enabled ? '停用' : '启用'}</button>
+          <button class="btn sm danger" onclick="delCam('${c.id}')">删除</button>
+        </div>
+      </div></td></tr>`).join('')}</tbody></table>`;
   tickCooldowns();
 }
 
