@@ -74,7 +74,7 @@ camwatch --check                       # 与 python -m camwatch.cli --check 等�
 camwatch
 ```
 
-`requirements.txt` 保留为全量运行时依赖锁定，`requirements-dev.txt` 为轻量测试依赖；`pyproject.toml` 的可选依赖组与二者对齐。五类组件（detector/vlm/pose/face/notifier）可按 `CAMWATCH_<KIND>_IMPL` 经 `camwatch/registry.py` 扩展；新增 REST 路由域放入 `camwatch/api/routes/` 即自动发现。
+`requirements.txt` 保留为全量运行时依赖锁定，`requirements-dev.txt` 为轻量测试依赖；`pyproject.toml` 的可选依赖组与二者对齐。六类组件（detector/vlm/pose/face/notifier/face_gate）可按 `CAMWATCH_<KIND>_IMPL` 经 `camwatch/registry.py` 扩展，其中 `face_gate` 为人脸门控判定策略（默认 `three_band`，契约见 `pipeline/worker_parts/_gate_policy.py`）；新增 REST 路由域放入 `camwatch/api/routes/` 即自动发现。
 
 ### 一键部署（Docker Compose：应用 + MediaMTX + Ollama + 可选 MQTT）
 
@@ -125,7 +125,7 @@ app/
 ```bash
 cd app
 .venv/bin/python -m pytest -q
-# 当前基线（2026-12-23）：236 collected, 235 passed, 1 skipped（需要真实 MQTT broker 的 --live 用例）
+# 当前基线（2026-12-23）：252 collected, 251 passed, 1 skipped（需要真实 MQTT broker 的 --live 用例）
 
 # 有本机 MQTT broker 时手动补跑 --live 回环（默认 127.0.0.1:60102，可用 CAMWATCH_MQTT_HOST/PORT 覆盖）
 .venv/bin/python tests/test_mqtt_notify.py --live

@@ -8,9 +8,10 @@ P1 之后多了两个可注入组件：
   face  人脸比对（陌生人初筛）——CAMWATCH_FACE_ENABLED=0 时关闭
 两者都传 None 时，规则里的 use_pose / use_face 会自动退回 P0 行为（只用 YOLO 命中）。
 
-B3：真实模式下 detector/vlm/pose/face/notifier 五类组件统一经 camwatch.registry
-解析（默认实现 + 第三方 entry_points），分别由 CAMWATCH_<KIND>_IMPL 选择；
-演示模式（CAMWATCH_STUB=1）固定使用 Stub 组件，*_impl 仅对通知器生效。
+B3/D：真实模式下 detector/vlm/pose/face/notifier/face_gate 六类组件统一经
+camwatch.registry 解析（默认实现 + 第三方 entry_points），分别由
+CAMWATCH_<KIND>_IMPL 选择；face_gate 为人脸门控判定策略，与 face 识别器独立。
+演示模式（CAMWATCH_STUB=1）固定使用 Stub 组件，*_impl 仅对通知器与门控策略生效。
 """
 
 from __future__ import annotations
@@ -47,6 +48,7 @@ class AppState:
     stub: bool = False
     pose: Any = None
     face: Any = None
+    face_gate_policy: Any = None  # 人脸门控判定策略（FaceGatePolicy）
     notifier: Notifier | None = None
     policy_notifier: PolicyNotifier | None = None  # A 组：供状态 API 读取静默/抑制计数
     # C3：全局 VLM 调度器（enabled=False 时为透传包装），供状态 API 与 shutdown 用
@@ -122,7 +124,8 @@ def build_state(settings: Settings | None = None) -> AppState:
         face = StubFaceRecognizer([{"known": False, "similarity": 0.18}])
         stream_factory = lambda: SyntheticStream()
     else:
-        # B3：五类组件统一经注册点装配（内置默认实现 + 第三方 entry_points）。
+        # B3：视觉/通知五类组件经注册点装配（内置默认实现 + 第三方 entry_points）；
+        # face_gate 策略在 if/else 外统一装配，演示模式也可替换。
         # 关键组件（detector/vlm/notifier）失败退回默认；可选初筛（pose/face）失败
         # 置 None 退回 P0 行为，与 D3 语义一致；所有失败原因写进 component_errors。
         detector = _resolve("detector", s.detector_impl, fallback_to_default=True)
@@ -131,6 +134,9 @@ def build_state(settings: Settings | None = None) -> AppState:
             pose = _resolve("pose", s.pose_impl, fallback_to_default=False)
         if s.face_enabled:
             face = _resolve("face", s.face_impl, fallback_to_default=False)
+
+    # 门控策略与视觉组件解耦：演示模式也允许替换判定策略（默认 ThreeBandPolicy）
+    face_gate_policy = _resolve("face_gate", s.face_gate_impl, fallback_to_default=True)
 
     # C3：用全局调度器包装 VLM（默认透传，行为不变）。所有 worker 共享这一个实例，
     # 由它统一做优先级排队 + 并发限流 + 有界队列，避免多路并发压垮 Ollama。
@@ -174,10 +180,11 @@ def build_state(settings: Settings | None = None) -> AppState:
 
     supervisor = Supervisor(
         s, db, detector, vlm_for_workers, stream_factory=stream_factory, pose=pose, face=face,
-        on_incident=on_incident, recorder=recorder,
+        on_incident=on_incident, recorder=recorder, face_gate_policy=face_gate_policy,
     )
     return AppState(
-        s, db, detector, vlm_for_workers, supervisor, stub, pose, face, notifier,
+        s, db, detector, vlm_for_workers, supervisor, stub, pose, face,
+        face_gate_policy=face_gate_policy, notifier=notifier,
         policy_notifier=notifier,
         vlm_executor=vlm_executor,
         component_errors=component_errors,

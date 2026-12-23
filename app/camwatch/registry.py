@@ -1,11 +1,12 @@
 """组件注册点：内置实现 + 第三方包 entry_points 扩展点。
 
-第三方无需修改 camwatch 代码即可替换检测器、VLM、姿态、人脸或通知器：
+第三方无需修改 camwatch 代码即可替换检测器、VLM、姿态、人脸、通知器或人脸门控策略：
 
     # 第三方包的 pyproject.toml
     [project.entry-points."camwatch.components"]
     detector.acme = "acme_camwatch:build_detector"
     vlm.acme = "acme_camwatch:build_vlm"
+    face_gate.acme = "acme_camwatch:build_face_gate"
 
     # 第三方包中的工厂函数，签名 (settings) -> 组件实例
     def build_detector(settings):
@@ -13,10 +14,13 @@
 
     # 本项目 .env
     CAMWATCH_DETECTOR_IMPL=acme
+    CAMWATCH_FACE_GATE_IMPL=acme
 
 entry_points 名称约定为 `<kind>.<name>`，如 `detector.acme`。
 resolve() 先查内置注册表，再查 entry_points；名称为空时使用 DEFAULT_IMPL 中的默认实现。
 所有内置工厂都延迟导入重依赖，导入本模块不会加载 ultralytics / insightface / paho。
+`face_gate` 为门控判定策略（契约见 pipeline.worker_parts._gate_policy.FaceGatePolicy），
+与 `face`（人脸识别器）是两个独立扩展点。
 """
 
 from __future__ import annotations
@@ -28,13 +32,14 @@ ENTRY_POINT_GROUP = "camwatch.components"
 Factory = Callable[[Any], Any]
 _BUILTIN: dict[str, dict[str, Factory]] = {}
 
-# 五类可插拔组件的默认实现名（与 .env.example 中的 *_impl 注释一致）
+# 六类可插拔组件的默认实现名（与 .env.example 中的 *_impl 注释一致）
 DEFAULT_IMPL: dict[str, str] = {
     "detector": "yolo",
     "vlm": "openai_compatible",
     "pose": "yolo",
     "face": "insightface",
     "notifier": "mqtt",
+    "face_gate": "three_band",
 }
 
 
@@ -153,8 +158,16 @@ def _build_mqtt_notifier(settings: Any) -> Any:
     return build_notifier(settings)
 
 
+def _build_three_band_gate(settings: Any) -> Any:
+    """默认人脸门控策略：三档分区（不依赖重视觉库）。"""
+    from .pipeline.worker_parts._gate_policy import ThreeBandPolicy
+
+    return ThreeBandPolicy()
+
+
 register("detector", "yolo", _build_yolo_detector)
 register("vlm", "openai_compatible", _build_vlm_client)
 register("pose", "yolo", _build_yolo_pose)
 register("face", "insightface", _build_insightface)
 register("notifier", "mqtt", _build_mqtt_notifier)
+register("face_gate", "three_band", _build_three_band_gate)

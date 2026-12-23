@@ -9,6 +9,7 @@ from ...models import PipelineState, ReviewStatus, TriggerMode
 from ...vision.vlm import VlmVerdict
 from ..ring import FrameItem
 from .._worker_common import RuleRuntime, WorkerBase, logger
+from ._gate_policy import FaceDecision, decision_from_rt
 
 
 def _gate_source_text(
@@ -499,7 +500,7 @@ class ScheduleMixin(WorkerBase):
             rule.use_face
             and self.face is not None
             and bool(getattr(rule, "face_authoritative", False))
-            and rt.face_decision == "stranger"
+            and decision_from_rt(rt) == FaceDecision.STRANGER
         ):
             self._emit_face_authoritative(rt, now)
             return

@@ -15,6 +15,7 @@ from camwatch import registry
 from camwatch.api.deps import build_state
 from camwatch.config import Settings
 from camwatch.notify import NoopNotifier
+from camwatch.pipeline.worker_parts._gate_policy import ThreeBandPolicy
 from camwatch.vision.detector import Detection, YoloDetector
 from camwatch.vision.vlm import VlmClient
 
@@ -94,8 +95,10 @@ def test_entry_point_detector_in_build_state(monkeypatch: pytest.MonkeyPatch) ->
 
 
 def test_builtin_defaults_registered() -> None:
-    """五类组件的默认实现均已注册，且解析默认实现不加载重依赖。"""
-    assert set(registry.DEFAULT_IMPL) == {"detector", "vlm", "pose", "face", "notifier"}
+    """六类组件的默认实现均已注册，且解析默认实现不加载重依赖。"""
+    assert set(registry.DEFAULT_IMPL) == {
+        "detector", "vlm", "pose", "face", "notifier", "face_gate",
+    }
     for kind, name in registry.DEFAULT_IMPL.items():
         assert name in registry.available(kind), f"默认实现 {kind}.{name} 未注册"
     s = Settings(
@@ -106,6 +109,8 @@ def test_builtin_defaults_registered() -> None:
     assert isinstance(vlm, VlmClient)
     notifier = registry.resolve("notifier", "", default=registry.DEFAULT_IMPL["notifier"])(s)
     assert isinstance(notifier, NoopNotifier)
+    gate = registry.resolve("face_gate", "", default=registry.DEFAULT_IMPL["face_gate"])(s)
+    assert isinstance(gate, ThreeBandPolicy)
     # 在干净子进程中验收延迟导入，避免受同会话中其他测试已加载模块的影响
     subprocess.run(
         [
@@ -116,7 +121,7 @@ def test_builtin_defaults_registered() -> None:
         cwd=str(Path(__file__).resolve().parents[1]),
         check=True,
     )
-    passed.append("五类内置默认实现注册与延迟导入")
+    passed.append("六类内置默认实现注册与延迟导入")
 
 
 def _clean_impl_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -126,7 +131,7 @@ def _clean_impl_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_entry_point_all_component_kinds_in_build_state(monkeypatch: pytest.MonkeyPatch) -> None:
-    """外部包可通过 entry_points 一次替换 vlm/pose/face/notifier。"""
+    """外部包可通过 entry_points 一次替换 vlm/pose/face/notifier/face_gate。"""
     tmp = Path(tempfile.mkdtemp(prefix="camwatch-ep-all-"))
     plugin = tmp / "fake_camwatch_all.py"
     plugin.write_text(
@@ -142,10 +147,14 @@ def test_entry_point_all_component_kinds_in_build_state(monkeypatch: pytest.Monk
         "        pass\n"
         "    def close(self):\n"
         "        pass\n"
+        "class FakeFaceGate:\n"
+        "    def decide(self, ctx):\n"
+        "        raise AssertionError('only identity is checked here')\n"
         "def build_vlm(settings): return FakeVlm()\n"
         "def build_pose(settings): return FakePose()\n"
         "def build_face(settings): return FakeFace()\n"
-        "def build_notifier(settings): return FakeNotifier()\n",
+        "def build_notifier(settings): return FakeNotifier()\n"
+        "def build_face_gate(settings): return FakeFaceGate()\n",
         encoding="utf-8",
     )
     dist_info = tmp / "fake_camwatch_all-0.1.dist-info"
@@ -155,17 +164,18 @@ def test_entry_point_all_component_kinds_in_build_state(monkeypatch: pytest.Monk
         "vlm.acme = fake_camwatch_all:build_vlm\n"
         "pose.acme = fake_camwatch_all:build_pose\n"
         "face.acme = fake_camwatch_all:build_face\n"
-        "notifier.acme = fake_camwatch_all:build_notifier\n",
+        "notifier.acme = fake_camwatch_all:build_notifier\n"
+        "face_gate.acme = fake_camwatch_all:build_face_gate\n",
         encoding="utf-8",
     )
 
     _clean_impl_env(monkeypatch)
-    for kind in ("vlm", "pose", "face", "notifier"):
+    for kind in ("vlm", "pose", "face", "notifier", "face_gate"):
         monkeypatch.setenv(f"CAMWATCH_{kind.upper()}_IMPL", "acme")
     monkeypatch.syspath_prepend(str(tmp))
     importlib.invalidate_caches()
 
-    for kind in ("vlm", "pose", "face", "notifier"):
+    for kind in ("vlm", "pose", "face", "notifier", "face_gate"):
         assert "acme" in registry.available(kind)
     state = build_state(
         Settings(
@@ -186,16 +196,18 @@ def test_entry_point_all_component_kinds_in_build_state(monkeypatch: pytest.Monk
         assert type(state.pose).__name__ == "FakePose"
         assert type(state.face).__name__ == "FakeFace"
         assert type(state.notifier._inner).__name__ == "FakeNotifier"
+        assert type(state.face_gate_policy).__name__ == "FakeFaceGate"
+        assert state.supervisor.face_gate_policy is state.face_gate_policy
     finally:
         state.shutdown()
-    passed.append("外部 entry_points 的 vlm/pose/face/notifier 被 build_state 装配")
+    passed.append("外部 entry_points 的 vlm/pose/face/notifier/face_gate 被 build_state 装配")
 
 
 def test_unknown_impl_records_error_and_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
     """未知实现名写入 component_errors；关键组件退回默认，可选组件置 None。"""
     tmp = Path(tempfile.mkdtemp(prefix="camwatch-ep-bad-"))
     _clean_impl_env(monkeypatch)
-    for kind in ("vlm", "notifier", "face"):
+    for kind in ("vlm", "notifier", "face", "face_gate"):
         monkeypatch.setenv(f"CAMWATCH_{kind.upper()}_IMPL", "no_such_impl")
     state = build_state(
         Settings(
@@ -212,12 +224,13 @@ def test_unknown_impl_records_error_and_falls_back(monkeypatch: pytest.MonkeyPat
         )
     )
     try:
-        for kind in ("vlm", "notifier", "face"):
+        for kind in ("vlm", "notifier", "face", "face_gate"):
             assert kind in state.component_errors
             assert "no_such_impl" in state.component_errors[kind]
         assert isinstance(state.vlm_executor.inner, VlmClient)
         assert isinstance(state.notifier._inner, NoopNotifier)
         assert state.face is None
+        assert isinstance(state.face_gate_policy, ThreeBandPolicy)
     finally:
         state.shutdown()
     passed.append("未知实现记录错误并退回默认/关闭")

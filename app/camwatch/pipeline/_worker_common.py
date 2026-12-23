@@ -22,6 +22,7 @@ from ..vision.detector import Detector
 from ..vision.identity import IdentityTracker
 from ..vision.vlm import VlmAnalyzer, VlmVerdict
 from .ring import FrameItem, FrameRing
+from .worker_parts._gate_policy import FaceDecision
 
 # 关键：mixin 与原 sampler 共享同一 logger 实例。原方法都在 sampler.py 里，
 # 日志走 camwatch.pipeline.sampler；拆到 mixin 后若用 __name__ 会变成
@@ -150,7 +151,7 @@ class RuleRuntime:
         self.pose_hits = 0            # 连续倒地帧数
         # P3：人脸"确认陌生人"的跨帧投票时间戳（monotonic），避免单帧远景误判
         self.face_votes: list[float] = []
-        self.face_decision: str = ""    # 最近一次人脸判定：stranger/known/uncertain/skip
+        self.face_decision: FaceDecision | str = ""  # 最近一次人脸判定
         self.gate_notes: dict[str, Any] = {}   # 本次触发时姿态/人脸的判断依据，写进事件证据
         # C2 候选先行：门控通过后先发一条 candidate 事件，VLM 返回后按复核结果更新它。
         self.candidate_incident_id: str = ""  # 已发候选事件的 id（空=本轮未发）
