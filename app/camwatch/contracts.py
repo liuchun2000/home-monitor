@@ -16,13 +16,10 @@
 
 from __future__ import annotations
 
+import typing
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any, Callable, Literal, Protocol, TypeAlias, runtime_checkable
-
-if TYPE_CHECKING:
-    # 仅用于契约方法签名的类型标注；运行时不导入内部模型，避免公开层依赖实现包。
-    from .models import Incident, NotificationPolicy
+from typing import Any, Callable, Literal, Protocol, TypeAlias, runtime_checkable
 
 
 # --------------------------------------------------------------------------- 工厂参数只读视图
@@ -79,6 +76,9 @@ class IncidentView(Protocol):
 
     @property
     def camera_id(self) -> str: ...
+
+    @property
+    def space_id(self) -> str: ...
 
     @property
     def rule_id(self) -> str: ...
@@ -358,7 +358,7 @@ def supports_face_library(face: Any) -> bool:
 # --------------------------------------------------------------------------- notifier / notify_policy
 @runtime_checkable
 class Notifier(Protocol):
-    def publish(self, incident: Incident) -> bool:
+    def publish(self, incident: IncidentView) -> bool:
         """发布一条事件，成功返回 True；失败不应抛异常（由调用方兜底）。"""
         ...
 
@@ -394,11 +394,11 @@ class NotifyDecision:
 class NotifyPolicy(Protocol):
     """通知策略协议：可插拔的「发不发」裁决器（鸭子类型，无需继承）。"""
 
-    def bind(self, publish: Callable[[Incident], bool]) -> None:
+    def bind(self, publish: Callable[[IncidentView], bool]) -> None:
         """宿主注入延迟投递回调（摘要/补发）；不需要延迟投递时实现为空函数。"""
         ...
 
-    def decide(self, incident: Incident, policy: NotificationPolicy) -> NotifyDecision:
+    def decide(self, incident: IncidentView, policy: NotificationPolicyView) -> NotifyDecision:
         """对一条事件给出裁决；应为纯决策，投递由宿主按 ``deliver`` 执行。"""
         ...
 
@@ -406,7 +406,7 @@ class NotifyPolicy(Protocol):
         """结算到期的延迟投递（如摘要），返回实际投递条数。"""
         ...
 
-    def describe(self, camera_id: str, policy: NotificationPolicy) -> dict[str, Any]:
+    def describe(self, camera_id: str, policy: NotificationPolicyView) -> dict[str, Any]:
         """返回该路摄像头的策略运行态，至少含 quiet_now / suppressed_today / dedup_window_s。"""
         ...
 
@@ -533,9 +533,44 @@ class ClipEncoder(Protocol):
     def close(self) -> None: ...
 
 
+# --------------------------------------------------------------------------- 契约成员单一定义源
+# 十类可插拔组件的公开契约 Protocol；装配期结构校验的成员清单由此自动派生，
+# 避免 registry.COMPONENT_METHODS 与 Protocol 两份手工清单漂移。
+CONTRACT_PROTOCOLS: dict[str, type] = {
+    "detector": Detector,
+    "vlm": VlmAnalyzer,
+    "pose": PoseEstimator,
+    "face": FaceRecognizer,
+    "notifier": Notifier,
+    "face_gate": FaceGatePolicy,
+    "notify_policy": NotifyPolicy,
+    "stream": StreamSource,
+    "tracker": Tracker,
+    "clip_encoder": ClipEncoder,
+}
+
+# typing._get_protocol_attrs 属私有 API，仅在单点使用；缺失时退回 __mro__ 扫描。
+_get_protocol_attrs = getattr(typing, "_get_protocol_attrs", None)
+
+
+def contract_methods(kind: str) -> tuple[str, ...]:
+    """从该 kind 的公开 Protocol 自动提取必需成员名（排序后返回）。
+
+    未登记的 kind 返回空元组，便于 ``register()`` 自定义类型继续可用。
+    """
+    proto = CONTRACT_PROTOCOLS.get(kind.lower())
+    if proto is None:
+        return ()
+    attrs: set[str] = set(_get_protocol_attrs(proto)) if _get_protocol_attrs is not None else set()
+    # 兜底扫描继承链上的非私有成员，覆盖私有内省 API 不可用的解释器版本。
+    for base in reversed(proto.__mro__):
+        attrs.update(name for name in base.__dict__ if not name.startswith("_"))
+    return tuple(sorted(name for name in attrs if not name.startswith("_")))
+
+
 __all__ = [
     "SettingsView", "CameraView", "IncidentView", "NotificationPolicyView",
-    "COMPONENT_KINDS", "ComponentKind",
+    "COMPONENT_KINDS", "ComponentKind", "CONTRACT_PROTOCOLS", "contract_methods",
     "Detector", "Detection", "TrackableDetector",
     "VlmAnalyzer", "VlmVerdict",
     "PoseEstimator", "FallAssessment",

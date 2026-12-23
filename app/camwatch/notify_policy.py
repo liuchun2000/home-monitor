@@ -28,8 +28,8 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from .contracts import NotifyDecision, NotifyPolicy
-from .models import Incident, NotificationPolicy
+from .contracts import IncidentView, NotificationPolicyView, NotifyDecision, NotifyPolicy
+from .models import Incident
 from .timeutil import now_iso, now_local
 
 logger = logging.getLogger(__name__)
@@ -79,7 +79,7 @@ class DefaultNotifyPolicy:
         now_fn: Any = None,
         mono_fn: Any = None,
     ) -> None:
-        self._publisher: Callable[[Incident], bool] | None = None
+        self._publisher: Callable[[IncidentView], bool] | None = None
         self._passthrough = frozenset(quiet_passthrough_severities)
         self._now_fn = now_fn or now_local     # 可注入，便于测试静默窗口
         self._mono_fn = mono_fn or time.monotonic  # 可注入，便于测试去重窗口
@@ -95,7 +95,7 @@ class DefaultNotifyPolicy:
         # 供 /api/status 展示。按天自动清零——旧版是进程累计值却叫"今日"，跨天会严重误导。
         self._suppressed_today: dict[str, tuple[str, int]] = {}
 
-    def bind(self, publish: Callable[[Incident], bool]) -> None:
+    def bind(self, publish: Callable[[IncidentView], bool]) -> None:
         self._publisher = publish
 
     # ---- 静默时段判定 ----
@@ -129,7 +129,7 @@ class DefaultNotifyPolicy:
             return not days or ((today - 1) % 7) in days
         return False
 
-    def _in_quiet(self, policy: NotificationPolicy, now: Any) -> tuple[bool, bool]:
+    def _in_quiet(self, policy: NotificationPolicyView, now: Any) -> tuple[bool, bool]:
         """返回 (是否静默, 命中的窗口里是否任一个允许 critical 穿透)。
 
         必须遍历完所有命中窗口再返回：多个窗口重叠时，若第一个命中窗口不允许
@@ -148,7 +148,7 @@ class DefaultNotifyPolicy:
 
     # ---- 去重判定 ----
     def _dedup_key(
-        self, incident: Incident, policy: NotificationPolicy
+        self, incident: IncidentView, policy: NotificationPolicyView
     ) -> tuple[str, str, str] | None:
         window_s = float(getattr(policy, "dedup_window_s", 0) or 0)
         if window_s <= 0:
@@ -163,7 +163,7 @@ class DefaultNotifyPolicy:
         return (incident.camera_id or "", scope, mid)
 
     # ---- 裁决 ----
-    def decide(self, incident: Incident, policy: NotificationPolicy) -> NotifyDecision:
+    def decide(self, incident: IncidentView, policy: NotificationPolicyView) -> NotifyDecision:
         """施加静默/去重策略，返回裁决（不发布事件；摘要由 timer/flush_due 投递）。"""
         decision = NotifyDecision()
 
@@ -316,7 +316,7 @@ class DefaultNotifyPolicy:
             },
         )
 
-    def _publish_summary(self, summary: Incident) -> bool:
+    def _publish_summary(self, summary: IncidentView) -> bool:
         if self._publisher is None:
             return False
         try:
@@ -325,7 +325,7 @@ class DefaultNotifyPolicy:
             logger.warning("通知摘要发布失败: %s", exc)
             return False
 
-    def describe(self, camera_id: str, policy: NotificationPolicy) -> dict[str, Any]:
+    def describe(self, camera_id: str, policy: NotificationPolicyView) -> dict[str, Any]:
         quiet_now, _ = self._in_quiet(policy, self._now_fn())
         return {
             "quiet_now": bool(quiet_now),

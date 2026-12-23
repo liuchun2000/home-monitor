@@ -29,16 +29,20 @@ resolve() 先查内置注册表，再查 entry_points；名称为空时使用 DE
 契约版本协商（P0-2）：第三方在工厂函数或组件类上声明 ``camwatch_contract = "1.1"``；
 装配前由 ``check_contract`` 校验，不兼容的插件不会被构造实例，而是记入
 ``component_errors`` 并走既有降级路径。未声明在 1.x 期间按兼容处理并告警，
-2.0 起改为拒绝。``preflight`` 可在不构造实例的前提下预检（-check 使用）。
+2.0 起改为拒绝。``preflight`` 默认不构造实例即可预检（--check 使用）；
+``preflight(..., deep=True, args=...)`` 为显式 opt-in，构造后校验形状与宽松签名并释放。
 """
 
 from __future__ import annotations
 
 import importlib.metadata
+import inspect
 import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Callable
+
+from .contracts import COMPONENT_KINDS, contract_methods
 
 logger = logging.getLogger(__name__)
 
@@ -185,42 +189,72 @@ def check_contract(
     return True, f"契约 {declared} 兼容宿主 {host}"
 
 
-# 装配期结构契约：每类组件必须提供的可调用方法（与 camwatch.plugins 中的 Protocol 对齐）。
+# 装配期结构契约：每类组件必须提供的成员名，由 camwatch.contracts 中的 Protocol
+# 自动派生（单一定义源），避免两份手工清单漂移。
 # camwatch_contract 只是字符串声明协商，挡不住「工厂返回错误形状对象」的插件：
 # 这类插件过去会被装配成功、/api/health 也显示第三方实现名，直到 worker 运行期才
 # 被 try/except 吞成空结果（静默失效）。这里在构造后做一次轻量鸭子类型校验，
 # 让坏插件在装配期就被拒绝并走既有降级路径。
 COMPONENT_METHODS: dict[str, tuple[str, ...]] = {
-    "detector": ("detect",),
-    "vlm": ("analyze",),
-    "pose": ("estimate",),
-    "face": ("recognize",),
-    "notifier": ("publish", "close"),
-    "face_gate": ("decide",),
-    "notify_policy": ("bind", "decide", "flush_due", "describe", "close"),
-    "stream": ("read", "health", "close"),
-    "tracker": ("track",),
-    "clip_encoder": ("write", "close"),
+    kind: contract_methods(kind) for kind in COMPONENT_KINDS
 }
 
 # 内置 VideoStream.health 是 @property（dict），宿主 SharedFrameSource._stream_health
 # 同时兼容属性与方法两种形式；契约校验须与宿主的实际调用方式保持一致。
 COMPONENT_ATTR_OR_METHOD: dict[str, tuple[str, ...]] = {"stream": ("health",)}
 
+# 宿主实际调用形式：method -> (最少位置参数, 必传关键字参数)。
+# 用于宽松签名校验：只要 inspect.signature.bind 能按宿主调用形式绑定即通过，
+# 兼容 *args / **kwargs 与默认值，不要求签名与 Protocol 完全一致。
+CallShape = tuple[int, tuple[str, ...]]
+HOST_CALL_SHAPES: dict[str, dict[str, CallShape]] = {
+    "detector": {"detect": (1, ())},
+    "vlm": {"analyze": (3, ("verdict_key", "verdict_value", "confidence_key",
+                           "confidence_threshold", "reference_frames"))},
+    "pose": {"estimate": (1, ("boxes",))},
+    "face": {"recognize": (1, ())},
+    "notifier": {"publish": (1, ()), "close": (0, ())},
+    "face_gate": {"decide": (1, ())},
+    "notify_policy": {"bind": (1, ()), "decide": (2, ()), "flush_due": (0, ()),
+                      "describe": (2, ()), "close": (0, ())},
+    "stream": {"read": (0, ("latest",)), "health": (0, ()), "close": (0, ())},
+    "tracker": {"track": (1, ())},
+    "clip_encoder": {"write": (1, ()), "close": (0, ())},
+}
 
-def check_shape(kind: str, comp: Any, *, name: str | None = None) -> tuple[bool, str]:
-    """校验组件实例是否具备该 kind 要求的契约成员，返回 ``(ok, reason)``。
+
+def _signature_problem(method: Any, shape: CallShape) -> str | None:
+    """按宿主调用形式试绑定签名；无法内省时宽容放行。"""
+    min_pos, required_kw = shape
+    try:
+        sig = inspect.signature(method)
+    except (TypeError, ValueError):
+        return None
+    try:
+        sig.bind(*([None] * min_pos), **{k: None for k in required_kw})
+    except TypeError as exc:
+        return str(exc)
+    return None
+
+
+def check_shape(
+    kind: str, comp: Any, *, name: str | None = None, check_signatures: bool = True
+) -> tuple[bool, str]:
+    """校验组件实例是否具备该 kind 要求的契约成员与可调用签名，返回 ``(ok, reason)``。
 
     默认要求成员存在且可调用；``COMPONENT_ATTR_OR_METHOD`` 中的成员额外允许
-    dict 属性形式（如 ``VideoStream.health``）。不校验签名与返回值（运行时仍按
-    鸭子类型调用）；未登记的 kind 不做校验，便于 ``register()`` 自定义类型继续可用。
+    dict 属性形式（如 ``VideoStream.health``）。``check_signatures=True`` 时按
+    ``HOST_CALL_SHAPES`` 做宽松签名检查（允许 ``*args`` / ``**kwargs`` 与默认值），
+    不强制完整注解或返回值类型；未登记的 kind 不做校验，便于 ``register()``
+    自定义类型继续可用。
     """
-    required = COMPONENT_METHODS.get(kind.lower())
+    k = kind.lower()
+    required = COMPONENT_METHODS.get(k)
     if not required:
         return True, ""
     if comp is None:
         return False, f"{kind} 工厂返回 None，不能作为组件使用"
-    attr_or_method = set(COMPONENT_ATTR_OR_METHOD.get(kind.lower(), ()))
+    attr_or_method = set(COMPONENT_ATTR_OR_METHOD.get(k, ()))
     missing = [
         m for m in required
         if not (
@@ -228,12 +262,26 @@ def check_shape(kind: str, comp: Any, *, name: str | None = None) -> tuple[bool,
             or (m in attr_or_method and isinstance(getattr(comp, m, None), Mapping))
         )
     ]
+    label = name or kind
     if missing:
-        label = name or kind
         return False, (
             f"{kind} 实现 {label!r} 返回 {type(comp).__name__}，缺少契约方法 "
             f"{', '.join(missing)}；请实现 camwatch.plugins 中对应的 Protocol"
         )
+    if check_signatures:
+        bad: list[str] = []
+        for method, shape in HOST_CALL_SHAPES.get(k, {}).items():
+            member = getattr(comp, method, None)
+            if not callable(member):
+                continue  # 属性形式（如 health）已在上一步通过
+            problem = _signature_problem(member, shape)
+            if problem is not None:
+                bad.append(f"{method}(): {problem}")
+        if bad:
+            return False, (
+                f"{kind} 实现 {label!r} 返回 {type(comp).__name__}，契约方法签名不兼容: "
+                f"{'; '.join(bad)}；请实现 camwatch.plugins 中对应的 Protocol"
+            )
     return True, ""
 
 
@@ -278,8 +326,15 @@ def resolve_checked(
     return ResolvedComponent(kind.lower(), chosen, factory, declared)
 
 
-def preflight(kind: str, name: str | None) -> dict[str, Any]:
-    """预检某类组件的实现是否可解析且契约兼容，**不构造实例**（供 --check 使用）。"""
+def preflight(
+    kind: str, name: str | None, *, deep: bool = False, args: tuple[Any, ...] = ()
+) -> dict[str, Any]:
+    """预检某类组件的实现是否可解析且契约兼容（供 --check 使用）。
+
+    默认**不构造实例**，避免触发重依赖与模型加载；``deep=True`` 为显式 opt-in：
+    按调用方提供的 ``args`` 构造组件、执行 ``check_shape``（含宽松签名检查），
+    并调用可选 ``close()`` 释放资源。构造失败或形状不兼容时返回 ``compatible=False``。
+    """
     chosen = (name or "").strip().lower() or DEFAULT_IMPL.get(kind.lower(), "")
     try:
         info = resolve_checked(kind, name, default=DEFAULT_IMPL.get(kind.lower()))
@@ -289,8 +344,23 @@ def preflight(kind: str, name: str | None) -> dict[str, Any]:
     except PluginContractError as exc:
         return {"kind": kind.lower(), "name": chosen, "contract": exc.declared,
                 "compatible": False, "reason": str(exc)}
-    return {"kind": info.kind, "name": info.name, "contract": info.contract,
-            "compatible": True, "reason": check_contract(info.contract)[1]}
+    result: dict[str, Any] = {
+        "kind": info.kind, "name": info.name, "contract": info.contract,
+        "compatible": True, "reason": check_contract(info.contract)[1], "deep": deep,
+    }
+    if deep:
+        comp: Any = None
+        try:
+            comp = info.factory(*args)
+            shape_ok, shape_reason = check_shape(info.kind, comp, name=info.name)
+            if not shape_ok:
+                result.update(compatible=False, reason=f"契约结构不兼容: {shape_reason}")
+        except Exception as exc:  # noqa: BLE001 - 深预检需将构造异常如实回报
+            result.update(compatible=False, reason=f"构造失败: {exc}")
+        finally:
+            if comp is not None:
+                _close_rejected(comp)
+    return result
 
 
 def build_component_info(
@@ -302,7 +372,7 @@ def build_component_info(
     ``(settings, camera)``；``clip_encoder`` 为 ``(settings, path, width, height, fps)``）。
     契约不兼容抛 ``PluginContractError`` 且**不构造实例**；若工厂未声明而组件实例声明了
     不兼容契约，则先调用可选 ``close()`` 再拒绝。构造后还会按 ``check_shape`` 校验该
-    kind 必需的方法，形状不兼容同样先 ``close()`` 再抛 ``PluginContractError``
+    kind 必需的方法与宽松签名，形状不兼容同样先 ``close()`` 再抛 ``PluginContractError``
     （由 ``api.bootstrap`` 记入 component_errors 并走既有降级）。未声明契约时返回
     ``None`` 并告警一次（1.x 期间按兼容处理，2.0 起改为拒绝）。
     """

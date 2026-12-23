@@ -5,6 +5,7 @@
     python -m camwatch.cli --port 9000 --reload
     CAMWATCH_STUB=1 python -m camwatch.cli      # 演示模式，无需摄像头与模型
     python -m camwatch.cli --check              # 只做自检：配置、依赖、数据库、插件契约
+    python -m camwatch.cli --check --deep       # 追加构造组件校验形状与签名（有副作用）
 """
 
 from __future__ import annotations
@@ -13,22 +14,45 @@ import argparse
 import os
 import sys
 from pathlib import Path
+from typing import Any
 
 from .config import Settings
 
 
-def _check_plugins(settings: Settings, stub: bool, lines: list[str]) -> bool:
-    """插件契约预检段落：不构造实例，返回是否全部兼容。"""
+def _deep_preflight_args(kind: str, settings: Settings) -> tuple[Any, ...]:
+    """为 --check --deep 构造各 kind 工厂所需的最小参数。"""
+    from .models import Camera
+
+    if kind == "clip_encoder":
+        import tempfile
+
+        return (settings, Path(tempfile.gettempdir()) / "camwatch-preflight.mp4", 64, 64, 1)
+    if kind in ("stream", "tracker"):
+        camera = Camera(
+            space_id="__preflight__", name="__preflight__",
+            pull_url="rtsp://127.0.0.1:1/__preflight__",
+        )
+        return (settings, camera)
+    return (settings,)
+
+
+def _check_plugins(settings: Settings, stub: bool, lines: list[str], *, deep: bool = False) -> bool:
+    """插件契约预检段落：默认不构造实例，deep=True 时构造并校验形状。"""
     from . import registry
     from .plugins import COMPONENT_KINDS
 
-    lines.append(f"插件契约: {registry.CONTRACT_VERSION}")
+    lines.append(f"插件契约: {registry.CONTRACT_VERSION}" + ("（深预检）" if deep else ""))
     ok = True
     for kind in COMPONENT_KINDS:
         if stub and kind in ("detector", "vlm", "pose", "face"):
             continue  # 演示模式视觉四类是固定 stub，*_impl 不生效
         name = getattr(settings, f"{kind}_impl", "") or registry.DEFAULT_IMPL[kind]
-        result = registry.preflight(kind, name)
+        args = _deep_preflight_args(kind, settings) if deep else ()
+        try:
+            result = registry.preflight(kind, name, deep=deep, args=args)
+        finally:
+            if deep and kind == "clip_encoder":
+                Path(args[1]).unlink(missing_ok=True)  # 清理深预检产生的临时片段文件
         status = "[可用]" if result["compatible"] else "[不兼容]"
         contract = result["contract"] or "未声明"
         lines.append(f"{status} {kind}={result['name']} (契约 {contract})")
@@ -38,7 +62,7 @@ def _check_plugins(settings: Settings, stub: bool, lines: list[str]) -> bool:
     return ok
 
 
-def _check(settings: Settings) -> int:
+def _check(settings: Settings, *, deep: bool = False) -> int:
     """启动前自检：把最容易踩的坑提前报出来，而不是等到运行中报错。"""
     lines: list[str] = []
     ok = True
@@ -117,8 +141,8 @@ def _check(settings: Settings) -> int:
                 f"请启动 Ollama 并 pull {settings.vlm_model}"
             )
 
-    # P0-2：插件组件契约预检（不构造实例，避免触发重依赖与模型加载）
-    if not _check_plugins(settings, stub, lines):
+    # P0-2：插件组件契约预检（默认不构造实例；--deep 显式 opt-in 构造并校验形状）
+    if not _check_plugins(settings, stub, lines, deep=deep):
         ok = False
 
     print("\n".join(lines))
@@ -131,12 +155,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--port", type=int, default=None, help="监听端口，默认取 CAMWATCH_PORT")
     parser.add_argument("--reload", action="store_true", help="代码变更自动重载（开发用）")
     parser.add_argument("--check", action="store_true", help="只做配置与依赖自检后退出")
+    parser.add_argument(
+        "--deep", action="store_true",
+        help="与 --check 联用：构造组件并校验契约形状与签名（可能加载模型/重依赖）",
+    )
     parser.add_argument("--env-file", default=None, help="指定 .env 路径")
     args = parser.parse_args(argv)
+    if args.deep and not args.check:
+        parser.error("--deep 需与 --check 联用")
 
     settings = Settings.load(args.env_file)
     if args.check:
-        return _check(settings)
+        return _check(settings, deep=args.deep)
 
     try:
         import uvicorn
