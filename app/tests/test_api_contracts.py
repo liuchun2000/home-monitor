@@ -81,6 +81,7 @@ EXPECTED_ROUTES: set[tuple[str, str]] = {
     ("DELETE", "/api/faces/person/{name}"),
     ("GET", "/api/status"),
     ("POST", "/api/pipeline/sync"),
+    ("POST", "/api/admin/components/reload"),
     ("POST", "/api/evaluation/miss-reports"),
     ("GET", "/api/evaluation/miss-reports"),
     ("DELETE", "/api/evaluation/miss-reports/{report_id}"),
@@ -108,13 +109,13 @@ def _route_snapshot() -> set[tuple[str, str]]:
 
 
 def test_contract_route_registry() -> None:
-    """路由清单：58 个端点的 (method, path) 完整且不变。"""
+    """路由清单：59 个端点的 (method, path) 完整且不变。"""
     snap = _route_snapshot()
     missing = EXPECTED_ROUTES - snap
     extra = snap - EXPECTED_ROUTES
     assert not missing, f"拆分/改动中丢失的路由: {sorted(missing)}"
     assert not extra, f"出现未登记的新路由（确认后更新基线）: {sorted(extra)}"
-    assert len(snap) == 58, f"端点总数应为 58，实际 {len(snap)}"
+    assert len(snap) == 59, f"端点总数应为 59，实际 {len(snap)}"
 
 
 # --------------------------------------------------------------------------- 响应结构快照

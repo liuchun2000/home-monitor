@@ -1,7 +1,7 @@
 # camwatch 项目总览与部署指南
 
 > **文档定位**：本文是项目总览、功能现状与部署方式的**唯一现行口径**。
-> 适用代码基线：`2026-12-24`（`camwatch.__version__ = 0.2.0`，单一来源见 `camwatch/__init__.py`），全量测试 `520 collected / 519 passed / 1 skipped`（跳过项为需要真实 MQTT broker 的 `--live` 测试；CI 真装 `examples/camwatch-plugin-demo` 后运行），CI（`.github/workflows/ci.yml`）分三类 job：`lint`（ruff + mypy + 前端 `node --check`，覆盖 104 个文件，并校验 `requirements-*.lock` 与 `pyproject.toml` 一致）、`test` 矩阵（Ubuntu Python 3.11/3.12 + macOS 3.12 smoke，按 `--require-hashes` 锁文件安装）、`package`（构建 wheel 校验 PEP 639 许可元数据与 `project.urls`，干净环境安装后跑 `camwatch --check`）；覆盖率门禁 `--cov-fail-under=89` 仅在 Ubuntu + 3.12 主环境启用（当前基线 90.4%，见 §13.3）。
+> 适用代码基线：`2026-12-24`（`camwatch.__version__ = 0.2.0`，单一来源见 `camwatch/__init__.py`），全量测试 `542 collected / 542 passed / 1 skipped`（跳过项为需要真实 MQTT broker 的 `--live` 测试；CI 真装 `examples/camwatch-plugin-demo` 后运行），CI（`.github/workflows/ci.yml`）分三类 job：`lint`（ruff + mypy + 前端 `node --check`，覆盖 109 个 Python 源文件，并校验 `requirements-*.lock` 与 `pyproject.toml` 一致）、`test` 矩阵（Ubuntu Python 3.11/3.12 + macOS 3.12 smoke，按 `--require-hashes` 锁文件安装）、`package`（构建 wheel 校验 PEP 639 许可元数据与 `project.urls`，干净环境安装后跑 `camwatch --check`）；覆盖率门禁 `--cov-fail-under=89` 仅在 Ubuntu + 3.12 主环境启用（当前基线 90.0%，见 §13.3）。
 >
 > 与 `README.md`、`REAL_MODE_SETUP.md`、`USER_GUIDE.md` 中旧内容冲突时，以**本文 + 当前代码**为准；功能状态、安装与部署运维以本文为准，参数/配置/界面/API 以 `USER_GUIDE.md` 为准，本机脚本与现场操作以 `USAGE.md` 为准，第三方组件扩展以 [PLUGIN_DEVELOPMENT.md](PLUGIN_DEVELOPMENT.md) 为准；`docs/` 下其余文档保留为专题资料。
 > 本文所有"状态"均按代码实际实现标注；"预置默认"与"线上库当前值"分开描述，避免把现场调过的参数当成代码默认。
@@ -104,7 +104,7 @@ OpenCV 拉流取帧 → YOLO 关联物检测 → 确定性初筛（姿态 / 人�
 | 评估 | 汇总指标与导出 | 已实现 | `/api/evaluation/summary` 按摄像头/规则分层输出标注分布、召回率、误报率、延迟统计；`/api/evaluation/export` 支持 CSV/JSONL |
 | 扩展 | 第三方插件路由与前端面板 | 已实现 | `camwatch.routes` entry_points 挂载到 `/api/plugins/<name>`（统一鉴权、契约校验、失败隔离），`GET /api/plugins` 清单 + 前端导航动态挂载 `ui.js`；示例插件内置「示例面板」 |
 | 扩展 | 第三方事件订阅 | 已实现 | `camwatch.events` entry_points（`<event>.<name>`，如 `incident.demo`）在事件落库后经进程内事件总线 `EventBus` 派发；`camwatch_contract` 契约校验、`camwatch_priority` 排序（宿主通知策略 100）、失败隔离记入 `plugins.event_errors`、`/api/health` 暴露 `plugins.event_subscribers`；`--check` 预检 |
-| 健康 | 组件真实可用性与 VLM 探测 | 已实现 | `/api/health` 区分声明启用与 `pose_ready/face_ready/detector_ready`、`vlm_reachable`、存储与录制统计；`components` 暴露 `contract_version`、`impls`（实际生效实现名，未装配为 `null`）、`contracts`（每类实际生效实现声明的契约版本，含 `"undeclared"`）、`available`、`capabilities`（如 `face_library`）与 `errors`；`plugins` 暴露第三方路由与事件订阅者清单及失败原因 |
+| 健康 | 组件真实可用性与 VLM 探测 | 已实现 | `/api/health` 区分声明启用与 `pose_ready/face_ready/detector_ready`、`vlm_reachable`、存储与录制统计；`components` 暴露 `contract_version`、`impls`、`contracts`、`validation`（结构化校验报告）、`sources`（实现来源）、`guards`（守卫/熔断状态与 failover/fanout 统计）、`members`、`allowlist`、`available`、`capabilities`（如 `face_library`）与 `errors`；`plugins` 暴露第三方路由/事件订阅者清单、白名单及失败原因；`event_bus` 暴露事件总线模式与派发统计 |
 | 健康 | 系统健康告警接口 | 已实现（接口） | `/api/health/alerts`：摄像头离线、画面卡死、VLM 不可达、磁盘水位（80% warning / 95% critical），需持续 `CAMWATCH_HEALTH_SUSTAIN_S` 秒；**只提供接口，无页面展示/无主动推送** |
 | 运维 | 时区、日志文件与轮转 | 已实现 | `CAMWATCH_TIMEZONE` 默认 `Asia/Shanghai`；单文件 10MB 轮转、最多 5 个备份、总量 50MB 上限 |
 | 安全 | 登录鉴权（方案 A） | 已实现 | 默认账号 `admin/admin` 首登强制改密；浏览器 Session Cookie（HttpOnly/SameSite=Lax）+ 写请求 `X-CSRF-Token`；保护全部 `/api`（白名单：`/api/health`、`/api/auth/login\|me\|logout`）与 `/docs`、`/redoc`、`/openapi.json` |
@@ -185,7 +185,9 @@ flowchart LR
 | `camwatch/db.py` | 兼容入口：re-export `camwatch.storage` 的 `Database` 等（旧导入路径仍可用） |
 | `camwatch/storage/` | 分域存储协议（`protocols.py`）+ 后端装配与协议校验（`factory.py`：`build_storage` / `validate_storage`，注入点 D1）+ SQLite 实现（`sqlite/` 按域 mixin 组合 `Database`，schema v3，幂等迁移） |
 | `camwatch/streaming/` | `VideoStream`（TCP/低缓冲/重连/健康判定）、`SyntheticStream`（演示） |
-| `camwatch/events.py` | 进程内事件总线 `EventBus`（D2：优先级派发、异常隔离、sync/queue 双模式）与事件订阅扩展点 `camwatch.events`（契约 1.4，`discover_event_subscribers` / `probe_event_subscriber`） |
+| `camwatch/events.py` | 进程内事件总线 `EventBus`（D2：优先级派发、异常隔离、sync/queue 双模式、统计与慢处理器告警）与事件订阅扩展点 `camwatch.events`（契约 1.4，`discover_event_subscribers` / `probe_event_subscriber`） |
+| `camwatch/validation.py` / `guards.py` / `failover.py` | 契约 1.5：结构化校验报告与返回值轻量校验（`validate_component` / `validate_return` / `safe_default_for`）、组件守卫代理 `ComponentGuard`（异常归一化、熔断、close 超时）、`FailoverChain` 多实现故障转移 |
+| `camwatch/reload.py` / `overrides.py` | 契约 1.5：组件热重载 `reload_components`（原子校验替换、重建 worker、关闭旧实例）与按摄像头覆盖 `Camera.component_overrides` 校验 |
 | `camwatch/vision/` | 检测器、姿态、人脸、ROI、VLM 客户端、全局队列、跨帧身份跟踪 |
 | `camwatch/pipeline/` | `FrameRing`、`CameraWorker`（`worker_parts/` 按门控/调度/流/证据/VLM 拆分，VLM 降级与探测在 `_vlm_fallback.py`）、`Supervisor` |
 | `camwatch/recording/` | 事件录像子包：`manager.py`（录制/绑定/取消/保留清理/Range 回放）、`encoder.py`（ffmpeg 编码器）、`handle.py`（句柄与片段路径解析）；旧 `camwatch.recording` 导入路径不变 |
@@ -304,7 +306,7 @@ camwatch --check --deep                # 追加构造组件校验形状与签名
 
 #### 组件扩展点（entry_points）
 
-`camwatch/registry.py` 提供 `register / resolve / available / resolve_checked / build_component_info / build_component`、`CONTRACT_VERSION` 与 `DEFAULT_IMPL`：先查内置实现，再查 `importlib.metadata.entry_points(group="camwatch.components")`，注册名约定为 `<kind>.<name>`。契约解析与校验统一经 `resolve_checked` / `build_component_info`（`api/bootstrap.py` 与预检均复用）。十类组件（七类算法 + `stream` / `tracker` / `clip_encoder` 三类结构组件，后者工厂签名带构造上下文）均可在真实模式下替换，算法组件工厂签名为 `(settings) -> 组件实例`，结构组件 `stream` / `tracker` 为 `(settings, camera)`、`clip_encoder` 为 `(settings, path, width, height, fps)`；默认实现与配置项如下：
+`camwatch/registry.py` 提供 `register / resolve / available / resolve_checked / build_component_info / build_component / validate_component / preflight / component_source / plugin_allowlist / parse_component_impls`、`CONTRACT_VERSION` 与 `DEFAULT_IMPL`：先查内置实现，再查 `importlib.metadata.entry_points(group="camwatch.components")`（按 `CAMWATCH_PLUGIN_ALLOWLIST` 过滤），注册名约定为 `<kind>.<name>`。契约解析与校验统一经 `resolve_checked` / `build_component_info`（`api/bootstrap.py` 与预检均复用）。十类组件（七类算法 + `stream` / `tracker` / `clip_encoder` 三类结构组件，后者工厂签名带构造上下文）均可在真实模式下替换，算法组件工厂签名为 `(settings) -> 组件实例`，结构组件 `stream` / `tracker` 为 `(settings, camera)`、`clip_encoder` 为 `(settings, path, width, height, fps)`；默认实现与配置项如下：
 
 | 组件 kind | 配置项 | 内置默认实现 |
 |---|---|---|
@@ -319,7 +321,16 @@ camwatch --check --deep                # 追加构造组件校验形状与签名
 | `tracker` | `CAMWATCH_TRACKER_IMPL` | `yolo` |
 | `clip_encoder` | `CAMWATCH_CLIP_ENCODER_IMPL` | `ffmpeg` |
 
-`notifier` 支持多通道广播（D3）：`CAMWATCH_NOTIFIER_IMPLS=mqtt,acme`（逗号分隔有序列表）与单实现 `CAMWATCH_NOTIFIER_IMPL` 互斥，冲突/空项/重复项在启动与 `--check` 显式报错；每个成员独立走契约版本协商与形状/签名校验，失败成员记入 `component_errors["notifier:<name>"]` 并跳过，全部失败退回默认通知器；策略层 `PolicyNotifier` 始终在最外层，先裁决一次再 fan-out 到各通道，`publish` 返回“任一通道成功”，`close` 逐个隔离关闭。`/api/health` 的 `components.members` 暴露每类实际生效实现名列表（`notifier` 为全部成员，其余 kind 仍仅支持单实现）。
+`notifier` 支持多通道广播（D3）：`CAMWATCH_NOTIFIER_IMPLS=mqtt,acme`（逗号分隔有序列表）与单实现 `CAMWATCH_NOTIFIER_IMPL` 互斥，冲突/空项/重复项在启动与 `--check` 显式报错；每个成员独立走契约版本协商与形状/签名校验，失败成员记入 `component_errors["notifier:<name>"]` 并跳过，全部失败退回默认通知器；策略层 `PolicyNotifier` 始终在最外层，先裁决一次再 fan-out 到各通道，`publish` 返回“任一通道成功”，`close` 逐个隔离关闭。`/api/health` 的 `components.members` 暴露每类实际生效实现名列表（`notifier` 为全部成员）。
+
+契约 1.5 扩展能力（全部向后兼容，详见 [PLUGIN_DEVELOPMENT.md §3.1](PLUGIN_DEVELOPMENT.md)）：
+
+- **多实现 failover（detector / vlm）**：`CAMWATCH_DETECTOR_IMPLS` / `CAMWATCH_VLM_IMPLS`（逗号分隔有序列表，与 `*_IMPL` 互斥）构建 `FailoverChain`：主实现异常/返回值违约/熔断打开时切换下一个，成员独立校验与守卫包装，失败成员跳过并记 `component_errors["<kind>:<name>"]`，全部失败回退默认实现；`/api/health` 的 `components.guards[kind]` 暴露 `mode="failover"`、`active`、`failovers` 与成员明细。
+- **运行期守卫与熔断**：组件统一包 `ComponentGuard`（`CAMWATCH_COMPONENT_GUARD_THRESHOLD=3` / `COOLDOWN_S=30` / `CLOSE_TIMEOUT_S=2`），调用后轻量校验返回值，连续失败熔断并在冷却期返回安全默认值（不误报、不阻塞主链路），`close()` 带超时保护；`components.validation` / `components.sources` / `components.guards` 可观测。
+- **插件白名单**：`CAMWATCH_PLUGIN_ALLOWLIST`（逗号分隔入口名/前缀，`*` 全放行）过滤 `camwatch.components` 与 `camwatch.events` 的 entry_points，`/api/health` 的 `components.allowlist` / `plugins.allowlist` 可见。
+- **按摄像头覆盖**：`Camera.component_overrides`（`{kind: impl}`）可对 `stream` / `tracker` / `clip_encoder` / `pose` / `face` / `face_gate` 按路指定已安装实现，保存摄像头时校验（非法 400），随摄像头保存并在下次 `sync`/重建时热生效；构造失败告警并回退全局实现。
+- **组件热重载**：`POST /api/admin/components/reload`（请求体 `{"impls": {"detector": "acme"}, "kinds": [...]}`，值可为字符串或列表）支持 `detector` / `vlm` / `pose` / `face` / `face_gate` / `notify_policy` / `notifier`；先原子预解析+深校验+构造全部目标，再替换引用、更新元数据、重建 worker（保留未到期冷却）并关闭旧实例；任一目标失败返回 400 且旧组件不变。`stream` / `tracker` / `clip_encoder` 走按路覆盖或重启；升级已加载的第三方包代码仍需重启进程。
+- **事件总线队列模式**：`CAMWATCH_EVENT_BUS_MODE=sync|queue`、`CAMWATCH_EVENT_BUS_MAX_QUEUE=256`、`CAMWATCH_EVENT_HANDLER_WARN_S=1.0`；`/api/health` 的 `event_bus` 暴露模式、队列深度、丢弃数、处理器耗时/错误统计，非法模式告警并退回 sync。
 
 其中 `face_gate` 是人脸**门控判定策略**（接口 `FaceGatePolicy.decide(ctx)`，公开契约见 `camwatch.plugins`，默认实现见 `camwatch/pipeline/worker_parts/_gate_policy.py`；第三方开发指南见 [PLUGIN_DEVELOPMENT.md](PLUGIN_DEVELOPMENT.md)），与 `face`（人脸识别器）是两个独立扩展点：`CAMWATCH_FACE_IMPL` 换「怎么识别」，`CAMWATCH_FACE_GATE_IMPL` 换「怎么把相似度判成陌生人/不确定/家人」。策略随规则上下文（`FaceGateContext`，含规则级 `face_threshold` / `face_empty_as_stranger` / `face_authoritative`）计算，不持有规则状态。
 
@@ -332,9 +343,9 @@ vlm.acme = "acme_camwatch:build_vlm"
 face_gate.acme = "acme_camwatch:build_face_gate"
 ```
 
-公开契约的单一定义源为 `camwatch.contracts`（`camwatch.plugins` re-export，内部实现反向依赖），工厂参数注解使用只读视图 `SettingsView` / `CameraView`，`Notifier` / `NotifyPolicy` 的 `publish` / `bind` / `decide` / `describe` 方法签名使用 `IncidentView` / `NotificationPolicyView`，第三方无需导入内部模型；详见 [PLUGIN_DEVELOPMENT.md](PLUGIN_DEVELOPMENT.md)。然后在 `.env` 设置对应的 `CAMWATCH_<KIND>_IMPL=acme`。装配期先校验 `camwatch_contract` 版本协商，构造后再按 kind 校验必需契约成员（`registry.check_shape`；成员清单由 `contracts.contract_methods` 从 `contracts.CONTRACT_PROTOCOLS` 自动派生；`stream.health` 兼容方法或 `@property`）与**宽松签名**（按宿主调用形式试绑定，兼容 `*args`/`**kwargs`），形状或签名不兼容时调用可选 `close()` 后拒绝；异常均记录到 `component_errors`：关键组件（detector/vlm/notifier/face_gate/notify_policy）退回默认实现，默认实现亦不可用时关闭该组件而不阻断启动；可选初筛（pose/face）置 None 退回 P0 行为。`camwatch --check` 默认不构造实例只校验契约版本，`--check --deep` 额外构造组件校验形状与签名并释放资源。演示模式（`CAMWATCH_STUB=1`）固定使用 Stub 视觉组件与合成流（健康接口 `impls.stream=synthetic`），`*_impl` 仅对 `notifier` / `face_gate` / `notify_policy` / `tracker` / `clip_encoder` 生效。验收用例见 `tests/test_registry.py`、`tests/test_gate_policy.py`、`tests/test_review_fixes.py`、`tests/test_preflight_deep.py`。
+公开契约的单一定义源为 `camwatch.contracts`（`camwatch.plugins` re-export，内部实现反向依赖），工厂参数注解使用只读视图 `SettingsView` / `CameraView`，`Notifier` / `NotifyPolicy` 的 `publish` / `bind` / `decide` / `describe` 方法签名使用 `IncidentView` / `NotificationPolicyView`，第三方无需导入内部模型；详见 [PLUGIN_DEVELOPMENT.md](PLUGIN_DEVELOPMENT.md)。然后在 `.env` 设置对应的 `CAMWATCH_<KIND>_IMPL=acme`。装配期先校验 `camwatch_contract` 版本协商（当前 `CONTRACT_VERSION = "1.5"`），构造后再按 kind 校验必需契约成员（`registry.check_shape`；成员清单由 `contracts.contract_methods` 从 `contracts.CONTRACT_PROTOCOLS` 自动派生；`stream.health` 兼容方法或 `@property`）与**宽松签名**（按宿主调用形式试绑定，兼容 `*args`/`**kwargs`），并使用 `registry.validate_component` 生成结构化校验报告（`components.validation`）；形状或签名不兼容时调用可选 `close()` 后拒绝；异常均记录到 `component_errors`：关键组件（detector/vlm/notifier/face_gate/notify_policy）退回默认实现，默认实现亦不可用时关闭该组件而不阻断启动；可选初筛（pose/face）置 None 退回 P0 行为。`camwatch --check` 默认不构造实例只校验契约版本，`--check --deep` 额外构造组件校验形状与签名并释放资源。演示模式（`CAMWATCH_STUB=1`）固定使用 Stub 视觉组件与合成流（健康接口 `impls.stream=synthetic`），`*_impl` 仅对 `notifier` / `face_gate` / `notify_policy` / `tracker` / `clip_encoder` 生效。验收用例见 `tests/test_registry.py`、`tests/test_gate_policy.py`、`tests/test_review_fixes.py`、`tests/test_preflight_deep.py`、`tests/test_validation_guard.py`。
 
-#### 事件订阅扩展点（camwatch.events，契约 1.4）
+#### 事件订阅扩展点（camwatch.events，契约 1.5 宿主）
 
 事件落库后，宿主经进程内事件总线 `camwatch/events.py::EventBus` 派发 `incident` 事件：先执行宿主 `PolicyNotifier`（优先级 100，通知策略裁决并写回 `evidence.notify_decision`、放行时发布），再执行第三方订阅者（默认优先级 0；`camwatch_priority` 可调，`>100` 可先于通知策略）。第三方通过 entry_points 组 `camwatch.events` 注册，入口名 `<event>.<name>`，入口值指向可调用 handler：
 
@@ -347,13 +358,13 @@ incident.acme = "acme_camwatch.events:on_incident"
 # acme_camwatch/events.py
 from camwatch.plugins import IncidentView
 
-camwatch_contract = "1.4"      # 可写在模块或 handler 上（handler 优先）
+camwatch_contract = "1.5"      # 可写在模块或 handler 上（handler 优先）
 camwatch_priority = 0          # 可选整数，默认 0（宿主 PolicyNotifier 为 100）
 
 def on_incident(incident: IncidentView) -> None: ...
 ```
 
-装配期（`api/bootstrap.py::assemble_notify`）由 `events.discover_event_subscribers` 加载并校验：导入失败、入口非可调用、名称非法、契约不兼容的订阅被跳过并记入 `/api/health` 的 `plugins.event_errors`（键为 `<event>.<name>`）；已订阅的 `{event, name, label, priority, contract}` 在 `plugins.event_subscribers` 可见；`camwatch --check` 输出「事件订阅（camwatch.events）」段落（不实际订阅、不执行 handler）。处理器抛异常由总线逐个隔离，不影响落库、其它订阅者与通知；同步派发在落库链路上执行，处理器应尽快返回，重活自行转后台线程/队列。演示模式下同样加载。开发指南见 [PLUGIN_DEVELOPMENT.md §6](PLUGIN_DEVELOPMENT.md)；官方示例 `incident.demo` 与验收用例 `tests/test_event_subscribers.py`。
+装配期（`api/bootstrap.py::assemble_notify`）由 `events.discover_event_subscribers` 加载并校验：导入失败、入口非可调用、名称非法、不在 `CAMWATCH_PLUGIN_ALLOWLIST` 白名单或契约不兼容的订阅被跳过并记入 `/api/health` 的 `plugins.event_errors`（键为 `<event>.<name>`）；已订阅的 `{event, name, label, priority, contract}` 在 `plugins.event_subscribers` 可见；`camwatch --check` 输出「事件订阅（camwatch.events）」段落（不实际订阅、不执行 handler）。处理器抛异常由总线逐个隔离，不影响落库、其它订阅者与通知；默认同步派发在落库链路上执行（`CAMWATCH_EVENT_BUS_MODE=sync`），可切 `queue` 有界队列异步派发（`CAMWATCH_EVENT_BUS_MAX_QUEUE=256`、`CAMWATCH_EVENT_HANDLER_WARN_S=1.0`），`/api/health` 的 `event_bus` 暴露模式、队列深度、丢弃与处理器统计。演示模式下同样加载。开发指南见 [PLUGIN_DEVELOPMENT.md §6](PLUGIN_DEVELOPMENT.md)；官方示例 `incident.demo` 与验收用例 `tests/test_event_subscribers.py`。
 
 #### 存储后端选择与注入（D1）
 
@@ -602,6 +613,10 @@ ffprobe -v error -rtsp_transport tcp \
 | `CAMWATCH_MQTT_ENABLED` / `HOST` / `PORT` / `TOPIC_PREFIX` / `QOS` | `0` / `127.0.0.1` / `1883` / `camwatch/incident` / `1` | MQTT 发布（可选用户名/密码） |
 | `CAMWATCH_NOTIFY_DEDUP_S` / `CAMWATCH_NOTIFY_SUMMARY` | `0` / `0` | 全局默认通知策略（摄像头 `notify_policy` 优先） |
 | `CAMWATCH_NOTIFIER_IMPL` / `CAMWATCH_NOTIFIER_IMPLS` | 空（默认 `mqtt`） / 空 | 通知器单实现与多通道广播（D3，逗号分隔有序列表，如 `mqtt,acme`）；两者互斥，冲突/空项/重复项启动与 `--check` 显式报错；多通道先经通知策略裁决一次再 fan-out |
+| `CAMWATCH_DETECTOR_IMPLS` / `CAMWATCH_VLM_IMPLS` | 空 | 1.5 多实现 failover（逗号分隔有序链，与各自 `*_IMPL` 互斥）；主实现异常/违约/熔断时切换下一个，全部失败回退默认实现 |
+| `CAMWATCH_PLUGIN_ALLOWLIST` | 空（不过滤） | 1.5 插件白名单：逗号分隔 entry point 入口名或前缀（如 `detector.acme,incident.demo,notifier.*`），`*` 全放行；同时过滤 `camwatch.components` 与 `camwatch.events` |
+| `CAMWATCH_COMPONENT_GUARD_THRESHOLD` / `COOLDOWN_S` / `CLOSE_TIMEOUT_S` | `3` / `30` / `2` | 1.5 组件守卫：连续失败熔断阈值、冷却秒数、`close()` 超时保护秒数 |
+| `CAMWATCH_EVENT_BUS_MODE` / `MAX_QUEUE` / `HANDLER_WARN_S` | `sync` / `256` / `1.0` | 1.5 事件总线派发模式（`sync` 同步 / `queue` 有界队列异步、满时丢最旧）、队列上限与慢处理器告警阈值 |
 | `CAMWATCH_HEALTH_SUSTAIN_S` / `DISK_WARN` / `DISK_CRITICAL` | `60` / `0.8` / `0.95` | 健康告警阈值 |
 | `CAMWATCH_ONVIF_NETWORK` / `PORTS` / `TIMEOUT` / `CONCURRENCY` / `MAX_HOSTS` | 本机网段 `/24` / `80` / `1.5` / `32` / `4096` | ONVIF 发现 |
 | `CAMWATCH_LOG_LEVEL` / `LOG_FILE` | `INFO` / `data/camwatch.log` | 日志级别与文件（留空关闭文件日志） |
@@ -680,7 +695,7 @@ WantedBy=multi-user.target
 - 宠物丢失跨摄像头状态机未实现；当前只有 `pet_appear` 出现检测。
 - 窗户/漏水仅为 schedule + VLM + 静帧门控，没有空间级 ROI、独立状态持久化服务、水浸传感器/MQTT 输入融合。
 - 无内置 7×24 连续录像；无邮件/推送/HA 原生通知（MQTT 可外接）；健康告警只有接口无页面/主动推送。
-- 扩展点为**安装期发现**（`entry_points`）+ 装配期校验，不是运行时热插拔：改 `CAMWATCH_*_IMPL`、安装/卸载插件或事件订阅者后需重启生效（规则/摄像头等业务配置可热更新）；事件总线为进程内同步派发（`EventBus` 支持 queue 模式但装配默认 sync）、不持久化不跨进程（跨进程仍用 MQTT 等组件）；每类组件仍单选实现（仅 `notifier` 支持多通道组合 `CAMWATCH_NOTIFIER_IMPLS`）；存储后端注入点已具备但内置仅 SQLite。
+- 扩展点为**安装期发现**（`entry_points`）+ 装配期校验 + 1.5 组件热重载：安装/卸载插件或事件订阅者后仍需重启进程（热重载只切换已安装实现，不重新加载已导入的第三方包代码）；`CAMWATCH_*_IMPL` 改动在 `detector` / `vlm` / `pose` / `face` / `face_gate` / `notify_policy` / `notifier` 上可经 `POST /api/admin/components/reload` 热生效，`stream` / `tracker` / `clip_encoder` 用 `Camera.component_overrides` 按路生效或重启；事件总线为进程内派发（`EventBus` 支持 sync/queue，不持久化不跨进程，跨进程仍用 MQTT 等组件）；组件支持多实现（`detector`/`vlm` failover、`notifier` fan-out）与按摄像头覆盖，其余仍单实现；存储后端注入点已具备但内置仅 SQLite。
 - 无多角色/HTTPS/凭据加密/活体检测；登录鉴权为单管理员（admin），可配服务级 Bearer 令牌。
 - 真实摄像头与真实 VLM 场景的误报率/漏报率/端到端延迟尚未由仓库内测试证明；本地测试全部使用 stub 与合成流，`test_mqtt_notify.py` 的 live broker 用例默认跳过。
 
@@ -694,7 +709,7 @@ cd app
 bash scripts/check_js.sh   # 前端 ES module 语法校验（需要 node；vendor 跳过）
 .venv/bin/python -m pytest -q
 .venv/bin/python -m pytest -q --cov --cov-report=term-missing   # 覆盖率（CI 门禁 --cov-fail-under=89）
-# 当前基线（2026-12-24）：520 collected, 519 passed, 1 skipped（MQTT live 用例；示例插件已真装）
+# 当前基线（2026-12-24）：542 collected, 542 passed, 1 skipped（MQTT live 用例；示例插件已真装）
 ```
 
 真实模式链路验收顺序：流可达（测试流/ffprobe）→ 采样帧增长 → YOLO 命中增长 → 触发加密采样 → VLM 调用与事件落库 → 证据图/片段/标注/通知符合配置 → 健康接口无持续告警。准确率建议用「评估与漏报」页记录人工确认与漏报区间后按分层指标实测，不达标不建议作为唯一安全报警器。
@@ -702,8 +717,8 @@ bash scripts/check_js.sh   # 前端 ES module 语法校验（需要 node；vendo
 ### 13.3 覆盖率基线与门禁
 
 - 配置：`pyproject.toml` 的 `[tool.coverage.run]`（`source=["camwatch"]`、`branch=true`，`omit` 排除 `camwatch/web/*` 与 `__main__.py`）；本地默认 `pytest` 不加载覆盖率，只有显式 `--cov` 或 CI 才统计。
-- 测量方式（2026-12-24 基线）：`cd app && .venv/bin/python -m pytest -q --cov --cov-report=term-missing`，结果 **总覆盖率 90.4%**（9531 语句；多次全量运行间存在约 0.5–0.8 个百分点的分支覆盖抖动，源于后台线程路径的时序差异，明细见 `term-missing`）。
-- CI 门禁：仅在 Ubuntu + 3.12 主环境（`test` 矩阵中的一个组合）运行 `--cov --cov-report=term-missing --cov-fail-under=89`（阈值比基线低约 1.4 个百分点作缓冲，只拦回退，不强制新代码追高）；3.11 与 macOS 任务只跑功能用例。依赖 `pytest-cov==7.1.0` / `coverage==7.18.0` 已锁定在 `requirements-dev.lock` 与 `pyproject.toml` dev extras，不进入运行时依赖。
+- 测量方式（2026-12-24 基线）：`cd app && .venv/bin/python -m pytest -q --cov --cov-report=term-missing`，结果 **总覆盖率 90.0%**（10650 语句；多次全量运行间存在约 0.5–0.8 个百分点的分支覆盖抖动，源于后台线程路径的时序差异，明细见 `term-missing`）；契约 1.5 新增模块 `guards.py` / `failover.py` / `validation.py` / `reload.py` / `overrides.py` 均已纳入统计（`tests/test_validation_guard.py`、`tests/test_reload_failover.py` 覆盖）。
+- CI 门禁：仅在 Ubuntu + 3.12 主环境（`test` 矩阵中的一个组合）运行 `--cov --cov-report=term-missing --cov-fail-under=89`（阈值比基线低约 1.0 个百分点作缓冲，只拦回退，不强制新代码追高）；3.11 与 macOS 任务只跑功能用例。依赖 `pytest-cov==7.1.0` / `coverage==7.18.0` 已锁定在 `requirements-dev.lock` 与 `pyproject.toml` dev extras，不进入运行时依赖。
 - 低覆盖模块清单（2026-12-24 P2 补测后快照，< 85%；仅供后续补测排序）：`recording/manager.py` 71.2%、`pipeline/worker_parts/_schedule.py` 74.4%、`pipeline/worker_parts/_evidence.py` 78.2%、`streaming/source.py` 80.5%、`vision/identity.py` 81.3%、`streaming/shared.py` 82.2%、`vision/vlm/contract.py` 82.6%、`api/state.py` 84.1%、`pipeline/supervisor.py` 84.1%、`config_parts/_env.py` 84.6%。此前 < 70% 的模块已通过 P2 新增的 pytest 单元测试覆盖（encoder/skimage_compat/detector/routes.rules/cli/pose/roi/discovery/recognizer/notify/routes.cameras/routes.system/routes.spaces 等），剩余缺口集中在长流程状态机（录像分段/调度规则/证据组装/流共享）与真实模式重依赖分支。
 - 函数长度守卫：`tests/test_function_length_guard.py` 用 AST 检查 `camwatch/` 生产代码全部函数/方法 ≤120 行（无白名单）；D4.3 已以行为保持重构拆分 `recognize` / `ThreeBandPolicy.decide` / `_step_rule` / `VlmClient.analyze` / `_finish_vlm` / `CameraWorker.__init__` / `build_state` / `create_app` 与 `RecordingManager._run`（拆后最大 117 行）。
 - 一致性由 `tests/test_coverage_gate.py` 与 `tests/test_function_length_guard.py` 守护（配置 / 依赖锁定 / CI 阈值 / 文档基线 / 函数长度）。

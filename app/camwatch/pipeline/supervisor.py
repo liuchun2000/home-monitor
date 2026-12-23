@@ -88,6 +88,8 @@ class Supervisor:
         self.workers: dict[str, CameraWorker] = {}
         self._signatures: dict[str, str] = {}
         self._desired: set[str] = set()
+        # 1.5：组件热重载代数；进入签名使 rebuild_all() 能强制重建全部 worker
+        self._epoch = 0
         self._lock = threading.RLock()
 
     # ---------------------------------------------------------------- sync
@@ -104,7 +106,7 @@ class Supervisor:
                     self._drop(cam.id)
                     continue
 
-                sig = self._signature(cam, resolved)
+                sig = self._signature_for(cam, resolved)
                 if self._signatures.get(cam.id) == sig and cam.id in self.workers:
                     continue
 
@@ -114,21 +116,7 @@ class Supervisor:
                 old = self.workers.get(cam.id)
                 saved_cooldowns = old.export_cooldowns() if old is not None else {}
                 self._drop(cam.id)
-                worker = CameraWorker(
-                    cam,
-                    resolved,
-                    self.settings,
-                    self.db,
-                    self.detector,
-                    self.vlm,
-                    stream_factory=self.stream_factory,
-                    track_factory=self.track_factory,
-                    pose=self.pose,
-                    face=self.face,
-                    on_incident=self.on_incident,
-                    recorder=self.recorder,
-                    face_gate_policy=self.face_gate_policy,
-                )
+                worker = self._build_worker(cam, resolved)
                 self.workers[cam.id] = worker
                 self._signatures[cam.id] = sig
                 migrated = worker.restore_cooldowns(saved_cooldowns)
@@ -147,6 +135,12 @@ class Supervisor:
             # 停用的摄像头不应留在 _desired 里
             self._desired &= set(self.workers)
             return {cid: w.get_status().state.value for cid, w in self.workers.items()}
+
+    def rebuild_all(self) -> dict[str, str]:
+        """强制重建全部 worker（组件热重载后调用）；保留运行意图与未到期冷却。"""
+        with self._lock:
+            self._epoch += 1
+            return self.sync()
 
     def _drop(self, camera_id: str) -> None:
         w = self.workers.pop(camera_id, None)
@@ -184,6 +178,66 @@ class Supervisor:
         }
         return json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
 
+    def _signature_for(self, cam: Camera, rules: list[EventRule]) -> str:
+        """签名 + 重载代数：配置字段变化或组件热重载后都必须重建 worker。"""
+        return f"{self._signature(cam, rules)}|epoch={self._epoch}"
+
+    def _camera_component(
+        self, cam: Camera, kind: str, default_obj: Any
+    ) -> tuple[Any, Any | None]:
+        """按摄像头解析覆盖组件（pose/face/face_gate）：覆盖优先，失败回退全局。
+
+        返回 ``(实际使用组件, 需要随 worker 关闭的覆盖实例或 None)``。
+        """
+        from .. import registry
+        from ..overrides import camera_override
+
+        name = camera_override(cam, kind)
+        if not name:
+            return default_obj, None
+        s = self.settings
+        try:
+            comp, _declared, resolved = registry.build_component_info(
+                kind, name, s, default=registry.DEFAULT_IMPL[kind],
+                wrap_guard=True,
+                guard_kwargs={
+                    "failure_threshold": s.component_guard_threshold,
+                    "cooldown_s": s.component_guard_cooldown_s,
+                    "close_timeout_s": s.component_guard_close_timeout_s,
+                },
+            )
+        except Exception as exc:  # noqa: BLE001 - 单路覆盖失败回退全局
+            logger.warning(
+                "摄像头 %s 的 %s 覆盖实现 %r 不可用，回退全局实现: %s",
+                cam.name, kind, name, exc,
+            )
+            return default_obj, None
+        logger.info("摄像头 %s 使用按路覆盖的 %s 实现 %r", cam.name, kind, resolved)
+        return comp, comp
+
+    def _build_worker(self, cam: Camera, resolved: list[EventRule]) -> CameraWorker:
+        """构建 CameraWorker，按摄像头覆盖注入 pose/face/face_gate 并记录待关闭实例。"""
+        pose, pose_owned = self._camera_component(cam, "pose", self.pose)
+        face, face_owned = self._camera_component(cam, "face", self.face)
+        gate, gate_owned = self._camera_component(cam, "face_gate", self.face_gate_policy)
+        extras = [x for x in (pose_owned, face_owned, gate_owned) if x is not None]
+        return CameraWorker(
+            cam,
+            resolved,
+            self.settings,
+            self.db,
+            self.detector,
+            self.vlm,
+            stream_factory=self.stream_factory,
+            track_factory=self.track_factory,
+            pose=pose,
+            face=face,
+            on_incident=self.on_incident,
+            recorder=self.recorder,
+            face_gate_policy=gate,
+            extra_closers=extras,
+        )
+
     # ---------------------------------------------------------------- start / stop
     def start_camera(self, camera_id: str) -> bool:
         with self._lock:
@@ -196,27 +250,13 @@ class Supervisor:
                 logger.warning("摄像头 %s 没有可用规则，未启动", camera_id)
                 return False
             worker = self.workers.get(camera_id)
-            if worker is None or self._signatures.get(camera_id) != self._signature(cam, resolved):
+            if worker is None or self._signatures.get(camera_id) != self._signature_for(cam, resolved):
                 # 同样在重建前导出旧冷却，避免手动启停/签名变化时丢失在途冷却。
                 saved_cooldowns = worker.export_cooldowns() if worker is not None else {}
                 self._drop(camera_id)
-                worker = CameraWorker(
-                    cam,
-                    resolved,
-                    self.settings,
-                    self.db,
-                    self.detector,
-                    self.vlm,
-                    stream_factory=self.stream_factory,
-                    track_factory=self.track_factory,
-                    pose=self.pose,
-                    face=self.face,
-                    on_incident=self.on_incident,
-                    recorder=self.recorder,
-                    face_gate_policy=self.face_gate_policy,
-                )
+                worker = self._build_worker(cam, resolved)
                 self.workers[camera_id] = worker
-                self._signatures[camera_id] = self._signature(cam, resolved)
+                self._signatures[camera_id] = self._signature_for(cam, resolved)
                 migrated = worker.restore_cooldowns(saved_cooldowns)
                 if migrated:
                     logger.info("冷却迁移 camera=%s rules=%d", cam.name, migrated)

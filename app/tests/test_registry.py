@@ -94,7 +94,7 @@ def test_entry_point_detector_in_build_state(monkeypatch: pytest.MonkeyPatch) ->
     )
     try:
         assert "detector" not in state.component_errors, state.component_errors
-        assert type(state.detector).__name__ == "FakePluginDetector"
+        assert type(state.detector.inner).__name__ == "FakePluginDetector"
         assert state.detector.detect(None) == [Detection("person", 0.9)]
         # 第三方 detector 不会被隐式替换成内置 YOLO 跟踪检测器
         assert state.supervisor.track_factory is None
@@ -210,11 +210,11 @@ def test_entry_point_all_component_kinds_in_build_state(monkeypatch: pytest.Monk
     )
     try:
         assert not state.component_errors, state.component_errors
-        assert type(state.vlm_executor.inner).__name__ == "FakeVlm"
-        assert type(state.pose).__name__ == "FakePose"
-        assert type(state.face).__name__ == "FakeFace"
-        assert type(state.notifier._inner).__name__ == "FakeNotifier"
-        assert type(state.face_gate_policy).__name__ == "FakeFaceGate"
+        assert type(state.vlm_executor.inner.inner).__name__ == "FakeVlm"
+        assert type(state.pose.inner).__name__ == "FakePose"
+        assert type(state.face.inner).__name__ == "FakeFace"
+        assert type(state.notifier._inner.inner).__name__ == "FakeNotifier"
+        assert type(state.face_gate_policy.inner).__name__ == "FakeFaceGate"
         assert state.supervisor.face_gate_policy is state.face_gate_policy
     finally:
         state.shutdown()
@@ -245,10 +245,10 @@ def test_unknown_impl_records_error_and_falls_back(monkeypatch: pytest.MonkeyPat
         for kind in ("vlm", "notifier", "face", "face_gate"):
             assert kind in state.component_errors
             assert "no_such_impl" in state.component_errors[kind]
-        assert isinstance(state.vlm_executor.inner, VlmClient)
-        assert isinstance(state.notifier._inner, NoopNotifier)
+        assert isinstance(state.vlm_executor.inner.inner, VlmClient)
+        assert isinstance(state.notifier._inner.inner, NoopNotifier)
         assert state.face is None
-        assert isinstance(state.face_gate_policy, ThreeBandPolicy)
+        assert isinstance(state.face_gate_policy.inner, ThreeBandPolicy)
     finally:
         state.shutdown()
     passed.append("未知实现记录错误并退回默认/关闭")
@@ -306,7 +306,7 @@ def test_public_plugin_contracts() -> None:
     import camwatch.plugins as plugins
     from camwatch.pipeline.worker_parts import _gate_policy
 
-    assert plugins.CONTRACT_VERSION == "1.4"
+    assert plugins.CONTRACT_VERSION == "1.5"
     assert set(plugins.COMPONENT_KINDS) == set(registry.DEFAULT_IMPL)
     for name in (
         "Detector", "Detection", "TrackableDetector", "VlmAnalyzer", "VlmVerdict",
@@ -343,7 +343,7 @@ def test_health_exposes_component_impls() -> None:
         resp = client.get("/api/health")
         assert resp.status_code == 200, resp.text
         comp = resp.json()["components"]
-        assert comp["contract_version"] == "1.4"
+        assert comp["contract_version"] == "1.5"
         assert set(comp["impls"]) == set(registry.DEFAULT_IMPL)
         assert set(comp["available"]) == set(registry.DEFAULT_IMPL)
         for kind, impl in comp["impls"].items():

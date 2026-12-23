@@ -68,9 +68,9 @@ def test_demo_assembled_and_closed(monkeypatch: pytest.MonkeyPatch) -> None:
     state = build_state(_settings(tmp))
     try:
         assert not state.component_errors, state.component_errors
-        assert type(state.detector).__name__ == "FrameDeltaDetector"
-        assert type(state.notifier._inner).__name__ == "JsonlNotifier"
-        assert type(state.face_gate_policy).__name__ == "PassThroughGate"
+        assert type(state.detector.inner).__name__ == "FrameDeltaDetector"
+        assert type(state.notifier._inner.inner).__name__ == "JsonlNotifier"
+        assert type(state.face_gate_policy.inner).__name__ == "PassThroughGate"
         comp = state.component_status()
         for kind in ("detector", "notifier", "face_gate"):
             assert comp["impls"][kind] == "demo"
@@ -193,7 +193,7 @@ def test_demo_health_exposes_impls_and_contracts(
         resp = client.get("/api/health")
         assert resp.status_code == 200, resp.text
         comp = resp.json()["components"]
-        assert comp["contract_version"] == "1.4"
+        assert comp["contract_version"] == "1.5"
         for kind in ("detector", "notifier", "face_gate"):
             assert comp["impls"][kind] == "demo"
             assert comp["contracts"][kind] == "1.1"

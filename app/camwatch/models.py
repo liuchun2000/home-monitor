@@ -379,6 +379,10 @@ class CameraBase(_TimeLocalized):
     notify_policy: NotificationPolicy | None = None
     # ONVIF 设备信息（点击「设备信息」按钮带鉴权获取并缓存，供发现列表复用）
     onvif_info: OnvifDeviceInfo | None = None
+    # 1.5：按摄像头覆盖组件实现（{kind: impl}；kind 见 camwatch.overrides.OVERRIDABLE_KINDS，
+    # 如 {"stream": "acme"}）。未配置的 kind 回退全局 CAMWATCH_<KIND>_IMPL；保存后因进入
+    # Supervisor 签名而自动重建该路 worker（L1 热生效）。
+    component_overrides: dict[str, str] = Field(default_factory=dict)
     rules: list[CameraRule] = Field(default_factory=list)
 
 

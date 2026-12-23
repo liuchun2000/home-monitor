@@ -77,7 +77,7 @@ camwatch --check                       # 与 python -m camwatch.cli --check 等�
 camwatch
 ```
 
-`pyproject.toml` 以兼容范围（`>=x,<y`）声明依赖而不精确钉版，便于与第三方插件共享依赖环境；可复现的精确版本由带 hash 的锁文件保证：`requirements-runtime.lock`（核心运行时，不含重依赖）与 `requirements-dev.lock`（核心 + pytest/ruff/mypy，CI 使用），二者由 `scripts/update_locks.sh` 生成并固定解析结果（`--check` 校验漂移）。`requirements.txt` 保留为真实模式全量运行时依赖清单（含 ultralytics/torch，Docker 使用，版本与当前锁一致）。十类组件（detector/vlm/pose/face/notifier/face_gate/notify_policy + 1.2 新增的 stream/tracker/clip_encoder）可按 `CAMWATCH_<KIND>_IMPL` 经 `camwatch/registry.py` 与 `camwatch.plugins` 公开契约扩展（指南见 [docs/PLUGIN_DEVELOPMENT.md](docs/PLUGIN_DEVELOPMENT.md)），其中 `face_gate` 为人脸门控判定策略（默认 `three_band`）、`notify_policy` 为通知策略（默认 `default`：静默/去重/摘要），`notifier` 另支持多通道广播 `CAMWATCH_NOTIFIER_IMPLS`；第三方插件路由通过 `camwatch.routes` entry_points 挂到 `/api/plugins/<name>`（可带前端面板），事件落库后可从 `camwatch.events` entry_points 订阅（`<event>.<name>`，契约 1.4，`/api/health` 的 `plugins.event_subscribers` / `event_errors` 可观测，`camwatch --check` 预检），主仓内新路由域放入 `camwatch/api/routes/` 即自动发现。
+`pyproject.toml` 以兼容范围（`>=x,<y`）声明依赖而不精确钉版，便于与第三方插件共享依赖环境；可复现的精确版本由带 hash 的锁文件保证：`requirements-runtime.lock`（核心运行时，不含重依赖）与 `requirements-dev.lock`（核心 + pytest/ruff/mypy，CI 使用），二者由 `scripts/update_locks.sh` 生成并固定解析结果（`--check` 校验漂移）。`requirements.txt` 保留为真实模式全量运行时依赖清单（含 ultralytics/torch，Docker 使用，版本与当前锁一致）。十类组件（detector/vlm/pose/face/notifier/face_gate/notify_policy + 1.2 新增的 stream/tracker/clip_encoder）可按 `CAMWATCH_<KIND>_IMPL` 经 `camwatch/registry.py` 与 `camwatch.plugins` 公开契约扩展（指南见 [docs/PLUGIN_DEVELOPMENT.md](docs/PLUGIN_DEVELOPMENT.md)），其中 `face_gate` 为人脸门控判定策略（默认 `three_band`）、`notify_policy` 为通知策略（默认 `default`：静默/去重/摘要），`notifier` 另支持多通道广播 `CAMWATCH_NOTIFIER_IMPLS`；契约 1.5 新增 `CAMWATCH_DETECTOR_IMPLS`/`CAMWATCH_VLM_IMPLS` 多实现 failover、运行期 `ComponentGuard` 返回值校验与熔断、`CAMWATCH_PLUGIN_ALLOWLIST` 插件白名单、`Camera.component_overrides` 按摄像头覆盖，以及 `POST /api/admin/components/reload` 组件热重载；第三方插件路由通过 `camwatch.routes` entry_points 挂到 `/api/plugins/<name>`（可带前端面板），事件落库后可从 `camwatch.events` entry_points 订阅（`<event>.<name>`，契约 1.4，`/api/health` 的 `plugins.event_subscribers` / `event_errors` 可观测，`camwatch --check` 预检），主仓内新路由域放入 `camwatch/api/routes/` 即自动发现。
 
 ### 一键部署（Docker Compose：应用 + MediaMTX + Ollama + 可选 MQTT）
 
@@ -124,8 +124,10 @@ app/
     ├── recording/             事件录像子包（manager.py 生命周期与清理 / encoder.py ffmpeg / handle.py 句柄与路径）
     ├── notify.py / notify_policy.py / health.py / evaluation.py / discovery.py / logrotate.py
     ├── plugins/               公开插件契约（组件协议、配置命名空间、结构/人脸/通知策略）
-    ├── registry.py            组件注册点与契约版本协商（CONTRACT_VERSION 1.4）
-    ├── events.py              进程内事件总线（D2）与事件订阅扩展点（camwatch.events，1.4）
+    ├── registry.py            组件注册点与契约版本协商（CONTRACT_VERSION 1.5）与插件白名单
+    ├── validation.py / guards.py / failover.py   结构化校验、运行期守卫/熔断、多实现 failover
+    ├── reload.py / overrides.py                   组件热重载与按摄像头覆盖校验
+    ├── events.py              进程内事件总线（D2，sync/queue、统计）与事件订阅扩展点（camwatch.events，1.4）
     ├── api/                    FastAPI 入口（main.py）、状态（state.py）、装配（bootstrap.py）、路由（routes/）与插件路由
     ├── web/                    单页界面（index.html + static/modules/*.js + hls.min.js）
     └── cli.py                  启动器与 --check
@@ -140,9 +142,9 @@ cd app
 .venv/bin/python -m ruff check .
 .venv/bin/python -m mypy camwatch
 bash scripts/check_js.sh   # 前端 ES module 语法校验（需要 node；vendor 跳过）
-.venv/bin/python -m pytest -q --cov --cov-report=term-missing   # 覆盖率：当前基线 90.4%（线程时序小幅抖动），CI 门禁 --cov-fail-under=89
-# 当前基线（2026-12-24）：520 collected, 519 passed, 1 skipped（需要真实 MQTT broker 的 --live 用例；examples 示例插件已真装；本机无 node 时前端语法用例会额外跳过）
-# mypy 覆盖全部 104 个生产文件（pipeline/vision/streaming/api/routes 均纳入，仅排除 tests）
+.venv/bin/python -m pytest -q --cov --cov-report=term-missing   # 覆盖率：当前基线 90.0%（线程时序小幅抖动），CI 门禁 --cov-fail-under=89
+# 当前基线（2026-12-24）：542 collected, 542 passed, 1 skipped（需要真实 MQTT broker 的 --live 用例；examples 示例插件已真装；本机无 node 时前端语法用例会额外跳过）
+# mypy 覆盖全部 109 个生产文件（pipeline/vision/streaming/api/routes 均纳入，仅排除 tests）
 
 # 有本机 MQTT broker 时手动补跑 --live 回环（默认 127.0.0.1:60102，可用 CAMWATCH_MQTT_HOST/PORT 覆盖）
 .venv/bin/python tests/test_mqtt_notify.py --live

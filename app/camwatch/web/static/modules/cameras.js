@@ -16,7 +16,7 @@ function cameraRulesHtml(camera, ruleName, cooldownByRule) {
   return (camera.rules || []).map(r => boundRuleHtml(
     camera.id, r.rule_id, ruleName[r.rule_id] || r.rule_id,
     cooldownByRule.get(JSON.stringify([camera.id, r.rule_id])) || 0,
-  )).join(' ') || '<span class="muted">无</span>';
+  )).join('') || '<span class="muted">无</span>';
 }
 
 function cooldownMapFromStatus(statusRows) {
@@ -53,7 +53,7 @@ export async function loadCameras() {
       <td><span class="tag">${esc(c.source_type)}</span></td>
       <td class="mono" style="max-width:280px;word-break:break-all">${esc(maskUrlPassword(c.pull_url) || '—')}</td>
       <td class="mono">${fmtMaxAge(c.stream_max_age_s)}</td>
-      <td data-camera-rules="${esc(c.id)}">${cameraRulesHtml(c, ruleName, cooldownByRule)}</td>
+      <td data-camera-rules="${esc(c.id)}" style="vertical-align:top">${cameraRulesHtml(c, ruleName, cooldownByRule)}</td>
       <td style="white-space:nowrap">
         <button class="btn sm primary" onclick="openLiveStream('${c.id}')">实时监控</button>
         <button class="btn sm" onclick="editCam('${c.id}')">编辑</button>

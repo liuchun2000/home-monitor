@@ -38,6 +38,7 @@ from __future__ import annotations
 import importlib.metadata
 import inspect
 import logging
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Callable
@@ -50,7 +51,8 @@ logger = logging.getLogger(__name__)
 # 1.0 初始契约；1.1 拆 FaceLibrary 能力；1.2 结构组件 stream/tracker/clip_encoder；
 # 1.3 通知策略 notify_policy（决定事件是否发布，与 notifier 发布通道正交）；
 # 1.4 事件订阅扩展点 camwatch.events（事件落库后回调第三方 handler）。
-CONTRACT_VERSION = "1.4"
+# 1.5 契约校验深度（结构化校验报告/返回值轻量校验/熔断守卫）与多实现热插拔（向后兼容）。
+CONTRACT_VERSION = "1.5"
 
 ENTRY_POINT_GROUP = "camwatch.components"
 Factory = Callable[..., Any]  # (settings, ...) -> 组件实例；参数随 kind 而定
@@ -89,11 +91,43 @@ def register(kind: str, name: str, factory: Factory) -> None:
     _BUILTIN.setdefault(kind.lower(), {})[name.lower()] = factory
 
 
-def _entry_points() -> Any:
+def plugin_allowlist() -> list[str]:
+    """读取 ``CAMWATCH_PLUGIN_ALLOWLIST``（逗号分隔的入口名/前缀，``*`` 表示全部）。
+
+    只约束第三方 entry_points，不影响内置实现；空值表示不限制。
+    """
+    raw = os.getenv("CAMWATCH_PLUGIN_ALLOWLIST", "")
+    return [part.strip().lower() for part in raw.split(",") if part.strip()]
+
+
+def entry_point_allowed(entry_name: str) -> bool:
+    """检查 entry point 名是否被白名单放行（如 ``detector.acme`` / ``incident.*``）。"""
+    tokens = plugin_allowlist()
+    if not tokens:
+        return True
+    target = entry_name.strip().lower()
+    for token in tokens:
+        if token == "*" or token == target:
+            return True
+        if token.endswith(".*") and target.startswith(token[:-1]):
+            return True
+    return False
+
+
+def _all_entry_points() -> Any:
+    """未过滤的 entry_points（供来源信息查询/白名单拒绝原因使用）。"""
     try:
         return importlib.metadata.entry_points(group=ENTRY_POINT_GROUP)
     except Exception:  # noqa: BLE001 - 元数据损坏不该阻断启动
         return ()
+
+
+def _entry_points() -> Any:
+    try:
+        eps = importlib.metadata.entry_points(group=ENTRY_POINT_GROUP)
+    except Exception:  # noqa: BLE001 - 元数据损坏不该阻断启动
+        return ()
+    return [ep for ep in eps if entry_point_allowed(str(getattr(ep, "name", "") or ""))]
 
 
 def available(kind: str) -> list[str]:
@@ -113,17 +147,84 @@ def resolve(kind: str, name: str | None, *, default: str | None = None) -> Facto
     if not key:
         raise LookupError(f"未指定 {kind} 实现，且没有默认值")
     factory = _BUILTIN.get(kind.lower(), {}).get(key)
+    blocked = False
+    target = f"{kind.lower()}.{key}"
     if factory is None:
-        for ep in _entry_points():
-            if ep.name.lower() == f"{kind.lower()}.{key}":
+        for ep in _all_entry_points():
+            if str(getattr(ep, "name", "")).lower() == target:
+                if not entry_point_allowed(target):
+                    blocked = True
+                    continue
                 factory = ep.load()
                 break
     if factory is None:
+        hint = (
+            f"；入口 {target} 被 CAMWATCH_PLUGIN_ALLOWLIST 排除"
+            if blocked else ""
+        )
         raise LookupError(
             f"未找到 {kind} 实现 {key!r}；可用: {', '.join(available(kind)) or '无'}。"
-            f"第三方包可通过 {ENTRY_POINT_GROUP} 的 {kind}.{key} 注册"
+            f"第三方包可通过 {ENTRY_POINT_GROUP} 的 {kind}.{key} 注册{hint}"
         )
     return factory
+
+
+@dataclass(frozen=True)
+class ComponentSource:
+    """组件实现来源审计信息（内置 / 第三方发行包，供健康接口与 --check 展示）。"""
+
+    kind: str
+    name: str
+    builtin: bool
+    module: str
+    distribution: str
+    version: str
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "name": self.name,
+            "builtin": self.builtin,
+            "module": self.module,
+            "distribution": self.distribution,
+            "version": self.version,
+        }
+
+
+def component_source(kind: str, name: str | None = None) -> dict[str, Any]:
+    """返回组件实现来源（内置工厂或第三方 entry point 所属发行包/模块）。"""
+    k = kind.lower()
+    chosen = (name or "").strip().lower() or DEFAULT_IMPL.get(k, "")
+    factory = _BUILTIN.get(k, {}).get(chosen)
+    if factory is not None:
+        return ComponentSource(
+            kind=k, name=chosen, builtin=True,
+            module=str(getattr(factory, "__module__", "")),
+            distribution="camwatch", version=CONTRACT_VERSION,
+        ).as_dict()
+    target = f"{k}.{chosen}"
+    for ep in _all_entry_points():
+        if str(getattr(ep, "name", "")).lower() != target:
+            continue
+        dist = getattr(ep, "dist", None)
+        meta = getattr(dist, "metadata", None)
+        dist_name = ""
+        version = ""
+        if meta is not None:
+            try:
+                dist_name = str(meta.get("Name") or "")
+                version = str(getattr(dist, "version", "") or meta.get("Version") or "")
+            except Exception:  # noqa: BLE001 - 元数据字段缺失不影响来源展示
+                pass
+        value = str(getattr(ep, "value", "") or "")
+        module = value.split(":", 1)[0] if value else ""
+        return ComponentSource(
+            kind=k, name=chosen, builtin=False, module=module,
+            distribution=dist_name, version=version,
+        ).as_dict()
+    return ComponentSource(
+        kind=k, name=chosen, builtin=False, module="", distribution="", version=""
+    ).as_dict()
 
 
 class PluginContractError(RuntimeError):
@@ -278,6 +379,15 @@ def check_shape(
             problem = _signature_problem(member, shape)
             if problem is not None:
                 bad.append(f"{method}(): {problem}")
+                continue
+            if _is_async_callable(member):
+                bad.append(f"{method}(): 必须是同步函数（async def 返回协程对象）")
+        for method in required:
+            member = getattr(comp, method, None)
+            if callable(member) and _is_async_callable(member) and not any(
+                item.startswith(f"{method}():") for item in bad
+            ):
+                bad.append(f"{method}(): 必须是同步函数（async def 返回协程对象）")
         if bad:
             return False, (
                 f"{kind} 实现 {label!r} 返回 {type(comp).__name__}，契约方法签名不兼容: "
@@ -327,6 +437,89 @@ def resolve_checked(
     return ResolvedComponent(kind.lower(), chosen, factory, declared)
 
 
+def validate_component(
+    kind: str, comp: Any, *, name: str | None = None, contract: str | None = None,
+    deep: bool = True,
+) -> Any:
+    """统一结构化契约校验（契约 1.5）：返回 ``validation.ValidationReport``。
+
+    校验维度：
+      - 契约版本协商（传入 ``contract`` 时）：不兼容记 error；
+      - 必需成员存在且可调用（``stream.health`` 允许 dict 属性形式）；
+      - ``deep=True`` 时追加宽松签名校验（按宿主实际调用形式 bind）与「必须为同步
+        函数」约束（宿主同步调用，``async def`` 会返回协程对象而被静默丢弃）。
+    报告 ``ok=False`` 时装配期应走既有降级路径；``/api/health`` 与 ``--check`` 直接
+    展示 ``report.as_dict()``。
+    """
+    from .validation import ValidationIssue, ValidationReport
+
+    k = kind.lower()
+    label = name or k
+    issues: list[ValidationIssue] = []
+    if contract is not None:
+        ok_contract, reason = check_contract(contract)
+        if not ok_contract:
+            issues.append(ValidationIssue("contract_version", "", "error", reason))
+    required = COMPONENT_METHODS.get(k, ())
+    if required:
+        if comp is None:
+            issues.append(ValidationIssue(
+                "component_none", "", "error",
+                f"{kind} 工厂返回 None，不能作为组件使用",
+            ))
+        else:
+            attr_or_method = set(COMPONENT_ATTR_OR_METHOD.get(k, ()))
+            reported: set[str] = set()
+            for member_name in required:
+                member = getattr(comp, member_name, None)
+                attr_ok = member_name in attr_or_method and isinstance(member, Mapping)
+                if not (callable(member) or attr_ok):
+                    issues.append(ValidationIssue(
+                        "missing_method", member_name, "error",
+                        f"缺少契约方法 {member_name}（实际 {type(comp).__name__}）",
+                    ))
+                    reported.add(member_name)
+                    continue
+                if deep and callable(member) and _is_async_callable(member):
+                    issues.append(ValidationIssue(
+                        "async_method", member_name, "error",
+                        f"{member_name}() 必须是同步函数（宿主同步调用，async def 返回协程对象）",
+                    ))
+                    reported.add(member_name)
+            if deep:
+                for method_name, shape in HOST_CALL_SHAPES.get(k, {}).items():
+                    member = getattr(comp, method_name, None)
+                    if not callable(member):
+                        continue
+                    problem = _signature_problem(member, shape)
+                    if problem is not None:
+                        issues.append(ValidationIssue(
+                            "signature", method_name, "error", f"{method_name}(): {problem}"
+                        ))
+                    elif method_name not in reported and _is_async_callable(member):
+                        issues.append(ValidationIssue(
+                            "async_method", method_name, "error",
+                            f"{method_name}() 必须是同步函数（宿主同步调用，async def 返回协程对象）",
+                        ))
+    error_issues = [i for i in issues if i.severity == "error"]
+    ok = not error_issues
+    return ValidationReport(
+        kind=k, name=label, contract=contract, ok=ok,
+        status="ok" if ok else "degraded", issues=tuple(issues), deep=deep,
+    )
+
+
+def _is_async_callable(member: Any) -> bool:
+    """判断成员是否为 async def（含绑定方法/偏函数包装）。"""
+    try:
+        if inspect.iscoroutinefunction(member):
+            return True
+        func = getattr(member, "__func__", None)
+        return bool(func is not None and inspect.iscoroutinefunction(func))
+    except Exception:  # noqa: BLE001 - 内省失败按同步处理
+        return False
+
+
 def preflight(
     kind: str, name: str | None, *, deep: bool = False, args: tuple[Any, ...] = ()
 ) -> dict[str, Any]:
@@ -348,14 +541,26 @@ def preflight(
     result: dict[str, Any] = {
         "kind": info.kind, "name": info.name, "contract": info.contract,
         "compatible": True, "reason": check_contract(info.contract)[1], "deep": deep,
+        "source": component_source(info.kind, info.name),
     }
     if deep:
         comp: Any = None
         try:
             comp = info.factory(*args)
-            shape_ok, shape_reason = check_shape(info.kind, comp, name=info.name)
-            if not shape_ok:
-                result.update(compatible=False, reason=f"契约结构不兼容: {shape_reason}")
+            report = validate_component(
+                info.kind, comp, name=info.name, contract=info.contract, deep=True
+            )
+            result["validation"] = report.as_dict()
+            if not report.ok:
+                errors = [i for i in report.issues if i.severity == "error"]
+                detail = "；".join(
+                    f"{i.method or '契约'}: {i.message}" for i in errors
+                )
+                if any(i.code in ("signature", "async_method") for i in errors):
+                    reason = f"契约结构不兼容（契约方法签名不兼容）: {detail}"
+                else:
+                    reason = f"契约结构不兼容: {detail}"
+                result.update(compatible=False, reason=reason)
         except Exception as exc:  # noqa: BLE001 - 深预检需将构造异常如实回报
             result.update(compatible=False, reason=f"构造失败: {exc}")
         finally:
@@ -365,7 +570,8 @@ def preflight(
 
 
 def build_component_info(
-    kind: str, name: str | None, *args: Any, default: str | None = None
+    kind: str, name: str | None, *args: Any, default: str | None = None,
+    wrap_guard: bool = False, guard_kwargs: dict[str, Any] | None = None,
 ) -> tuple[Any, str | None, str]:
     """解析、校验契约并调用工厂，返回 ``(组件实例, 声明的契约版本或 None, 实现名)``。
 
@@ -406,17 +612,28 @@ def build_component_info(
             "%s 实现 %r 未声明 camwatch_contract（1.x 期间按兼容处理，2.0 起拒绝）",
             info.kind, info.name,
         )
+    if wrap_guard:
+        from .guards import guard_component
+
+        comp = guard_component(
+            info.kind, comp, name=info.name, contract=declared, **(guard_kwargs or {})
+        )
     return comp, declared, info.name
 
 
 def build_component(
-    kind: str, name: str | None, *args: Any, default: str | None = None
+    kind: str, name: str | None, *args: Any, default: str | None = None,
+    wrap_guard: bool = False, guard_kwargs: dict[str, Any] | None = None,
 ) -> tuple[Any, str | None]:
     """兼容入口：返回 ``(组件实例, 声明的契约版本或 None)``。
 
-    契约解析、校验与告警统一由 ``build_component_info`` 承担。
+    契约解析、校验与告警统一由 ``build_component_info`` 承担；``wrap_guard=True``
+    时返回组件守卫代理（运行期熔断/返回值校验）。
     """
-    comp, declared, _ = build_component_info(kind, name, *args, default=default)
+    comp, declared, _ = build_component_info(
+        kind, name, *args, default=default,
+        wrap_guard=wrap_guard, guard_kwargs=guard_kwargs,
+    )
     return comp, declared
 
 
@@ -560,3 +777,30 @@ register("notify_policy", "default", _build_default_notify_policy)
 register("stream", "video", _build_video_stream)
 register("tracker", "yolo", _build_yolo_tracker)
 register("clip_encoder", "ffmpeg", _build_ffmpeg_encoder)
+
+
+def parse_component_impls(settings: Any, kind: str) -> list[str]:
+    """解析 ``CAMWATCH_<KIND>_IMPLS``（逗号分隔有序多实现，用于故障转移链）。
+
+    空配置返回 ``[]``；非空时与同 kind 的单实现 ``<kind>_impl`` 互斥（同时配置抛
+    ``ValueError``）；空项/重复项报错。notifier 的多通道沿用 ``notify.parse_notifier_impls``
+    （语义为 fan-out，其余 kind 为 failover 有序链）。
+    """
+    k = kind.lower()
+    raw = str(getattr(settings, f"{k}_impls", "") or "").strip()
+    single = str(getattr(settings, f"{k}_impl", "") or "").strip()
+    if raw and single:
+        raise ValueError(
+            f"CAMWATCH_{k.upper()}_IMPL 与 CAMWATCH_{k.upper()}_IMPLS 互斥，请只配置一个"
+        )
+    if not raw:
+        return []
+    parts = [part.strip().lower() for part in raw.split(",")]
+    if any(not part for part in parts):
+        raise ValueError(f"CAMWATCH_{k.upper()}_IMPLS 含空实现名: {raw!r}")
+    names: list[str] = []
+    for part in parts:
+        if part in names:
+            raise ValueError(f"CAMWATCH_{k.upper()}_IMPLS 含重复实现 {part!r}")
+        names.append(part)
+    return names

@@ -83,6 +83,10 @@ class AppState:
     # 1.4：已订阅的第三方事件处理器元信息与加载/契约错误（camwatch.events entry_points）
     event_subscribers: list[dict[str, Any]] = field(default_factory=list)
     event_subscriber_errors: dict[str, str] = field(default_factory=dict)
+    # 1.5：契约深度校验报告 / 实现来源审计 / 守卫代理统计（供 /api/health 暴露）
+    component_validations: dict[str, dict[str, Any]] = field(default_factory=dict)
+    component_sources: dict[str, dict[str, Any]] = field(default_factory=dict)
+    component_guards: dict[str, Any] = field(default_factory=dict)
 
     def component_status(self) -> dict[str, Any]:
         """真实可用性 + 插件可观测性：impls 反映实际生效实现，失败原因写进 errors。"""
@@ -120,6 +124,17 @@ class AppState:
             )
             for k in COMPONENT_KINDS
         }
+        guards: dict[str, Any] = {}
+        for key, guard in self.component_guards.items():
+            if isinstance(guard, dict):
+                guards[key] = dict(guard)
+                continue
+            stats = getattr(guard, "stats", None)
+            if callable(stats):
+                try:
+                    guards[key] = dict(stats())
+                except Exception:  # noqa: BLE001 - 统计失败不影响健康接口
+                    guards[key] = {}
         return {
             "pose_ready": self.pose is not None,
             "face_ready": self.face is not None,
@@ -132,6 +147,10 @@ class AppState:
             "available": {kind: available(kind) for kind in COMPONENT_KINDS},
             # 组件可选能力：face_library=当前 face 组件是否实现 FaceLibrary（家人库管理）
             "capabilities": {"face_library": supports_face_library(self.face)},
+            # 1.5：结构化契约校验报告、实现来源审计、守卫运行态（熔断/违约/失败计数）
+            "validation": {k: dict(v) for k, v in self.component_validations.items()},
+            "sources": {k: dict(v) for k, v in self.component_sources.items()},
+            "guards": guards,
         }
 
     def shutdown(self) -> None:

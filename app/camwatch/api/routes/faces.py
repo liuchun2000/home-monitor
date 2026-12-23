@@ -53,7 +53,7 @@ def _require_face_library(st: Any, *, stub_message: str) -> Any:
     if face is None:
         raise HTTPException(
             501,
-            f"当前人脸组件 {type(st.face).__name__} 只实现了识别（FaceRecognizer），"
+            f"当前人脸组件 {type(getattr(st.face, 'inner', st.face)).__name__} 只实现了识别（FaceRecognizer），"
             "未实现家人库管理接口（FaceLibrary），无法录入或修改家人库；"
             "请改用内置 insightface 实现，或让插件实现 camwatch.plugins.FaceLibrary",
         )
@@ -116,7 +116,7 @@ def list_faces(st: StateDep) -> dict[str, Any]:
         # 当前组件是否支持家人库管理（FaceLibrary）；false 时界面禁用录入/改名/删除
         "library_capable": lib is not None,
         "photos": list_face_photos(st.settings.face_dir),
-        "backend": type(st.face).__name__ if st.face is not None else None,
+        "backend": type(getattr(st.face, "inner", st.face)).__name__ if st.face is not None else None,
     }
 
 

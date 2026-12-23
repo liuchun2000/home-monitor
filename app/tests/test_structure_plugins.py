@@ -121,7 +121,7 @@ def test_builtin_structure_kinds_and_protocols() -> None:
         assert registry.DEFAULT_IMPL[kind] == name
         assert name in registry.available(kind)
         info = registry.preflight(kind, "")
-        assert info["compatible"] is True and info["contract"] == "1.4"
+        assert info["compatible"] is True and info["contract"] == "1.5"
     assert set(COMPONENT_KINDS) == set(registry.DEFAULT_IMPL)
     assert len(COMPONENT_KINDS) == 10
     # 协议为 runtime_checkable：鸭子类型对象直接满足
@@ -143,7 +143,7 @@ def test_stream_plugin_injected_into_worker(use_impl: Any, monkeypatch: pytest.M
     s = _settings(tmp)
     db, w = _worker(tmp, s)
     try:
-        assert type(w._stream).__name__ == "FakeStream"
+        assert type(w._stream.inner).__name__ == "FakeStream"
         assert created and created[0].camera.name == "客厅" and created[0].settings is s
         # 第三方流至少要能出 health（/api/status 会同步这些字段）
         assert w._stream_health()["reconnects"] == 0
@@ -167,7 +167,7 @@ def test_stream_plugin_incompatible_contract_falls_back(use_impl: Any) -> None:
     db, w = _worker(tmp, s)
     try:
         assert calls == [], "契约不兼容时工厂体不得执行"
-        assert type(w._stream).__name__ == "VideoStream", "应退回内置 video 流源"
+        assert type(w._stream.inner).__name__ == "VideoStream", "应退回内置 video 流源"
     finally:
         w.stop()
         db.close()
@@ -183,7 +183,7 @@ def test_stream_plugin_constructor_error_falls_back(use_impl: Any) -> None:
     s = _settings(tmp)
     db, w = _worker(tmp, s)
     try:
-        assert type(w._stream).__name__ == "VideoStream"
+        assert type(w._stream.inner).__name__ == "VideoStream"
     finally:
         w.stop()
         db.close()
@@ -205,7 +205,7 @@ def test_tracker_plugin_takes_precedence(use_impl: Any) -> None:
     db, w = _worker(tmp, s, detector=detector)
     try:
         assert w.track_enabled is True
-        assert w._track_detector is built[0]
+        assert w._track_detector.inner is built[0]
         hits = w._track_detector.track(None)
         assert hits[0].track_id == 7
     finally:
@@ -248,11 +248,11 @@ def test_clip_encoder_plugin_assembled(use_impl: Any) -> None:
         assert "clip_encoder" not in state.component_errors, state.component_errors
         comp = state.component_status()
         assert comp["impls"]["clip_encoder"] == "__fake_encoder__"
-        assert comp["contracts"]["clip_encoder"] == "1.4"
+        assert comp["contracts"]["clip_encoder"] == "1.5"
         rec = state.recorder
         assert rec is not None and rec._uses_default_encoder is False
         enc = rec._encoder_factory(monkeypatch_tmp / "clip.mp4", 64, 48, 8)
-        assert isinstance(enc, FakeEncoder) and enc.size == (64, 48, 8)
+        assert isinstance(enc.inner, FakeEncoder) and enc.size == (64, 48, 8)
         assert enc.path.name == "clip.mp4"
     finally:
         state.shutdown()
@@ -273,7 +273,7 @@ def test_clip_encoder_incompatible_recorded_and_falls_back(use_impl: Any) -> Non
     try:
         comp = state.component_status()
         assert comp["impls"]["clip_encoder"] == "ffmpeg"
-        assert comp["contracts"]["clip_encoder"] == "1.4"
+        assert comp["contracts"]["clip_encoder"] == "1.5"
         assert "clip_encoder" in state.component_errors
         assert "主版本不兼容" in state.component_errors["clip_encoder"]
         assert state.recorder is not None and state.recorder._uses_default_encoder is True
@@ -290,10 +290,10 @@ def test_health_and_status_cover_nine_kinds() -> None:
         comp = state.component_status()
         assert list(comp["impls"]) and set(comp["impls"]) == set(COMPONENT_KINDS)
         assert set(comp["contracts"]) == set(COMPONENT_KINDS)
-        assert comp["impls"]["stream"] == "video" and comp["contracts"]["stream"] == "1.4"
-        assert comp["impls"]["tracker"] == "yolo" and comp["contracts"]["tracker"] == "1.4"
+        assert comp["impls"]["stream"] == "video" and comp["contracts"]["stream"] == "1.5"
+        assert comp["impls"]["tracker"] == "yolo" and comp["contracts"]["tracker"] == "1.5"
         assert comp["impls"]["clip_encoder"] == "ffmpeg"
-        assert comp["contract_version"] == "1.4"
+        assert comp["contract_version"] == "1.5"
     finally:
         state.shutdown()
         shutil.rmtree(tmp, ignore_errors=True)
@@ -307,7 +307,7 @@ def test_cli_check_covers_structure_kinds(use_impl: Any) -> None:
         assert _check_plugins(s_ok, stub=False, lines=lines) is True
         text = "\n".join(lines)
         for kind, impl in (("stream", "video"), ("tracker", "yolo"), ("clip_encoder", "ffmpeg")):
-            assert f"[可用] {kind}={impl} (契约 1.4)" in text, text
+            assert f"[可用] {kind}={impl} (契约 1.5)" in text, text
 
         def bad(settings: Any, camera: Any) -> Any:
             return None

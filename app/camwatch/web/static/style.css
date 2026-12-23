@@ -89,7 +89,9 @@
   .tag.bad{color:var(--bad);border-color:#fecaca;background:#fef2f2}
   .tag.warn{color:var(--warn);border-color:#fed7aa;background:#fffbeb}
   .tag.info{color:var(--info);border-color:#a5f3fc;background:#ecfeff}
-  .rule-binding{display:inline-flex;align-items:center;flex-wrap:wrap;gap:4px;margin:2px 6px 2px 0}
+  /* 摄像头绑定规则每行一个（独立块），冷却标签/重置按钮出现时不改变其它规则所在行 */
+  .rule-binding{display:flex;align-items:center;flex-wrap:wrap;gap:4px;margin:0 0 3px}
+  .rule-binding:last-child{margin-bottom:0}
   .rule-binding .cooldown-countdown,.rule-binding .btn{white-space:nowrap}
   .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
   .cam-link{color:var(--accent);cursor:pointer;text-decoration:none;border-bottom:1px dashed var(--accent)}

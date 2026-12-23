@@ -24,23 +24,33 @@ class StreamMixin(WorkerBase):
 
 
     def _default_stream(self) -> Any:
-        """构造流源：CAMWATCH_STREAM_IMPL 非空时经注册表解析，否则用内置 video。"""
+        """构造流源：按摄像头覆盖 → 全局 CAMWATCH_STREAM_IMPL → 内置 video 依次回退。"""
         from ... import registry
+        from ...overrides import camera_override
 
-        impl = (getattr(self.settings, "stream_impl", "") or "").strip().lower()
-        if impl:
+        candidates: list[str] = []
+        override = camera_override(self.camera, "stream")
+        if override:
+            candidates.append(override)
+        global_impl = (getattr(self.settings, "stream_impl", "") or "").strip().lower()
+        if global_impl and global_impl not in candidates:
+            candidates.append(global_impl)
+        for impl in candidates:
             try:
                 stream, _ = registry.build_component(
-                    "stream", impl, self.settings, self.camera, default="video"
+                    "stream", impl, self.settings, self.camera, default="video",
+                    wrap_guard=True,
                 )
+                if impl == override:
+                    logger.info("摄像头 %s 使用按路覆盖的 stream 实现 %r", self.camera.name, impl)
                 return stream
-            except Exception as exc:  # noqa: BLE001 - 插件不可用退回内置流源
+            except Exception as exc:  # noqa: BLE001 - 插件不可用退回下一候选/内置流源
                 logger.warning(
-                    "摄像头 %s 的 stream 实现 %r 不可用，退回内置 video: %s",
+                    "摄像头 %s 的 stream 实现 %r 不可用，尝试下一候选: %s",
                     self.camera.name, impl, exc,
                 )
         stream, _ = registry.build_component(
-            "stream", "", self.settings, self.camera, default="video"
+            "stream", "", self.settings, self.camera, default="video", wrap_guard=True
         )
         return stream
 

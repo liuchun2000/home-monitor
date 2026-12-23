@@ -45,6 +45,16 @@ def _probe_vlm(settings: Any, stub: bool) -> tuple[bool, str]:
 
 
 
+def _plugin_allowlist() -> list[str]:
+    """当前生效的第三方插件入口白名单（空列表=不限制）。"""
+    try:
+        from ...registry import plugin_allowlist
+
+        return plugin_allowlist()
+    except Exception:  # noqa: BLE001 - 健康接口不应因读取环境配置失败
+        return []
+
+
 def _health_payload(st: AppState) -> dict[str, Any]:
     comp = st.component_status()
     vlm_ok, vlm_error = _probe_vlm(st.settings, st.stub)
@@ -58,8 +68,8 @@ def _health_payload(st: AppState) -> dict[str, Any]:
         "timezone": get_timezone_name(),
         # ONVIF 发现的默认网段（CAMWATCH_ONVIF_NETWORK），供前端预填；可能为空。
         "onvif_network": st.settings.onvif_network,
-        "pose": type(st.pose).__name__ if st.pose else None,
-        "face": type(st.face).__name__ if st.face else None,
+        "pose": type(getattr(st.pose, "inner", st.pose)).__name__ if st.pose else None,
+        "face": type(getattr(st.face, "inner", st.face)).__name__ if st.face else None,
         # D3/D14：把"声明启用"与"真正可用"分开暴露
         "pose_ready": comp["pose_ready"],
         "face_ready": comp["face_ready"],
@@ -68,6 +78,8 @@ def _health_payload(st: AppState) -> dict[str, Any]:
         "vlm_error": vlm_error,
         # C3：全局 VLM 队列的实时状态（未装配时为 None）
         "vlm_queue": st.vlm_executor.stats() if st.vlm_executor is not None else None,
+        # 1.5：事件总线运行态（模式/队列深度/丢弃/处理器错误与耗时）
+        "event_bus": st.event_bus.stats() if st.event_bus is not None else None,
         "errors": comp["errors"],
         # 插件可观测性：契约版本、当前每类生效的实现名/声明契约、可用列表与可选能力
         "components": {
@@ -77,12 +89,19 @@ def _health_payload(st: AppState) -> dict[str, Any]:
             "available": comp["available"],
             "capabilities": comp["capabilities"],
             "errors": comp["errors"],
+            # 1.5：契约深度校验报告 / 实现来源审计 / 守卫运行态 / 插件白名单
+            "validation": comp.get("validation", {}),
+            "sources": comp.get("sources", {}),
+            "guards": comp.get("guards", {}),
+            "members": comp.get("members", {}),
+            "allowlist": _plugin_allowlist(),
         },
         # 插件可观测性：已挂载的插件路由 + 第三方事件订阅者（camwatch.events）及各自失败原因
         "plugins": {
             **plugin_snapshot(),
             "event_subscribers": list(st.event_subscribers),
             "event_errors": dict(st.event_subscriber_errors),
+            "allowlist": _plugin_allowlist(),
         },
         # G 组：前端实时预览配置（auto/hls/snapshot + HLS 基地址）
         "preview": {
@@ -209,4 +228,26 @@ def pipeline_status(st: StateDep) -> list[dict[str, Any]]:
 def pipeline_sync(st: StateDep) -> dict[str, Any]:
     states = st.supervisor.sync()
     return {"ok": True, "workers": states, "at": time.time()}
+
+
+class ReloadComponentsIn(BaseModel):
+    """组件热重载请求：impls 可按 kind 指定新实现（字符串/列表），kinds 可限定范围。"""
+
+    impls: dict[str, str | list[str]] = Field(default_factory=dict)
+    kinds: list[str] = Field(default_factory=list)
+
+
+@router.post("/admin/components/reload")
+def reload_components_route(payload: ReloadComponentsIn, st: StateDep) -> dict[str, Any]:
+    """1.5：原子热重载已装配组件实现（预校验 → 替换引用 → 重建 worker → 关闭旧实例）。
+
+    失败（未知 kind/实现不可用/契约不兼容）返回 400 且旧组件保持不变。
+    stream/tracker/clip_encoder 请用 Camera.component_overrides 按路热生效或重启。
+    """
+    from ...reload import ReloadError, reload_components
+
+    try:
+        return reload_components(st, payload.impls, payload.kinds or None)
+    except ReloadError as exc:
+        raise HTTPException(400, str(exc)) from exc
 

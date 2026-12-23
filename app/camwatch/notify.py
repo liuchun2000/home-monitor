@@ -361,6 +361,24 @@ class PolicyNotifier:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("通知决策回写失败: %s", exc)
 
+    def swap_inner(self, new_inner: Notifier) -> Notifier:
+        """热替换内层通知器（1.5 组件重载），返回旧实例供调用方关闭。"""
+        old = self._inner
+        self._inner = new_inner
+        return old
+
+    def swap_engine(self, new_engine: Any) -> Any:
+        """热替换通知策略引擎（1.5 组件重载）并重新绑定延迟投递回调，返回旧引擎。"""
+        old = self._engine
+        self._engine = new_engine
+        bind = getattr(new_engine, "bind", None)
+        if callable(bind):
+            try:
+                bind(self._publish_summary)
+            except Exception as exc:  # noqa: BLE001 - 绑定失败不阻断重载
+                logger.warning("通知策略 bind 失败: %s", exc)
+        return old
+
     def close(self) -> None:
         close = getattr(self._engine, "close", None)
         if callable(close):

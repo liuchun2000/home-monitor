@@ -10,9 +10,9 @@ from packaging.requirements import Requirement
 REPO_ROOT = Path(__file__).resolve().parents[2]
 APP_ROOT = REPO_ROOT / "app"
 
-# CI 门禁阈值（%）：当前基线 90.4%（分支覆盖统计，线程时序小幅抖动），阈值低于基线约 1.4 个百分点，只拦回退、不要求新代码追高
+# CI 门禁阈值（%）：当前基线 90.0%（分支覆盖统计，线程时序小幅抖动），阈值低于基线约 1.0 个百分点，只拦回退、不要求新代码追高
 MIN_COVERAGE = 89
-BASELINE_TEXT = "90.4%"
+BASELINE_TEXT = "90.0%"
 
 
 def _pyproject() -> dict:

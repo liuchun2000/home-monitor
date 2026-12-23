@@ -73,8 +73,11 @@ class CameraWorker(StreamMixin, ScheduleMixin, GateMixin, VlmMixin, EvidenceMixi
         on_incident: Callable[[Incident], Any] | None = None,
         recorder: Any = None,
         face_gate_policy: Any = None,
+        extra_closers: list[Any] | None = None,
     ) -> None:
         self.camera = camera
+        # 1.5：按摄像头覆盖构建的组件（pose/face/face_gate），worker 停止时统一 close()
+        self._extra_closers: list[Any] = list(extra_closers or [])
         self.settings = settings
         self.db = db
         self.detector = detector
@@ -168,13 +171,17 @@ class CameraWorker(StreamMixin, ScheduleMixin, GateMixin, VlmMixin, EvidenceMixi
         # track_factory 构造独立实例。绝不在此硬编码回退到 YoloDetector：否则第三方
         # detector 在开启跟踪时会被静默旁路，破坏组件可替换性。
         # 1.2：显式 CAMWATCH_TRACKER_IMPL 优先（工厂 (settings, camera) -> 跟踪器）
-        tracker_impl = (getattr(settings, "tracker_impl", "") or "").strip().lower()
+        from ..overrides import camera_override
+
+        override = camera_override(camera, "tracker")
+        tracker_impl = override or (getattr(settings, "tracker_impl", "") or "").strip().lower()
         if tracker_impl:
             from .. import registry
 
             try:
                 candidate, _ = registry.build_component(
-                    "tracker", tracker_impl, settings, camera, default="yolo"
+                    "tracker", tracker_impl, settings, camera, default="yolo",
+                    wrap_guard=True,
                 )
                 if hasattr(candidate, "track"):
                     self._track_detector = candidate
@@ -290,6 +297,14 @@ class CameraWorker(StreamMixin, ScheduleMixin, GateMixin, VlmMixin, EvidenceMixi
                 self.recorder.cancel_camera(self.camera.id)
             except Exception:  # noqa: BLE001
                 pass
+        for comp in getattr(self, "_extra_closers", []):
+            close = getattr(comp, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception as exc:  # noqa: BLE001 - 清理覆盖组件失败不影响停止
+                    logger.warning("摄像头 %s 覆盖组件关闭失败: %s", self.camera.id, exc)
+        self._extra_closers = []
         self._update_status(state=PipelineState.STOPPED, message="已停止")
 
 

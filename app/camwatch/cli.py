@@ -43,6 +43,9 @@ def _check_plugins(settings: Settings, stub: bool, lines: list[str], *, deep: bo
     from .plugins import COMPONENT_KINDS
 
     lines.append(f"插件契约: {registry.CONTRACT_VERSION}" + ("（深预检）" if deep else ""))
+    allow = registry.plugin_allowlist()
+    if allow:
+        lines.append(f"插件白名单: {', '.join(allow)}（未列出的第三方入口不会加载）")
     ok = True
     notifier_multi: list[str] = []
     try:
@@ -67,10 +70,25 @@ def _check_plugins(settings: Settings, stub: bool, lines: list[str], *, deep: bo
             status = "[可用]" if result["compatible"] else "[不兼容]"
             contract = result["contract"] or "未声明"
             label = f"{kind}[{name}]" if kind == "notifier" and notifier_multi else f"{kind}={result['name']}"
-            lines.append(f"{status} {label} (契约 {contract})")
+            source = result.get("source") or {}
+            origin = ""
+            if source:
+                origin = (
+                    " 来源=内置" if source.get("builtin")
+                    else f" 来源={source.get('distribution') or '第三方'}"
+                         + (f" {source['version']}" if source.get("version") else "")
+                )
+            lines.append(f"{status} {label} (契约 {contract}){origin}")
             if not result["compatible"]:
                 ok = False
                 lines.append(f"    {result['reason']}")
+            report = result.get("validation") or {}
+            for issue in report.get("issues", []) or []:
+                if issue.get("severity") == "error":
+                    continue  # 错误原因已在上方 reason 中汇总
+                lines.append(
+                    f"    [警告] {issue.get('method') or '契约'}: {issue.get('message')}"
+                )
     return ok
 
 
