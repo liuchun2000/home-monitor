@@ -330,6 +330,21 @@ class EventRule(EventRuleBase):
 
 
 # --------------------------------------------------------------------------- camera
+class OnvifDeviceInfo(BaseModel):
+    """通过 ONVIF GetDeviceInformation（带鉴权）读到的设备静态信息。
+
+    作为 Camera.onvif_info 存进 cameras.data JSON 列，无需 SQLite migration；
+    与拉流配置解耦，不影响识别管道签名。
+    """
+    manufacturer: str = ""
+    model: str = ""
+    serial_number: str = ""
+    firmware_version: str = ""
+    hardware_id: str = ""
+    xaddr: str = ""
+    fetched_at: str = ""
+
+
 class CameraRule(BaseModel):
     """摄像头启用的规则，可对该摄像头覆盖规则参数。"""
     rule_id: str
@@ -362,6 +377,8 @@ class CameraBase(_TimeLocalized):
     # A 组：摄像头级通知策略（静默 / 去重）。None = 沿用 Settings.default_notify_policy；
     # 以嵌套模型存进 cameras.data JSON 列，无需 SQLite migration。
     notify_policy: NotificationPolicy | None = None
+    # ONVIF 设备信息（点击「设备信息」按钮带鉴权获取并缓存，供发现列表复用）
+    onvif_info: OnvifDeviceInfo | None = None
     rules: list[CameraRule] = Field(default_factory=list)
 
 

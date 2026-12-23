@@ -44,6 +44,7 @@ EXPECTED_ROUTES: set[tuple[str, str]] = {
     ("POST", "/api/cameras/{camera_id}/probe"),
     ("POST", "/api/onvif/discover"),
     ("POST", "/api/onvif/stream-uri"),
+    ("POST", "/api/onvif/device-info"),
     ("GET", "/api/cameras/{camera_id}/snapshot"),
     ("POST", "/api/cameras/{camera_id}/start"),
     ("POST", "/api/cameras/{camera_id}/stop"),
@@ -100,13 +101,13 @@ def _route_snapshot() -> set[tuple[str, str]]:
 
 
 def test_contract_route_registry() -> None:
-    """路由清单：52 个端点的 (method, path) 完整且不变。"""
+    """路由清单：53 个端点的 (method, path) 完整且不变。"""
     snap = _route_snapshot()
     missing = EXPECTED_ROUTES - snap
     extra = snap - EXPECTED_ROUTES
     assert not missing, f"拆分/改动中丢失的路由: {sorted(missing)}"
     assert not extra, f"出现未登记的新路由（确认后更新基线）: {sorted(extra)}"
-    assert len(snap) == 52, f"端点总数应为 52，实际 {len(snap)}"
+    assert len(snap) == 53, f"端点总数应为 53，实际 {len(snap)}"
 
 
 # --------------------------------------------------------------------------- 响应结构快照
@@ -258,3 +259,84 @@ def test_contract_frontend_assets(api_client: Any) -> None:
     # 阶段3-4：响应式断点存在（移动端 767px 卡片式 + 中屏 1024px 两列）
     assert "@media (max-width: 767px)" in css.text, "缺少移动端断点"
     assert "@media (min-width: 768px) and (max-width: 1024px)" in css.text, "缺少中屏断点"
+
+
+def test_onvif_device_info_and_discover_enrichment(api_client: Any) -> None:
+    """已添加摄像头可带鉴权读设备信息；ONVIF 发现结果回填已缓存的设备信息。"""
+    space = api_client.post("/api/spaces", json={"name": "客厅"}).json()
+    cam = api_client.post("/api/cameras", json={
+        "name": "电视柜",
+        "space_id": space["id"],
+        "source_type": "direct",
+        "pull_url": "rtsp://admin:pwd@192.168.50.154:554/cam/realmonitor?channel=1&subtype=0",
+    }).json()
+    r = api_client.post("/api/onvif/device-info", json={"camera_id": cam["id"]})
+    assert r.status_code == 200 and r.json()["ok"], r.text
+    assert r.json()["info"]["manufacturer"] == "Demo"
+    assert r.json()["info"]["fetched_at"]
+    # 摄像头列表带 onvif_info 缓存，供列表页展示
+    listed = api_client.get("/api/cameras").json()
+    assert next(c for c in listed if c["id"] == cam["id"])["onvif_info"]["manufacturer"] == "Demo"
+    # 发现结果里已添加设备回填设备信息
+    d = api_client.post("/api/onvif/discover", json={"network": "192.168.50.0/24"}).json()
+    dev = d["devices"][0]
+    assert dev["already_added"] is True
+    assert dev["camera_name"] == "电视柜"
+    assert dev["manufacturer"] == "Demo" and dev["serial_number"] == "DEMO0001"
+    # 不存在的摄像头返回 404
+    assert api_client.post("/api/onvif/device-info", json={"camera_id": "ghost"}).status_code == 404
+
+
+def test_onvif_device_info_authenticated_real_path(api_client: Any, monkeypatch: Any) -> None:
+    """非 stub 路径：匿名 GetDeviceInformation 得 401，带凭据读取成功并回填发现列表。"""
+    import httpx
+
+    from camwatch.api.deps import get_state
+    from camwatch import discovery as d
+
+    get_state().stub = False
+    services_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body>
+<tds:GetServicesResponse xmlns:tds="http://www.onvif.org/ver10/device/wsdl">
+<tds:Service><tds:Namespace>http://www.onvif.org/ver10/device/wsdl</tds:Namespace>
+<tds:XAddr>http://192.168.50.154/onvif/device_service</tds:XAddr></tds:Service>
+</tds:GetServicesResponse></s:Body></s:Envelope>"""
+    info_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body>
+<tds:GetDeviceInformationResponse xmlns:tds="http://www.onvif.org/ver10/device/wsdl">
+<tds:Manufacturer>Dahua</tds:Manufacturer><tds:Model>IPC-HFW1234T</tds:Model>
+<tds:SerialNumber>DS2A1B2C3D</tds:SerialNumber><tds:FirmwareVersion>V2.620</tds:FirmwareVersion>
+</tds:GetDeviceInformationResponse></s:Body></s:Envelope>"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = request.content.decode()
+        if "GetServices" in body:
+            return httpx.Response(200, text=services_xml)
+        if "GetDeviceInformation" in body:
+            if "UsernameToken" not in body:
+                return httpx.Response(401, text="HTTP Unauthorized")
+            return httpx.Response(200, text=info_xml)
+        return httpx.Response(404, text="not found")
+
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        d.httpx, "Client",
+        lambda **kw: real_client(transport=httpx.MockTransport(handler), trust_env=False),
+    )
+    space = api_client.post("/api/spaces", json={"name": "客厅"}).json()
+    cam = api_client.post("/api/cameras", json={
+        "name": "电视柜", "space_id": space["id"], "source_type": "direct",
+        "pull_url": "rtsp://admin:p%40ss@192.168.50.154:554/cam/realmonitor?channel=1&subtype=0",
+    }).json()
+    r = api_client.post("/api/onvif/device-info", json={"camera_id": cam["id"]})
+    assert r.status_code == 200 and r.json()["ok"], r.text
+    info = r.json()["info"]
+    assert info["manufacturer"] == "Dahua" and info["model"] == "IPC-HFW1234T"
+    assert info["serial_number"] == "DS2A1B2C3D" and info["firmware_version"] == "V2.620"
+    assert info["xaddr"] == "http://192.168.50.154/onvif/device_service"
+    dres = api_client.post("/api/onvif/discover", json={"network": "192.168.50.154"}).json()
+    assert len(dres["devices"]) == 1
+    dev = dres["devices"][0]
+    assert dev["already_added"] is True
+    # 匿名发现本身仍是 401 → 字段为空；回填来自已缓存的鉴权结果
+    assert dev["manufacturer"] == "Dahua" and dev["serial_number"] == "DS2A1B2C3D"

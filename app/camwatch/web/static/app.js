@@ -53,6 +53,7 @@ core.installModalA11y();
 const MODAL_CLOSERS = {
   onvifModal: () => onvif.closeOnvifDiscover(),
   cameraModal: () => cameras.closeCameraModal(),
+  deviceInfoModal: () => cameras.closeDeviceInfoModal(),
   annModal: () => incidents.closeAnnotationModal(),
   ruleModal: () => rules.closeRuleModal(),
   evidenceModal: () => media.closeEvidenceModal(),
