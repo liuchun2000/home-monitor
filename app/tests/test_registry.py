@@ -337,10 +337,52 @@ def test_health_exposes_component_impls() -> None:
         assert set(comp["impls"]) == set(registry.DEFAULT_IMPL)
         assert set(comp["available"]) == set(registry.DEFAULT_IMPL)
         for kind, impl in comp["impls"].items():
-            assert impl in comp["available"][kind], f"{kind}={impl} 未在可用列表中"
+            # 可选初筛缺依赖/被关闭时为 None（未装配），其余必须落在可用实现列表中
+            if impl is not None:
+                assert impl in comp["available"][kind], f"{kind}={impl} 未在可用列表中"
+        assert comp["impls"]["detector"] == "yolo"
+        assert comp["impls"]["face_gate"] == "three_band"
     finally:
         state.shutdown()
         set_state(None)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_component_status_impls_reflect_fallback_and_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """impls 反映真实生效实现：关键组件回退默认名，可选组件失败/关闭为 None。"""
+    import shutil
+    from camwatch import registry
+    from camwatch.api.deps import build_state
+
+    def broken(settings: object) -> object:
+        raise RuntimeError("broken plugin")
+
+    registry.register("detector", "__test_broken__", broken)
+    registry.register("pose", "__test_broken__", broken)
+    monkeypatch.setenv("CAMWATCH_DETECTOR_IMPL", "__test_broken__")
+    monkeypatch.setenv("CAMWATCH_POSE_IMPL", "__test_broken__")
+    monkeypatch.delenv("CAMWATCH_STUB", raising=False)
+
+    tmp = Path(tempfile.mkdtemp(prefix="camwatch-impls-"))
+    s = Settings(
+        db_path=str(tmp / "t.db"), evidence_dir=str(tmp / "ev"),
+        face_dir=str(tmp / "faces"), clips_dir=str(tmp / "clips"),
+        clips_enabled=False, face_enabled=False, auto_start=False,
+    )
+    state = build_state(s)
+    try:
+        comp = state.component_status()
+        assert comp["impls"]["detector"] == registry.DEFAULT_IMPL["detector"]
+        assert comp["impls"]["pose"] is None
+        assert comp["impls"]["face"] is None
+        assert "detector" in comp["errors"] and "pose" in comp["errors"]
+        assert comp["impls"]["face_gate"] == registry.DEFAULT_IMPL["face_gate"]
+    finally:
+        registry._BUILTIN.get("detector", {}).pop("__test_broken__", None)
+        registry._BUILTIN.get("pose", {}).pop("__test_broken__", None)
+        state.shutdown()
         shutil.rmtree(tmp, ignore_errors=True)
 
 

@@ -70,34 +70,50 @@ class AppState:
     vlm_executor: GlobalVlmExecutor | None = None
     # D3/D14：组件"声明启用"与"真正可用"分开记录，供 /api/health 与 --check 暴露
     component_errors: dict[str, str] = field(default_factory=dict)
+    # 真实生效实现名（六类齐全；None=未装配/已关闭），由 build_state 装配时写入
+    effective_impls: dict[str, str | None] = field(default_factory=dict)
     # D 组：事件触发录像管理器（None=未启用录制）
     recorder: RecordingManager | None = None
     # E 组：系统健康告警评估器（接口 GET /api/health/alerts 使用）
     health_monitor: HealthMonitor | None = None
 
     def component_status(self) -> dict[str, Any]:
-        """真实可用性 + 插件可观测性：注入了组件才算 ready，失败原因写进 errors。"""
+        """真实可用性 + 插件可观测性：impls 反映实际生效实现，失败原因写进 errors。"""
         from ..plugins import COMPONENT_KINDS, CONTRACT_VERSION
         from ..registry import DEFAULT_IMPL, available
 
-        raw_impls = {
-            "detector": self.settings.detector_impl or DEFAULT_IMPL["detector"],
-            "vlm": self.settings.vlm_impl or DEFAULT_IMPL["vlm"],
-            "pose": self.settings.pose_impl or DEFAULT_IMPL["pose"],
-            "face": self.settings.face_impl or DEFAULT_IMPL["face"],
-            "notifier": self.settings.notifier_impl or DEFAULT_IMPL["notifier"],
-            "face_gate": self.settings.face_gate_impl or DEFAULT_IMPL["face_gate"],
+        declared: dict[str, str] = {
+            "detector": (self.settings.detector_impl or DEFAULT_IMPL["detector"]).strip().lower(),
+            "vlm": (self.settings.vlm_impl or DEFAULT_IMPL["vlm"]).strip().lower(),
+            "pose": (self.settings.pose_impl or DEFAULT_IMPL["pose"]).strip().lower(),
+            "face": (self.settings.face_impl or DEFAULT_IMPL["face"]).strip().lower(),
+            "notifier": (self.settings.notifier_impl or DEFAULT_IMPL["notifier"]).strip().lower(),
+            "face_gate": (self.settings.face_gate_impl or DEFAULT_IMPL["face_gate"]).strip().lower(),
         }
         if self.stub:
             for kind in ("detector", "vlm", "pose", "face"):
-                raw_impls[kind] = "stub"
+                declared[kind] = "stub"
+        impls: dict[str, str | None]
+        if self.effective_impls:
+            impls = {k: self.effective_impls.get(k, declared[k]) for k in COMPONENT_KINDS}
+        else:
+            # 兼容直接构造 AppState 的场景（未走 build_state）：按实例与 errors 推断
+            impls = dict(declared)
+            for kind, obj in (("pose", self.pose), ("face", self.face)):
+                if obj is None:
+                    impls[kind] = None
+            for kind in self.component_errors:
+                impls[kind] = (
+                    None if kind in ("pose", "face") and getattr(self, kind) is None
+                    else DEFAULT_IMPL[kind]
+                )
         return {
             "pose_ready": self.pose is not None,
             "face_ready": self.face is not None,
             "detector_ready": self.detector is not None,
             "errors": dict(self.component_errors),
             "contract_version": CONTRACT_VERSION,
-            "impls": raw_impls,
+            "impls": impls,
             "available": {kind: available(kind) for kind in COMPONENT_KINDS},
         }
 
@@ -139,17 +155,25 @@ def build_state(settings: Settings | None = None) -> AppState:
     from ..registry import DEFAULT_IMPL
     from ..registry import resolve as resolve_component
 
+    effective_impls: dict[str, str | None] = {k: None for k in DEFAULT_IMPL}
+
     def _resolve(kind: str, name: str, *, fallback_to_default: bool) -> Any:
         """按注册点装配组件；失败记录原因，关键组件退回默认、可选组件置 None。"""
         default = DEFAULT_IMPL[kind]
+        chosen = (name or "").strip().lower() or default
         try:
-            return resolve_component(kind, name, default=default)(s)
+            comp = resolve_component(kind, name, default=default)(s)
+            effective_impls[kind] = chosen
+            return comp
         except Exception as exc:  # noqa: BLE001
             component_errors[kind] = str(exc)
             if fallback_to_default:
                 logger.warning("%s 实现 %r 不可用，退回默认 %s: %s", kind, name, default, exc)
-                return resolve_component(kind, "", default=default)(s)
+                comp = resolve_component(kind, "", default=default)(s)
+                effective_impls[kind] = default
+                return comp
             logger.warning("%s 实现 %r 不可用，已关闭该组件: %s", kind, name, exc)
+            effective_impls[kind] = None
             return None
 
     if stub:
@@ -167,6 +191,8 @@ def build_state(settings: Settings | None = None) -> AppState:
         pose = StubPoseEstimator([{"is_fall": True, "score": 0.85}])
         face = StubFaceRecognizer([{"known": False, "similarity": 0.18}])
         stream_factory = lambda: SyntheticStream()
+        for kind in ("detector", "vlm", "pose", "face"):
+            effective_impls[kind] = "stub"
     else:
         # B3：视觉/通知五类组件经注册点装配（内置默认实现 + 第三方 entry_points）；
         # face_gate 策略在 if/else 外统一装配，演示模式也可替换。
@@ -244,6 +270,7 @@ def build_state(settings: Settings | None = None) -> AppState:
         policy_notifier=policy_notifier,
         vlm_executor=vlm_executor,
         component_errors=component_errors,
+        effective_impls=effective_impls,
         recorder=recorder,
         health_monitor=health_monitor,
     )

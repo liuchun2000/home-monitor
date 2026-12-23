@@ -1,7 +1,7 @@
 # `track_enabled` 用法说明：锚点式跨帧身份跟踪开关
 
 > 本文说明 `CAMWATCH_TRACK_ENABLED` 及相关参数的**配置位置、作用域、生效链路、运行时行为和回退方式**。
-> 它是人员识别优化方案（阶段 1）的总开关，代码对应 `camwatch/vision/identity.py` 与 `pipeline/sampler.py`。
+> 它是人员识别优化方案（阶段 1）的总开关，代码对应 `camwatch/vision/identity.py`、`pipeline/sampler.py`（构造与跟踪器选择）与 `pipeline/worker_parts/_schedule.py` / `_gate.py`（每帧分流与门控）。
 >
 > 一句话结论：**全局配置，一路开=全开；但锚点状态严格按摄像头隔离，绝不跨路共享。**
 > 日期：2026-12-18
@@ -94,32 +94,33 @@ CAMWATCH_TRACK_ENABLED=1    # 改为 1 开启，0 关闭
 
 ```
 settings.track_enabled
-  ├─ self.track_enabled = bool(...)          # line 232
-  ├─ self.identity = IdentityTracker(...)    # line 225-231，按 6 个参数建锚状态机
-  └─ if self.track_enabled:                  # line 237-247
-       ├─ 注入的 detector 自带 track() → 复用（如 StubDetector）
-       └─ 否则另建独立 YoloDetector 实例（仅开启时创建）
+  ├─ self.identity = IdentityTracker(...)              # line 130，按 6 个参数建锚状态机
+  ├─ self.track_enabled = resolve_track_enabled(...)   # line 137，全局/摄像头三态覆盖
+  └─ if self.track_enabled:                            # line 144-168
+       ├─ 注入的 detector 自带 track() → 复用（如 StubDetector / 第三方 TrackableDetector）
+       ├─ 否则由显式注入的 track_factory() 创建每路独立跟踪器（仅内置 YoloDetector 时由 deps 提供）
+       └─ 两者都没有 → 关闭该路跟踪并告警，绝不静默回退到内置 YoloDetector
 ```
 
-关闭时 `IdentityTracker` 仍会构造，但不被任何门控调用，**零开销、行为等同旧版**。
+关闭时 `IdentityTracker` 仍会构造，但不被任何门控调用，**零开销、行为等同旧版**。第三方 detector 若未实现 `track()` 且未注入 `track_factory`，该路会关闭跟踪并告警，不会被静默旁路为 YOLO（见 `docs/PLUGIN_DEVELOPMENT.md`）。
 
 ### 4.2 每帧：detect / track 分流
 
-`sampler.py:649-662`：
+`pipeline/worker_parts/_schedule.py:235-250`：
 
 ```
 if self.track_enabled and self._track_detector is not None:
     detections = self._track_detector.track(frame)   # 带 track_id
     self.identity.prune(ts)                          # 顺带清理过期锚
 else:
-    detections = self.detector.detect(frame)         # 原路径，无 track_id
+    detections = self.detector.detect(frame) if self.detector else []   # 原路径，无 track_id
 ```
 
 `track()` 抛异常时自动回退 `detect()`，不会让整条链停摆。
 
 ### 4.3 门控期：身份继承或落回原逻辑
 
-`sampler.py:_identity_gate`（1186 起）：
+`pipeline/worker_parts/_gate.py:201`（`_identity_gate`）：
 
 - `track_enabled=0` → 直接返回 `None`，调用方 `_face_gate` 完全走原来的逐帧三档判定；
 - `track_enabled=1` → 把逐帧人脸结果按 bbox 归属到各 person track：
@@ -174,7 +175,7 @@ cd app
 
 1. **⚠️ 5 秒巡检节奏下 ByteTrack 轨迹必断**：当前主循环仍是低频取帧，只有触发后的加密窗口内 track 连续。要吃到"覆盖率大幅提升"的完整收益，需把跟踪挂到 prefetch 高频节拍（方案 §2.4 后续项）。仅打开开关只能拿到部分收益。
 2. **单路覆盖默认关闭**：`Camera.track_enabled` 默认 `None`（沿用全局），不会自动开；需在该路「高级配置」里显式选「强制开启」才生效。全局与单路的优先级见 §2.2。
-3. **算力开销**：开启后每路加载独立 YoloDetector 实例（多一份模型内存），person 检测频率提高；N100/16GB 这类低功耗机 4~6 路会吃紧。
+3. **算力开销**：开启后每路加载独立 YoloDetector 实例（多一份模型内存，仅内置检测器由 `track_factory` 创建；第三方检测器须自行实现 `track()`），person 检测频率提高；N100/16GB 这类低功耗机 4~6 路会吃紧。
 4. **仍然零新增模型**：阶段 1 只加 ultralytics 内置的 ByteTrack（算法，非模型），人脸比对模型 `buffalo_l` 不变。
 5. **投票逻辑未改**：`_face_vote_step` 保留原全局票作兜底；建锚本身已是 top-K 确认，二者叠加不冲突（见方案 §9 实现注记）。
 

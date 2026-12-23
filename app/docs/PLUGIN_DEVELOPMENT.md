@@ -76,7 +76,7 @@ from camwatch.plugins import (
 - 组件可选实现 `close() -> None`：应用关闭时 `AppState.shutdown()` 会对 `detector` / `vlm` / `pose` / `face` / `face_gate` / `notifier`（经 `PolicyNotifier` 转调）统一调用，异常只记日志、不阻断其它资源释放。建议释放模型、网络连接与后台线程。
 - 工厂抛异常时会记入 `component_errors` 并可经 `/api/health` 查看；关键组件（`detector` / `vlm` / `notifier` / `face_gate`）退回内置默认，可选初筛（`pose` / `face`）置 `None` 并退回纯 VLM 判断。
 - 演示模式（`CAMWATCH_STUB=1`）固定使用 Stub 视觉组件，`*_impl` 仅对 `notifier` 与 `face_gate` 生效。
-- `/api/health` 的 `components` 字段暴露 `contract_version`、`impls`（每类当前生效实现名）、`available`（每类可用实现列表）与 `errors`，可用于确认插件是否真正装配成功。
+- `/api/health` 的 `components` 字段暴露 `contract_version`、`impls`（每类实际生效实现名，未装配/关闭为 `null`，装配失败回退时显示默认实现名）、`available`（每类可用实现列表）与 `errors`，可用于确认插件是否真正装配成功。
 
 ## 5. 安全与许可
 
