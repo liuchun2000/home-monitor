@@ -51,6 +51,7 @@ from camwatch.plugins import (
     FaceRecognizer, FaceAssessment, FaceLibrary, supports_face_library,
     Notifier,
     FaceGatePolicy, FaceGateContext, FaceGateDecision, FaceGateLog, FaceDecision,
+    PluginConfig, plugin_config, plugin_env_key,
 )
 ```
 
@@ -79,6 +80,24 @@ class AcmeDetector:
 不兼容的插件**不会被构造实例**（工厂体不执行），记入 `component_errors` 并走既有降级路径：关键组件退回内置默认，可选组件置 `None`。若工厂未声明而组件类声明了不兼容契约，则先调用可选 `close()` 再拒绝。
 
 启动前可用 `camwatch --check` 预检（`registry.preflight`，不构造实例），输出每类实现的契约与 `[可用]` / `[不兼容]`，任一不兼容即返回退出码 1。
+
+### 2.2 插件配置命名空间
+
+插件自有配置统一使用宿主约定前缀 `CAMWATCH_PLUGIN_<插件名>_<键名>`（插件名与键名转大写、非字母数字转下划线，如 `acme-vision` 的 `max.retry` → `CAMWATCH_PLUGIN_ACME_VISION_MAX_RETRY`），通过 `camwatch.plugins.plugin_config` 或 `settings.plugin` 读取：
+
+```python
+from camwatch.plugins import plugin_config
+
+cfg = plugin_config("acme")          # 等价于 settings.plugin("acme")
+out = cfg.get("out_path", "")        # CAMWATCH_PLUGIN_ACME_OUT_PATH
+timeout = cfg.get_float("timeout_s", 3.0)
+debug = cfg.get_bool("debug", False)
+```
+
+- 类型化读取 `get` / `get_int` / `get_float` / `get_bool`；值非法时抛 `ValueError`，错误信息带完整环境变量名；
+- **实时读取** `os.environ`（不缓存）：改环境变量后新构造的组件立即读到新值，无需重启宿主的配置加载流程；
+- `cfg.keys()` 只返回出现过的键名、不含值；宿主不解析这些键，也不把它们当作 `Settings` 字段；
+- 宿主配置（`Settings` 的固定字段）仍走 `CAMWATCH_*`，插件自有配置不得占用未约定的 `CAMWATCH_*` 键。
 
 ## 3. 六类扩展点
 

@@ -7,7 +7,6 @@
 
 from __future__ import annotations
 
-import os
 from typing import Any
 
 from .detector import FrameDeltaDetector
@@ -28,11 +27,13 @@ __all__ = [
 
 
 def build_detector(settings: Any) -> FrameDeltaDetector:
-    return FrameDeltaDetector(threshold=float(os.getenv("DEMO_DETECTOR_THRESHOLD", "0.02")))
+    # 插件命名空间配置：CAMWATCH_PLUGIN_DEMO_THRESHOLD（默认 0.02）
+    return FrameDeltaDetector(threshold=settings.plugin("demo").get_float("threshold", 0.02))
 
 
 def build_notifier(settings: Any) -> JsonlNotifier:
-    return JsonlNotifier(out_path=os.getenv("DEMO_PLUGIN_OUT") or None)
+    # 插件配置走统一命名空间 CAMWATCH_PLUGIN_DEMO_<KEY>（P1-1）
+    return JsonlNotifier(out_path=settings.plugin("demo").get("out") or None)
 
 
 def build_face_gate(settings: Any) -> PassThroughGate:

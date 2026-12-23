@@ -848,7 +848,7 @@ cd app
 .venv/bin/python -m pytest -q
 .venv/bin/python -m ruff check .
 .venv/bin/python -m mypy camwatch
-# 当前基线（2026-12-23）：287 collected, 286 passed, 1 skipped（需要真实 MQTT broker 的 --live 用例；examples 示例插件已真装）
+# 当前基线（2026-12-23）：295 collected, 294 passed, 1 skipped（需要真实 MQTT broker 的 --live 用例；examples 示例插件已真装）
 # 或指定文件：
 .venv/bin/python -m pytest -q tests/test_pipeline.py tests/test_pose_face.py \
   tests/test_prefetch_roi.py tests/test_recording.py tests/test_notify_policy.py \

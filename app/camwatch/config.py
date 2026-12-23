@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 import socket  # noqa: F401  # 兼容 test_onvif 等对 camwatch.config.socket 的 patch
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .config_parts._components import ComponentSettings
 from .config_parts._core import CoreSettings
@@ -29,6 +29,9 @@ from .config_parts._vision import VisionSettings
 from .config_parts._vlm import VlmSettings
 from .timeutil import configure_timezone
 
+if TYPE_CHECKING:
+    from .plugins.config import PluginConfig
+
 
 class Settings(
     CoreSettings,
@@ -45,6 +48,16 @@ class Settings(
     def model_post_init(self, __context: Any) -> None:
         """Settings 一构造就固化全局时区，避免 only-load 路径遗漏（测试直接实例化也要生效）。"""
         configure_timezone(self.timezone)
+
+    def plugin(self, name: str) -> "PluginConfig":
+        """返回插件的配置命名空间（``CAMWATCH_PLUGIN_<NAME>_<KEY>``）。
+
+        等价于 ``camwatch.plugins.plugin_config(name)``；此处延迟导入，避免
+        ``camwatch.plugins`` ←→ ``camwatch.config`` 的循环导入。
+        """
+        from .plugins.config import PluginConfig
+
+        return PluginConfig(name)
 
     @classmethod
     def load(cls, env_file: str | os.PathLike[str] | None = None) -> "Settings":

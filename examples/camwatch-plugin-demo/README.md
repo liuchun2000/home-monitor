@@ -15,7 +15,7 @@ camwatch 官方示例插件包，用最小代码演示：
 pip install --no-deps -e ./examples/camwatch-plugin-demo   # 1. 安装示例插件（须真正 pip install）
 CAMWATCH_STUB=0 CAMWATCH_DETECTOR_IMPL=demo camwatch --check  # 2. 预检契约（不构造实例，关注 detector=demo 行）
 CAMWATCH_DETECTOR_IMPL=demo camwatch                       # 3. 启动，检测已替换为帧差检测器
-CAMWATCH_NOTIFIER_IMPL=demo DEMO_PLUGIN_OUT=/tmp/events.jsonl camwatch   # 4. 事件写入 JSONL
+CAMWATCH_NOTIFIER_IMPL=demo CAMWATCH_PLUGIN_DEMO_OUT=/tmp/events.jsonl camwatch   # 4. 事件写入 JSONL
 ```
 
 也可同时替换三类：`CAMWATCH_DETECTOR_IMPL=demo CAMWATCH_NOTIFIER_IMPL=demo CAMWATCH_FACE_GATE_IMPL=demo`。
@@ -24,11 +24,11 @@ CAMWATCH_NOTIFIER_IMPL=demo DEMO_PLUGIN_OUT=/tmp/events.jsonl camwatch   # 4. �
 
 | entry point | 类 | 行为 | 自有配置 |
 |---|---|---|---|
-| `detector.demo` | `FrameDeltaDetector` | numpy 帧差，相邻帧变化超过阈值报一个 `person`（首帧建基线） | `DEMO_DETECTOR_THRESHOLD`（默认 0.02） |
-| `notifier.demo` | `JsonlNotifier` | 把 `Incident` 追加写为 JSONL 行 | `DEMO_PLUGIN_OUT`（留空则空操作） |
+| `detector.demo` | `FrameDeltaDetector` | numpy 帧差，相邻帧变化超过阈值报一个 `person`（首帧建基线） | `CAMWATCH_PLUGIN_DEMO_THRESHOLD`（默认 0.02） |
+| `notifier.demo` | `JsonlNotifier` | 把 `Incident` 追加写为 JSONL 行 | `CAMWATCH_PLUGIN_DEMO_OUT`（留空则空操作） |
 | `face_gate.demo` | `PassThroughGate` | 固定返回 `FaceGateDecision(KNOWN, passed=True)` | 无 |
 
-示例插件使用 `DEMO_PLUGIN_*` 环境变量，不占用 `CAMWATCH_` 命名空间；**插件配置命名空间化（校验 + 热更新 + 统一文档入口）是 P1 项**，目前插件自行读取环境变量。
+插件自有配置统一走宿主提供的命名空间 `CAMWATCH_PLUGIN_<插件名>_<键名>`：示例里 `build_notifier` 用 `settings.plugin("demo").get("out")`（等价于 `camwatch.plugins.plugin_config("demo").get("out")`），每次读取实时查环境变量，无需重启即可被新建组件感知；宿主不解析这些键，也不会在接口里暴露其值。
 
 ## 可选扩展点：FaceLibrary
 

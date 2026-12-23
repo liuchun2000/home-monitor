@@ -1,20 +1,22 @@
-"""示例通知器：把事件追加写为 JSONL（DEMO_PLUGIN_OUT 指定输出文件）。"""
+"""示例通知器：把事件追加写为 JSONL（CAMWATCH_PLUGIN_DEMO_OUT 指定输出文件）。"""
 
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 from typing import Any
 
+from camwatch.plugins import plugin_config
+
 
 class JsonlNotifier:
-    """演示 Notifier 契约（publish + close）；未设置 DEMO_PLUGIN_OUT 时为空操作。"""
+    """演示 Notifier 契约（publish + close）；未设置输出路径时为空操作。"""
 
     camwatch_contract = "1.1"
 
     def __init__(self, out_path: str | None = None) -> None:
-        self.out_path = out_path or os.getenv("DEMO_PLUGIN_OUT", "")
+        # 插件配置统一走命名空间：CAMWATCH_PLUGIN_DEMO_OUT → plugin_config("demo").get("out")
+        self.out_path = out_path or plugin_config("demo").get("out", "")
         self.closed = 0
 
     def publish(self, incident: Any) -> bool:
