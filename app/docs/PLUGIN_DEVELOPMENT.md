@@ -5,6 +5,8 @@
 
 ## 1. 扩展方式
 
+> **官方示例插件**：仓库根 [examples/camwatch-plugin-demo](../../examples/camwatch-plugin-demo/README.md) 是可直接 `pip install` 跑通的参考实现（detector / notifier / face_gate + 契约声明），见 §6 三步跑通。
+
 camwatch 通过 Python 标准 `importlib.metadata.entry_points` 发现第三方组件，无需修改主仓代码：
 
 ```toml
@@ -111,6 +113,18 @@ class AcmeDetector:
 - 主仓采用 AGPL-3.0-only；以网络服务形式提供 camwatch 时须遵守第 13 节向交互用户提供源码。第三方插件若与 camwatch 形成结合作品，其许可兼容性需自行评估（见根目录 [NOTICE](../../NOTICE)）。
 - 默认人脸实现依赖的 `insightface buffalo_l` 预训练模型仅限非商业学术研究，商用需自行取得模型授权或关闭人脸比对；替换为人脸组件时请同样核对模型许可。
 
-## 6. 本地验证
+## 6. 官方示例插件与本地验证
 
-参考 `tests/test_registry.py` 的 `test_entry_point_detector_in_build_state`：用临时 `dist-info/entry_points.txt` + `sys.path` 注入模拟第三方包，再调用 `build_state(Settings(...))` 验证装配、`component_status()` 与 `shutdown()` 的 `close()`。提交插件前建议至少覆盖：工厂成功装配、异常降级、`close()` 释放与管道端到端运行。
+仓库根 `examples/camwatch-plugin-demo/` 是官方示例包，演示 `entry_points` 发现、契约版本声明、三个扩展点与 `close()` 生命周期。从仓库根三步跑通：
+
+```bash
+pip install --no-deps -e ./app                            # 1. 安装宿主（如已装可跳过）
+pip install --no-deps -e ./examples/camwatch-plugin-demo   # 2. 真装示例插件（必须 pip install）
+CAMWATCH_STUB=0 CAMWATCH_DETECTOR_IMPL=demo camwatch --check  # 3. 预检契约，确认 [可用] detector=demo (契约 1.1)
+```
+
+启动后可用 `CAMWATCH_DETECTOR_IMPL=demo` / `CAMWATCH_NOTIFIER_IMPL=demo` / `CAMWATCH_FACE_GATE_IMPL=demo` 替换对应组件；示例插件的 `DEMO_PLUGIN_*` 配置见其 [README](../../examples/camwatch-plugin-demo/README.md)。
+
+CI 在 `ruff` / `mypy` 之后用 `pip install --no-deps` 真装宿主与示例插件，再跑全量 `pytest`（含 `tests/test_example_plugin.py` 的 5 例：发现、装配与 `close()`、管道调用、JSONL 通知、`/api/health`）。该文件以 `pytest.importorskip("camwatch_plugin_demo")` 保护，本地未装示例插件时自动跳过。
+
+提交新插件前建议至少覆盖：工厂成功装配、契约不兼容被拒绝、`close()` 释放与管道端到端运行。`tests/test_registry.py` 的 `test_entry_point_detector_in_build_state` 展示了用临时 `dist-info/entry_points.txt` + `sys.path` 注入模拟第三方包的轻量做法。

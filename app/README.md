@@ -113,6 +113,7 @@ app/
 ├── deploy/                  Dockerfile / Compose / 部署环境变量模板
 ├── scripts/                 一键启动/停止、推流、探针、规则同步、人脸标定
 ├── tests/                   pytest 测试（stub/合成流/临时目录，无需真实硬件；--live 除外）
+├── ../examples/             官方插件示例包（camwatch-plugin-demo，真装冒烟）
 └── camwatch/
     ├── config.py + config_parts/   配置聚合与分片
     ├── models.py / db.py / rule_specs.py   领域模型、SQLite schema v2、规则单一来源
@@ -130,7 +131,7 @@ cd app
 .venv/bin/python -m pytest -q
 .venv/bin/python -m ruff check .
 .venv/bin/python -m mypy camwatch
-# 当前基线（2026-12-23）：282 collected, 281 passed, 1 skipped（需要真实 MQTT broker 的 --live 用例）
+# 当前基线（2026-12-23）：287 collected, 286 passed, 1 skipped（需要真实 MQTT broker 的 --live 用例；examples 示例插件已真装）
 
 # 有本机 MQTT broker 时手动补跑 --live 回环（默认 127.0.0.1:60102，可用 CAMWATCH_MQTT_HOST/PORT 覆盖）
 .venv/bin/python tests/test_mqtt_notify.py --live
