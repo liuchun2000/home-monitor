@@ -5,11 +5,13 @@
 """
 from __future__ import annotations
 
+import os
 import sys
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+os.environ.setdefault("CAMWATCH_AUTH_ENABLED", "0")  # 既有用例默认关闭登录鉴权
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from camwatch.models import Incident, NotificationPolicy, QuietWindow  # noqa: E402

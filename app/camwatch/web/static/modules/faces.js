@@ -1,5 +1,5 @@
 /* 家人库：照片列表、上传/追加/改名/删除、索引重建。 */
-import { $, S, api, authHeaders, esc, lazyLoadImages, toast, uiConfirm, uiPrompt } from './core.js';
+import { $, S, api, authHeaders, esc, lazyLoadImages, toast, uiConfirm, uiPrompt, handleUnauthorized } from './core.js';
 import { closeEvidenceModal } from './media.js';
 
 /* ---------------- faces ---------------- */
@@ -40,7 +40,8 @@ export async function showFacePhoto(img) {
   preview.removeAttribute('src');
   modal.classList.add('on');
   try {
-    const res = await fetch(img.dataset.faceSrc, { headers: authHeaders() });
+    const res = await fetch(img.dataset.faceSrc, { headers: authHeaders(), credentials: 'same-origin' });
+    if (res.status === 401) { handleUnauthorized(false); closeEvidenceModal(); return; }
     if (!res.ok) throw new Error('照片加载失败');
     const blob = await res.blob();
     if (preview._objectUrl) URL.revokeObjectURL(preview._objectUrl);

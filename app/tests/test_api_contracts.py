@@ -24,11 +24,12 @@ from typing import Any, Iterator
 import pytest
 from fastapi.routing import APIRoute
 
+os.environ.setdefault("CAMWATCH_AUTH_ENABLED", "0")  # 既有用例默认关闭登录鉴权
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 
 # --------------------------------------------------------------------------- 路由清单快照
-# 51 个端点的 (method, /api/path)。拆分前后必须完全一致；新增/删改会让它失败，
+# 57 个端点的 (method, /api/path)。拆分前后必须完全一致；新增/删改会让它失败，
 # 需人工确认后更新基线——这正是契约的意义。
 EXPECTED_ROUTES: set[tuple[str, str]] = {
     ("GET", "/api/health"),
@@ -84,6 +85,11 @@ EXPECTED_ROUTES: set[tuple[str, str]] = {
     ("DELETE", "/api/evaluation/miss-reports/{report_id}"),
     ("GET", "/api/evaluation/summary"),
     ("GET", "/api/evaluation/export"),
+    # 登录鉴权（v3）：当前身份 / 登录 / 登出 / 改密（含首登强制改密）
+    ("GET", "/api/auth/me"),
+    ("POST", "/api/auth/login"),
+    ("POST", "/api/auth/logout"),
+    ("POST", "/api/auth/change-password"),
 }
 
 
@@ -101,13 +107,13 @@ def _route_snapshot() -> set[tuple[str, str]]:
 
 
 def test_contract_route_registry() -> None:
-    """路由清单：53 个端点的 (method, path) 完整且不变。"""
+    """路由清单：57 个端点的 (method, path) 完整且不变。"""
     snap = _route_snapshot()
     missing = EXPECTED_ROUTES - snap
     extra = snap - EXPECTED_ROUTES
     assert not missing, f"拆分/改动中丢失的路由: {sorted(missing)}"
     assert not extra, f"出现未登记的新路由（确认后更新基线）: {sorted(extra)}"
-    assert len(snap) == 53, f"端点总数应为 53，实际 {len(snap)}"
+    assert len(snap) == 57, f"端点总数应为 57，实际 {len(snap)}"
 
 
 # --------------------------------------------------------------------------- 响应结构快照
@@ -216,10 +222,14 @@ def test_contract_frontend_assets(api_client: Any) -> None:
     assert "no-cache" in js.headers.get("cache-control", ""), "app.js 应 no-cache"
     assert css.status_code == 200 and "text/css" in css.headers.get("content-type", "")
     assert js.status_code == 200 and "javascript" in js.headers.get("content-type", "")
+    login_js = api_client.get("/static/login.js")
+    assert login_js.status_code == 200 and "javascript" in login_js.headers.get("content-type", "")
+    assert "no-cache" in login_js.headers.get("cache-control", ""), "login.js 应 no-cache"
+    assert "authOverlay" not in html, "登录已独立为 /login 页，首页不应再有登录遮罩"
     # 阶段4：入口为 ES module，按职责加载 static/modules/*.js；逐个验证可加载 + 关键脚本齐全
     assert 'type="module"' in html, "app.js 应以 type=module 加载"
     module_names = (
-        "core", "media", "dashboard", "routing", "status", "spaces",
+        "core", "auth", "media", "dashboard", "routing", "status", "spaces",
         "cameras", "onvif", "rules", "incidents", "faces", "evaluation",
     )
     bundle = js.text

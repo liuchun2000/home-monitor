@@ -34,6 +34,9 @@
         <span class="tag muted" id="tzTag" title="界面时间显示时区（可在 .env 用 CAMWATCH_TIMEZONE 配置）">…</span>
         <span class="tag" id="modeTag">…</span>
         <span class="tag muted" id="queueTag" title="全局判定队列：等待数 / 容量 · 在途数 / 并发上限；连续上升会告警">队列 …</span>
+        <span class="tag muted" id="userTag" title="当前登录用户"></span>
+        <button class="btn sm" id="btnChangePwd" onclick="openChangePwd()" title="修改当前账号密码">修改密码</button>
+        <button class="btn sm" id="btnLogout" onclick="logout()" title="退出登录">退出</button>
         <button class="btn sm" onclick="reloadAll()">刷新</button>
       </div>
     </header>

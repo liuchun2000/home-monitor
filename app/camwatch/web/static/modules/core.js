@@ -1,6 +1,6 @@
 /* 核心设施：全局状态 S、DOM/转义工具、鉴权与 api() 封装、toast。 */
 
-export const S = { spaces: [], cameras: [], rules: [], status: [], incidents: [], selectedIds: new Set(), faces: null, view: 'status', editing: null, editingCamera: null, editingNoteId: null, annIds: null, timer: null, cooldownTimer: null, stub: false, liveTimer: null, liveCameraId: null, liveObjectUrl: null, liveBusy: false, dashIds: [], dashUrls: {}, dashBusy: {}, dashTimer: null, incPage: 1, incPageSize: 50, incTotal: 0, incSort: 'ts_desc', preview: { mode: 'snapshot', hls_base_url: '' }, liveHls: null, liveHlsFallbackTimer: null, dashHls: {}, dashHlsFallback: {}, clipObjectUrl: null };
+export const S = { spaces: [], cameras: [], rules: [], status: [], incidents: [], selectedIds: new Set(), faces: null, view: 'status', editing: null, editingCamera: null, editingNoteId: null, annIds: null, timer: null, cooldownTimer: null, stub: false, liveTimer: null, liveCameraId: null, liveObjectUrl: null, liveBusy: false, dashIds: [], dashUrls: {}, dashBusy: {}, dashTimer: null, incPage: 1, incPageSize: 50, incTotal: 0, incSort: 'ts_desc', preview: { mode: 'snapshot', hls_base_url: '' }, liveHls: null, liveHlsFallbackTimer: null, dashHls: {}, dashHlsFallback: {}, clipObjectUrl: null, csrf: '', user: '' };
 
 export const $ = (id) => document.getElementById(id);
 export const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -32,17 +32,44 @@ export function toast(msg, bad) {
   t._h = setTimeout(() => t.classList.remove('on'), 2600);
 }
 
-export function token() { return localStorage.getItem('camwatch_token') || ''; }
+/* 登录凭证由 HttpOnly 会话 Cookie 承载（浏览器自动随同源请求携带），
+   CSRF 令牌仅放内存（登录/me 响应下发，写请求通过 X-CSRF-Token 头带回）。 */
 export function authHeaders() {
   const h = { 'Content-Type': 'application/json' };
-  if (token()) h['Authorization'] = 'Bearer ' + token();
+  if (S.csrf) h['X-CSRF-Token'] = S.csrf;
   return h;
 }
+
+let _authHandler = null;
+/* 由 auth 模块注册：会话失效(401)/需首登改密(403) 时统一回到登录/改密界面。 */
+export function setAuthHandler(fn) { _authHandler = fn; }
+export function handleUnauthorized(forceChange) {
+  S.csrf = '';
+  S.user = '';
+  if (_authHandler) { try { _authHandler(!!forceChange); } catch (e) {} }
+}
+
 export async function api(path, opts = {}) {
-  const res = await fetch(path, { ...opts, headers: { ...authHeaders(), ...(opts.headers || {}) } });
+  const res = await fetch(path, {
+    credentials: 'same-origin', ...opts,
+    headers: { ...authHeaders(), ...(opts.headers || {}) },
+  });
   if (res.status === 401) {
-    const t = await uiPrompt('需要 API 令牌（CAMWATCH_API_TOKEN），请输入：', token(), { title: 'API 令牌', inputType: 'password', placeholder: 'Bearer token' });
-    if (t && t.trim()) { localStorage.setItem('camwatch_token', t.trim()); return api(path, opts); }
+    if (String(path).startsWith('/api/auth/login')) {
+      let detail = '登录失败';
+      try { detail = (await res.json()).detail || detail; } catch (e) {}
+      throw new Error(detail);
+    }
+    handleUnauthorized(false);
+    throw new Error('未登录或会话已失效');
+  }
+  if (res.status === 403) {
+    let detail = res.statusText || '无权限';
+    try { detail = (await res.clone().json()).detail || detail; } catch (e) {}
+    if (detail.includes('首次登录必须修改密码')) {
+      handleUnauthorized(true);
+      throw new Error(detail);
+    }
   }
   if (!res.ok) {
     let detail = res.statusText;
@@ -153,7 +180,8 @@ export function lazyLoadImages(selector, urlOf) {
     if (img._lazyLoaded) return;
     img._lazyLoaded = true;
     try {
-      const res = await fetch(urlOf(img), { headers: authHeaders() });
+      const res = await fetch(urlOf(img), { headers: authHeaders(), credentials: 'same-origin' });
+      if (res.status === 401) { handleUnauthorized(false); img.style.display = 'none'; return; }
       if (!res.ok) { img.style.display = 'none'; return; }
       const url = URL.createObjectURL(await res.blob());
       if (img._objectUrl) URL.revokeObjectURL(img._objectUrl);

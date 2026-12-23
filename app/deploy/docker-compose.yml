@@ -6,8 +6,9 @@
 #   # 需要 MQTT 通知时再加 profile：... --profile mqtt up -d
 #
 # 持久化：宿主机 app/data/ 挂载到 /app/data（db/evidence/clips/known_faces/models/test_videos）。
-# 安全边界：默认只把 8080 映射到宿主机；局域网访问请配置 CAMWATCH_API_TOKEN 并自行限制来源，
-#           不要在公网裸奔（当前版本无多用户/HTTPS，建议只在内网或 VPN 后使用）。
+# 安全边界：默认只把 8080 映射到宿主机；已内置单管理员登录鉴权（admin/admin 首登强制改密，
+#           会话 Cookie + CSRF，可选 CAMWATCH_API_TOKEN 服务令牌）；仍无多角色/HTTPS，
+#           不要在公网裸奔（建议只在内网或 VPN 后使用）。
 services:
   camwatch:
     build:

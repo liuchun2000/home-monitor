@@ -32,8 +32,11 @@ OpenCV 拉流取帧 → YOLO 关联物检测 → 确定性初筛（姿态 / 人�
 
 ## 安全边界（使用前必读）
 
-- 默认只监听 `127.0.0.1`（`CAMWATCH_HOST`）；需要局域网访问时必须显式改监听地址，**并务必设置 `CAMWATCH_API_TOKEN`**，建议置于反向代理 + HTTPS 之后。
-- 应用**无多用户/角色体系、无 HTTPS 与 CSRF 防护**，`CAMWATCH_API_TOKEN` 是单一共享令牌；RTSP / VLM / MQTT 凭据以明文保存在 `.env` 中。
+- 默认只监听 `127.0.0.1`（`CAMWATCH_HOST`）；需要局域网访问时显式改监听地址，建议置于反向代理 + HTTPS 之后。
+- **登录鉴权（方案 A，默认开启）**：独立登录页 `/login`（未登录访问首页自动跳转）；首次启动自动创建管理员 `admin / admin`，首次登录强制修改密码；浏览器走 HttpOnly + SameSite=Lax 会话 Cookie，写请求校验 CSRF 令牌。
+- **服务令牌**：`CAMWATCH_API_TOKEN` 非空时，curl / `scripts/sync_rules.py` / 容器健康检查可带 `Authorization: Bearer <token>`（兼容 `X-API-Key`），免 CSRF、不受用户改密影响。
+- **忘记密码**：在 `app/` 下运行 `.venv/bin/python scripts/reset_admin_password.py` 可把管理员重置回 `admin/admin`（恢复首次登录强制改密、解除失败锁定、吊销全部旧会话），无需停服务。
+- 应用仍**无多用户/角色体系、无 HTTPS**；RTSP / VLM / MQTT 凭据以明文保存在 `.env` 中。MediaMTX 的 HLS(8888)/RTSP(8554) 默认匿名可读，对外暴露前请按 `docs/MEDIAMTX_GUIDE.md` 收紧。
 - **仅适合本机或可信内网使用**，请勿直接暴露到公网。
 
 ## 快速开始
@@ -127,7 +130,7 @@ cd app
 .venv/bin/python -m pytest -q
 .venv/bin/python -m ruff check .
 .venv/bin/python -m mypy camwatch
-# 当前基线（2026-12-23）：256 collected, 255 passed, 1 skipped（需要真实 MQTT broker 的 --live 用例）
+# 当前基线（2026-12-23）：265 collected, 264 passed, 1 skipped（需要真实 MQTT broker 的 --live 用例）
 
 # 有本机 MQTT broker 时手动补跑 --live 回环（默认 127.0.0.1:60102，可用 CAMWATCH_MQTT_HOST/PORT 覆盖）
 .venv/bin/python tests/test_mqtt_notify.py --live

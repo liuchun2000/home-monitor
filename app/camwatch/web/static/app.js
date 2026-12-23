@@ -7,6 +7,7 @@
 不引入打包器，浏览器原生 import 直接加载。
 */
 import * as core from './modules/core.js';
+import * as auth from './modules/auth.js';
 import * as media from './modules/media.js';
 import * as dashboard from './modules/dashboard.js';
 import * as routing from './modules/routing.js';
@@ -26,7 +27,7 @@ const { loadRuleDefaults } = rules;
 const { loadView } = routing;
 
 /* 暴露给 HTML 内联事件处理器 / 动态渲染的 onclick 字符串（拆分前为全局函数）。 */
-const MODULES = { core, media, dashboard, routing, status, spaces, cameras, onvif, rules, incidents, faces, evaluation };
+const MODULES = { core, auth, media, dashboard, routing, status, spaces, cameras, onvif, rules, incidents, faces, evaluation };
 for (const mod of Object.values(MODULES)) {
   for (const [name, value] of Object.entries(mod)) {
     if (typeof value === 'function') window[name] = value;
@@ -82,12 +83,19 @@ async function reloadAll() {
     $('modeTag').className = 'tag ' + (h.stub ? 'warn' : 'ok');
     $('modeTag').textContent = h.stub ? '演示模式 (stub)' : '真实模式';
     $('queueTag').outerHTML = queueTagHtml(h.vlm_queue);
-  } catch (e) { $('modeTag').textContent = '后端未就绪'; }
-  [S.spaces, S.cameras, S.rules] = await Promise.all([
-    api('/api/spaces'), api('/api/cameras'), api('/api/rules'), loadRuleDefaults(),
-  ]);
-  fillSpaceSelect();
-  loadView();
+  } catch (e) {
+    $('modeTag').textContent = '后端未就绪';
+  }
+  try {
+    [S.spaces, S.cameras, S.rules] = await Promise.all([
+      api('/api/spaces'), api('/api/cameras'), api('/api/rules'), loadRuleDefaults(),
+    ]);
+    fillSpaceSelect();
+    loadView();
+  } catch (e) {
+    /* 401/403 已由 core.js 统一回调切到登录或改密界面；此处不再抛出未处理拒绝 */
+  }
 }
 
-reloadAll();
+/* 先探测登录态：未登录/首登未改密时停留在登录遮罩，通过后才加载业务数据。 */
+auth.bootAuth();

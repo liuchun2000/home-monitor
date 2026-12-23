@@ -748,7 +748,9 @@ curl -s localhost:8080/api/faces | python3 -m json.tool
 | `CAMWATCH_ROI_PAD` | `1.2` | 人框外扩倍数 |
 | `CAMWATCH_ROI_MIN_GAIN` | `0.5` | 人框占画面 ≥50% 时不裁剪 |
 | `CAMWATCH_HOST` | `127.0.0.1` | 监听地址（默认只监听本机） |
-| `CAMWATCH_API_TOKEN` | 空 | 非空时启用 Bearer 令牌鉴权，保护全部 `/api` 与证据图接口 |
+| `CAMWATCH_AUTH_ENABLED` | `1` | 登录鉴权总开关（默认开启；仅测试/排障时置 0，生产勿关） |
+| `CAMWATCH_SESSION_TTL_S` | `86400` | 浏览器会话 Cookie 有效期（秒）；`0`=不过期（浏览器会话 Cookie） |
+| `CAMWATCH_API_TOKEN` | 空 | 非空时启用服务级 Bearer 令牌（脚本/健康检查用，免 CSRF，不受改密影响）；留空不会关闭登录鉴权 |
 | `CAMWATCH_PORT` | `8080` | 监听端口 |
 | `CAMWATCH_AUTO_START` | `1` | 自动启动管道 |
 | `CAMWATCH_LOG_LEVEL` | `INFO` | 日志级别 |
@@ -846,7 +848,7 @@ cd app
 .venv/bin/python -m pytest -q
 .venv/bin/python -m ruff check .
 .venv/bin/python -m mypy camwatch
-# 当前基线（2026-12-23）：256 collected, 255 passed, 1 skipped（需要真实 MQTT broker 的 --live 用例）
+# 当前基线（2026-12-23）：265 collected, 264 passed, 1 skipped（需要真实 MQTT broker 的 --live 用例）
 # 或指定文件：
 .venv/bin/python -m pytest -q tests/test_pipeline.py tests/test_pose_face.py \
   tests/test_prefetch_roi.py tests/test_recording.py tests/test_notify_policy.py \
@@ -892,7 +894,7 @@ cd app
 
 ## 12. 安全与隐私
 
-- camwatch 默认只监听 `127.0.0.1`，**没有角色权限与 CSRF 防护**，但已支持可选的 Bearer 令牌鉴权：设置 `CAMWATCH_API_TOKEN` 后，全部 `/api`、API 文档与证据图接口都需要 `Authorization: Bearer <token>`，管理页首次访问会提示输入并记在浏览器本地。需要局域网/外网访问时务必同时设置 `CAMWATCH_HOST` 与令牌，或走带认证的反向代理 / VPN，**不要直接裸露 8080**。
+- camwatch 默认只监听 `127.0.0.1`。**默认开启登录鉴权（方案 A）**：未登录访问首页会跳转到独立登录页 `/login`；首次启动自动创建管理员 `admin / admin`，首次登录强制修改密码（至少 8 位、不能与用户名相同）；之后浏览器走 HttpOnly + SameSite=Lax 会话 Cookie，写请求自动附带 `X-CSRF-Token`，会话默认 24 小时有效（`CAMWATCH_SESSION_TTL_S` 可调，0=不过期）。全部 `/api`（除 `/api/health` 与 `/api/auth/login|me|logout`）与 API 文档都需登录。curl/脚本可用 `Authorization: Bearer <CAMWATCH_API_TOKEN>`（兼容 `X-API-Key`）免登录调用且免 CSRF。忘记管理员密码可在 `app/` 下执行 `.venv/bin/python scripts/reset_admin_password.py` 重置回 `admin/admin`（恢复强制改密、解除锁定、吊销旧会话）。当前为单管理员、无角色权限与 HTTPS；需要局域网/外网访问时请配合 `CAMWATCH_HOST` 与 VPN/HTTPS 反向代理，**不要直接裸露 8080**；MediaMTX 的 HLS(8888)/RTSP(8554) 默认匿名可读，需另行加固。
 - `.env` 含 RTSP 密码 / VLM Key，不要提交 Git；仓库已有 `.env.example` 供参考。
 - 本地 Ollama 让截图不出户；云端 VLM 会把图发到第三方，家庭场景优先本地。
 - 卫生间建议只开摔倒/漏水规则，不要开陌生人等 VLM 描述类规则。

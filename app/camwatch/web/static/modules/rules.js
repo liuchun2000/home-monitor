@@ -1,5 +1,5 @@
 /* 事件规则：列表、表单渲染（RLM 字段元数据）、校验与保存。 */
-import { $, S, api, esc, toast, token, uiConfirm } from './core.js';
+import { $, S, api, esc, toast, uiConfirm } from './core.js';
 
 /* ---------------- rules ---------------- */
 export async function loadRules() {

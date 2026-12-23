@@ -29,7 +29,7 @@ docker compose -f deploy/docker-compose.yml --env-file .env logs -f camwatch oll
 | `emqx` | 可选 MQTT broker（`--profile mqtt`） | 1883、18083 |
 | `ollama-init` | 一次性拉取 VLM 模型 | 无 |
 
-容器入口会以 root 准备 `/app/data` 子目录并 `chown` 给 `camwatch`（uid 10001）后降权运行；启动前等待 Ollama（`CAMWATCH_WAIT_OLLAMA=1`）并执行 `--check`（`CAMWATCH_ENTRYPOINT_CHECK=1`，失败不阻塞启动）。健康检查请求 `http://127.0.0.1:8080/api/health`，设置了 `CAMWATCH_API_TOKEN` 时自动带 Bearer 头。
+容器入口会以 root 准备 `/app/data` 子目录并 `chown` 给 `camwatch`（uid 10001）后降权运行；启动前等待 Ollama（`CAMWATCH_WAIT_OLLAMA=1`）并执行 `--check`（`CAMWATCH_ENTRYPOINT_CHECK=1`，失败不阻塞启动）。健康检查请求 `http://127.0.0.1:8080/api/health`（该端点免登录放行）；需要脚本访问时可设置 `CAMWATCH_API_TOKEN` 并使用 Bearer 头。
 
 ## 数据持久化
 
@@ -71,8 +71,9 @@ docker compose -f deploy/docker-compose.yml --env-file .env --profile mqtt up -d
 
 ## 安全边界（务必阅读）
 
-- 当前版本**没有多用户/角色/HTTPS/CSRF**，只有可选 Bearer 令牌鉴权；**不要把 8080 直接暴露到公网**，建议只在内网或 VPN 后使用。
-- 局域网访问：设置 `CAMWATCH_API_TOKEN`，管理页首次提示输入令牌，全部 `/api` 请求带 `Authorization: Bearer <token>`。
+- 当前版本内置**单管理员登录鉴权**（默认 `admin/admin`，首次登录强制改密；HttpOnly 会话 Cookie + CSRF 令牌；可选服务级 Bearer 令牌），但**无多角色权限/HTTPS**；**不要把 8080 直接暴露到公网**，建议只在内网或 VPN 后使用。
+- 首次打开管理页（未登录会自动跳转到 `/login` 独立登录页）用 `admin/admin` 登录并立即修改密码；脚本/健康检查可设置 `CAMWATCH_API_TOKEN` 后用 `Authorization: Bearer <token>` 调用。
+- 注意 MediaMTX 的 HLS(8888) / RTSP(8554) 默认匿名可读，仅限可信局域网，必要时按 `docs/MEDIAMTX_GUIDE.md` 收紧认证。
 - RTSP 凭据可能明文保存在 `.env` / 数据库 `pull_url` 中，注意文件权限与备份保护。
 - `emqx` 默认账号 `admin/public` 仅用于本地调试，启用后请修改密码或关闭 18083 端口。
 - GPU：安装 nvidia-container-toolkit 后取消 `docker-compose.yml` 中 `ollama.deploy.resources` 注释；camwatch 镜像默认未配置 GPU 资源预留。

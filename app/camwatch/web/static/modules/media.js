@@ -1,5 +1,5 @@
 /* 媒体交互：证据/录像/实时监控弹窗与 HLS/快照回退逻辑。 */
-import { $, S, api, authHeaders, lazyLoadImages, toast, token, uiPrompt } from './core.js';
+import { $, S, api, authHeaders, lazyLoadImages, toast, handleUnauthorized } from './core.js';
 
 /* 证据图也走鉴权接口：用 fetch+blob，避免把令牌拼进 URL 泄漏到日志 */
 export function fillEvidenceImages() {
@@ -17,7 +17,8 @@ export async function showEvidenceModal(id) {
   img.removeAttribute('src');
   modal.classList.add('on');
   try {
-    const res = await fetch(`/api/incidents/${id}/frame`, { headers: authHeaders() });
+    const res = await fetch(`/api/incidents/${id}/frame`, { headers: authHeaders(), credentials: 'same-origin' });
+    if (res.status === 401) { handleUnauthorized(false); closeEvidenceModal(); return; }
     if (!res.ok) throw new Error(res.status === 404 ? '证据图不存在或已删除' : '证据图加载失败');
     const blob = await res.blob();
     if (img._objectUrl) URL.revokeObjectURL(img._objectUrl);
@@ -68,8 +69,9 @@ export async function openClipModal(id) {
   modal.classList.add('on');
   try {
     const res = await fetch(`/api/incidents/${encodeURIComponent(id)}/clip`, {
-      headers: authHeaders(), cache: 'no-store',
+      headers: authHeaders(), cache: 'no-store', credentials: 'same-origin',
     });
+    if (res.status === 401) { handleUnauthorized(false); closeClipModal(); return; }
     if (!res.ok) {
       let detail = '';
       try { detail = (await res.json()).detail || ''; } catch (e) {}
@@ -168,7 +170,7 @@ export async function pollLiveFrame() {
   const cid = S.liveCameraId;
   try {
     const res = await fetch(`/api/cameras/${encodeURIComponent(cid)}/snapshot`, {
-      headers: authHeaders(), cache: 'no-store',
+      headers: authHeaders(), cache: 'no-store', credentials: 'same-origin',
     });
     if (cid !== S.liveCameraId) return;   // 弹窗已关闭或切到别的摄像头，丢弃过期响应
     if (res.ok) {
@@ -187,9 +189,8 @@ export async function pollLiveFrame() {
       $('liveMsg').style.display = 'block';
       $('liveMsg').textContent = '等待实时画面…\n摄像头未启动或视频流未连接，启动后可在此观看。';
     } else if (res.status === 401) {
-      const t = await uiPrompt('需要 API 令牌（CAMWATCH_API_TOKEN），请输入：', token(), { title: 'API 令牌', inputType: 'password' });
-      if (t && t.trim()) localStorage.setItem('camwatch_token', t.trim());
-      liveStatus('需要令牌', true);
+      handleUnauthorized(false);
+      liveStatus('需要登录', true);
     } else {
       liveStatus('取帧失败 ' + res.status, true);
     }

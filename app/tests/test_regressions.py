@@ -14,7 +14,7 @@
   D8  仅命中后冷却，未命中立即回巡检
   D9  拉流探测有硬超时
   D10 单 RTSP 连接：预取与主循环共享同一取帧线程
-  D11 可选令牌鉴权
+  D11 登录鉴权 + 服务令牌 Bearer（健康检查放行、受保护接口 401/200）
   D12 overrides 白名单与类型校验
   D15 VLM 上下文预算裁帧、错误正文可观测（本地 Ollama 8 帧 400 的回归）
   D16 通用 YOLO 漏检 person 时，摔倒规则仍由姿态模型独立触发
@@ -34,6 +34,7 @@ from unittest.mock import patch
 
 import numpy as np
 
+os.environ.setdefault("CAMWATCH_AUTH_ENABLED", "0")  # 既有用例默认关闭登录鉴权
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from conftest import wait_until                             # noqa: E402
@@ -333,20 +334,25 @@ def test_d11_token_auth():
     from camwatch.api.deps import build_state, set_state
     from camwatch.api.main import create_app
 
-    s, db, space = make_env(api_token="secret-token", auto_start=False)
+    s, db, space = make_env(api_token="secret-token", auth_enabled=True, auto_start=False)
     state = build_state(s)
     set_state(state)
     app = create_app(s)
     client = TestClient(app)
-    assert client.get("/api/health").status_code == 401, "无令牌应被拒绝"
+    assert client.get("/api/health").status_code == 200, "健康检查应放行（容器探活）"
+    assert client.get("/api/cameras").status_code == 401, "无凭证访问受保护接口应被拒绝"
+    assert client.get("/docs").status_code == 401, "API 文档应受保护"
     assert client.get("/evidence/").status_code == 404, "证据目录不应再静态挂载"
     assert client.get("/").status_code == 200, "首页静态页面应放行"
     h = client.get("/api/health", headers={"Authorization": "Bearer secret-token"})
     assert h.status_code == 200 and h.json()["stub"] is False
+    assert client.get(
+        "/api/cameras", headers={"Authorization": "Bearer secret-token"}
+    ).status_code == 200, "服务令牌 Bearer 应可访问受保护接口"
     state.shutdown()
     set_state(None)
     db.close()
-    passed.append("D11 令牌鉴权（无令牌 401 / 有令牌 200）")
+    passed.append("D11 登录鉴权（健康检查放行 / 无凭证 401 / Bearer 令牌 200）")
 
 
 # --------------------------------------------------------------------------- D12

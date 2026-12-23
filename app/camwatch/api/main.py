@@ -12,18 +12,17 @@ from __future__ import annotations
 import logging
 import os
 import re
-import secrets
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import AsyncIterator
+from typing import Any, AsyncIterator
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
 
 from .. import __version__
 from ..config import Settings
 from ..logrotate import SizeTotalRotatingFileHandler
-from .deps import set_state
+from .deps import get_state, set_state
 from .routes import router as api_router
 
 logger = logging.getLogger(__name__)
@@ -116,31 +115,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app = FastAPI(title="camwatch", version=__version__, lifespan=lifespan)
     app.include_router(api_router)
 
-    # D11：可选令牌鉴权。设置 CAMWATCH_API_TOKEN 后，所有 REST、证据图、
-    # API 文档都要带 Authorization: Bearer <token>；管理页会提示输入并记在 localStorage。
-    # 首页静态 HTML 放行（不含敏感数据），证据图改走 /api/incidents/{id}/frame 接口。
-    api_token = (settings or Settings.load()).api_token
-    if api_token:
-        @app.middleware("http")
-        async def token_guard(request: Request, call_next):
-            path = request.url.path
-            protected = (
-                path.startswith("/api")
-                or path in ("/docs", "/redoc", "/openapi.json")
-            )
-            if protected:
-                provided = request.headers.get("authorization", "")
-                if provided.lower().startswith("bearer "):
-                    provided = provided[7:].strip()
-                else:
-                    provided = request.headers.get("x-api-key", "")
-                if not secrets.compare_digest(provided, api_token):
-                    return JSONResponse(
-                        {"detail": "需要 API 令牌（Authorization: Bearer <CAMWATCH_API_TOKEN>）"},
-                        status_code=401,
-                        headers={"WWW-Authenticate": "Bearer"},
-                    )
-            return await call_next(request)
+    # 登录鉴权（方案 A）：浏览器 Session Cookie + 服务令牌 Bearer 双通道。
+    # 保护全部 /api（白名单：/api/health、/api/auth/login|me|logout）与 API 文档；
+    # 页面层：未登录访问 / 重定向到独立登录页 /login（已登录访问 /login 回首页）。
+    # CAMWATCH_AUTH_ENABLED=0 仅用于测试/排障关闭。
+    auth_settings = settings or Settings.load()
+    if auth_settings.auth_enabled:
+        from .authn import make_auth_guard
+
+        app.middleware("http")(make_auth_guard(auth_settings))
 
     # 证据图目录仍由 worker 写盘，但只通过 /api/incidents/{id}/frame 鉴权后读取
     evidence_dir = Path((settings or Settings.load()).evidence_dir)
@@ -150,9 +133,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # 阶段4 把 app.js 从经典脚本改成 ES module，若浏览器还留着旧的 app.js（旧响应带
     # max-age=86400，不会重校验），新 HTML 以 type=module 加载旧脚本会因作用域变化导致
     # 所有内联 onclick 失效；?v= 变化可强制越过这类旧缓存。
-    def _index_html() -> HTMLResponse:
-        html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
-        for url, rel in (("/static/app.js", "static/app.js"), ("/static/style.css", "static/style.css")):
+    def _page_html(filename: str, *assets: tuple[str, str]) -> HTMLResponse:
+        html = (WEB_DIR / filename).read_text(encoding="utf-8")
+        for url, rel in assets:
             try:
                 ver = int((WEB_DIR / rel).stat().st_mtime)
             except OSError:
@@ -160,9 +143,41 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             html = html.replace(f'"{url}"', f'"{url}?v={ver}"')
         return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
 
+    def _page_ctx(request: Request) -> Any:
+        from .authn import resolve_auth
+
+        return resolve_auth(request, auth_settings, get_state().db)
+
     @app.get("/", include_in_schema=False)
-    def index() -> HTMLResponse:
-        return _index_html()
+    def index(request: Request) -> Response:
+        """管理页：启用鉴权时未登录跳转 /login；首登未改密也先回登录页改密。"""
+        if auth_settings.auth_enabled:
+            ctx = _page_ctx(request)
+            if not ctx.authenticated:
+                return RedirectResponse("/login", status_code=302)
+            if ctx.user is not None and ctx.user.must_change_password:
+                return RedirectResponse("/login?change=1", status_code=302)
+        return _page_html(
+            "index.html",
+            ("/static/app.js", "static/app.js"),
+            ("/static/style.css", "static/style.css"),
+        )
+
+    @app.get("/login", include_in_schema=False)
+    def login_page(request: Request, change: str = "") -> Response:
+        """独立登录 / 改密页；已正常登录访问则回首页，?change=1 时允许已登录用户改密。"""
+        if not auth_settings.auth_enabled:
+            return RedirectResponse("/", status_code=302)
+        ctx = _page_ctx(request)
+        if ctx.authenticated:
+            must_change = ctx.user is not None and ctx.user.must_change_password
+            if not must_change and change != "1":
+                return RedirectResponse("/", status_code=302)
+        return _page_html(
+            "login.html",
+            ("/static/style.css", "static/style.css"),
+            ("/static/login.js", "static/login.js"),
+        )
 
     @app.get("/favicon.ico", include_in_schema=False)
     def favicon() -> FileResponse:
@@ -194,6 +209,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return FileResponse(
             WEB_DIR / "static" / "app.js", media_type="application/javascript",
             # 阶段4：app.js 变为 ES module 入口，禁缓存避免旧经典脚本残留
+            headers={"Cache-Control": "no-cache"},
+        )
+
+    @app.get("/static/login.js", include_in_schema=False)
+    def login_js() -> FileResponse:
+        return FileResponse(
+            WEB_DIR / "static" / "login.js", media_type="application/javascript",
             headers={"Cache-Control": "no-cache"},
         )
 
