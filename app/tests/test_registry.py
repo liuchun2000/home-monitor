@@ -1,9 +1,10 @@
-"""组件注册点验收：内置实现 + 第三方 entry_points 注入检测器（B2）。"""
+"""组件注册点验收：五类内置实现 + 第三方 entry_points 注入（B2/B3）。"""
 
 from __future__ import annotations
 
 import importlib
 import importlib.metadata
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -13,7 +14,9 @@ import pytest
 from camwatch import registry
 from camwatch.api.deps import build_state
 from camwatch.config import Settings
+from camwatch.notify import NoopNotifier
 from camwatch.vision.detector import Detection, YoloDetector
+from camwatch.vision.vlm import VlmClient
 
 passed: list[str] = []
 
@@ -90,9 +93,140 @@ def test_entry_point_detector_in_build_state(monkeypatch: pytest.MonkeyPatch) ->
     passed.append("外部 entry_points 检测器被 build_state 装配")
 
 
+def test_builtin_defaults_registered() -> None:
+    """五类组件的默认实现均已注册，且解析默认实现不加载重依赖。"""
+    assert set(registry.DEFAULT_IMPL) == {"detector", "vlm", "pose", "face", "notifier"}
+    for kind, name in registry.DEFAULT_IMPL.items():
+        assert name in registry.available(kind), f"默认实现 {kind}.{name} 未注册"
+    s = Settings(
+        db_path=":memory:", evidence_dir=".", face_dir=".", clips_dir=".",
+        mqtt_enabled=False, auto_start=False,
+    )
+    vlm = registry.resolve("vlm", "", default=registry.DEFAULT_IMPL["vlm"])(s)
+    assert isinstance(vlm, VlmClient)
+    notifier = registry.resolve("notifier", "", default=registry.DEFAULT_IMPL["notifier"])(s)
+    assert isinstance(notifier, NoopNotifier)
+    # 在干净子进程中验收延迟导入，避免受同会话中其他测试已加载模块的影响
+    subprocess.run(
+        [
+            sys.executable, "-c",
+            "import sys; from camwatch import registry; "
+            "assert not {'ultralytics', 'insightface', 'paho'} & set(sys.modules)",
+        ],
+        cwd=str(Path(__file__).resolve().parents[1]),
+        check=True,
+    )
+    passed.append("五类内置默认实现注册与延迟导入")
+
+
+def _clean_impl_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("CAMWATCH_STUB", raising=False)
+    for kind in registry.DEFAULT_IMPL:
+        monkeypatch.delenv(f"CAMWATCH_{kind.upper()}_IMPL", raising=False)
+
+
+def test_entry_point_all_component_kinds_in_build_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    """外部包可通过 entry_points 一次替换 vlm/pose/face/notifier。"""
+    tmp = Path(tempfile.mkdtemp(prefix="camwatch-ep-all-"))
+    plugin = tmp / "fake_camwatch_all.py"
+    plugin.write_text(
+        "class FakeVlm:\n"
+        "    def analyze(self, *a, **kw):\n"
+        "        return None\n"
+        "class FakePose:\n"
+        "    pass\n"
+        "class FakeFace:\n"
+        "    pass\n"
+        "class FakeNotifier:\n"
+        "    def publish(self, *a, **kw):\n"
+        "        pass\n"
+        "    def close(self):\n"
+        "        pass\n"
+        "def build_vlm(settings): return FakeVlm()\n"
+        "def build_pose(settings): return FakePose()\n"
+        "def build_face(settings): return FakeFace()\n"
+        "def build_notifier(settings): return FakeNotifier()\n",
+        encoding="utf-8",
+    )
+    dist_info = tmp / "fake_camwatch_all-0.1.dist-info"
+    dist_info.mkdir()
+    (dist_info / "entry_points.txt").write_text(
+        "[camwatch.components]\n"
+        "vlm.acme = fake_camwatch_all:build_vlm\n"
+        "pose.acme = fake_camwatch_all:build_pose\n"
+        "face.acme = fake_camwatch_all:build_face\n"
+        "notifier.acme = fake_camwatch_all:build_notifier\n",
+        encoding="utf-8",
+    )
+
+    _clean_impl_env(monkeypatch)
+    for kind in ("vlm", "pose", "face", "notifier"):
+        monkeypatch.setenv(f"CAMWATCH_{kind.upper()}_IMPL", "acme")
+    monkeypatch.syspath_prepend(str(tmp))
+    importlib.invalidate_caches()
+
+    for kind in ("vlm", "pose", "face", "notifier"):
+        assert "acme" in registry.available(kind)
+    state = build_state(
+        Settings(
+            db_path=str(tmp / "ep.db"),
+            evidence_dir=str(tmp / "ev"),
+            face_dir=str(tmp / "faces"),
+            clips_dir=str(tmp / "clips"),
+            clips_enabled=False,
+            face_enabled=True,
+            pose_enabled=True,
+            auto_start=False,
+            stream_buffer_s=0.0,
+        )
+    )
+    try:
+        assert not state.component_errors, state.component_errors
+        assert type(state.vlm_executor.inner).__name__ == "FakeVlm"
+        assert type(state.pose).__name__ == "FakePose"
+        assert type(state.face).__name__ == "FakeFace"
+        assert type(state.notifier._inner).__name__ == "FakeNotifier"
+    finally:
+        state.shutdown()
+    passed.append("外部 entry_points 的 vlm/pose/face/notifier 被 build_state 装配")
+
+
+def test_unknown_impl_records_error_and_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    """未知实现名写入 component_errors；关键组件退回默认，可选组件置 None。"""
+    tmp = Path(tempfile.mkdtemp(prefix="camwatch-ep-bad-"))
+    _clean_impl_env(monkeypatch)
+    for kind in ("vlm", "notifier", "face"):
+        monkeypatch.setenv(f"CAMWATCH_{kind.upper()}_IMPL", "no_such_impl")
+    state = build_state(
+        Settings(
+            db_path=str(tmp / "bad.db"),
+            evidence_dir=str(tmp / "ev"),
+            face_dir=str(tmp / "faces"),
+            clips_dir=str(tmp / "clips"),
+            clips_enabled=False,
+            face_enabled=True,
+            pose_enabled=False,
+            mqtt_enabled=False,
+            auto_start=False,
+            stream_buffer_s=0.0,
+        )
+    )
+    try:
+        for kind in ("vlm", "notifier", "face"):
+            assert kind in state.component_errors
+            assert "no_such_impl" in state.component_errors[kind]
+        assert isinstance(state.vlm_executor.inner, VlmClient)
+        assert isinstance(state.notifier._inner, NoopNotifier)
+        assert state.face is None
+    finally:
+        state.shutdown()
+    passed.append("未知实现记录错误并退回默认/关闭")
+
+
 def main() -> None:
     test_builtin_detector_resolve()
     test_register_and_unknown_impl()
+    test_builtin_defaults_registered()
     print("ALL PASS: 组件注册点")
 
 

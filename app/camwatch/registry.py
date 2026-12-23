@@ -1,10 +1,11 @@
 """组件注册点：内置实现 + 第三方包 entry_points 扩展点。
 
-第三方无需修改 camwatch 代码即可替换检测器（B2 已接入）等组件：
+第三方无需修改 camwatch 代码即可替换检测器、VLM、姿态、人脸或通知器：
 
     # 第三方包的 pyproject.toml
     [project.entry-points."camwatch.components"]
     detector.acme = "acme_camwatch:build_detector"
+    vlm.acme = "acme_camwatch:build_vlm"
 
     # 第三方包中的工厂函数，签名 (settings) -> 组件实例
     def build_detector(settings):
@@ -14,7 +15,8 @@
     CAMWATCH_DETECTOR_IMPL=acme
 
 entry_points 名称约定为 `<kind>.<name>`，如 `detector.acme`。
-resolve() 先查内置注册表，再查 entry_points；名称为空时使用 default 内置实现。
+resolve() 先查内置注册表，再查 entry_points；名称为空时使用 DEFAULT_IMPL 中的默认实现。
+所有内置工厂都延迟导入重依赖，导入本模块不会加载 ultralytics / insightface / paho。
 """
 
 from __future__ import annotations
@@ -25,6 +27,15 @@ from typing import Any, Callable
 ENTRY_POINT_GROUP = "camwatch.components"
 Factory = Callable[[Any], Any]
 _BUILTIN: dict[str, dict[str, Factory]] = {}
+
+# 五类可插拔组件的默认实现名（与 .env.example 中的 *_impl 注释一致）
+DEFAULT_IMPL: dict[str, str] = {
+    "detector": "yolo",
+    "vlm": "openai_compatible",
+    "pose": "yolo",
+    "face": "insightface",
+    "notifier": "mqtt",
+}
 
 
 def register(kind: str, name: str, factory: Factory) -> None:
@@ -78,4 +89,72 @@ def _build_yolo_detector(settings: Any) -> Any:
     )
 
 
+def _build_vlm_client(settings: Any) -> Any:
+    """默认 VLM：OpenAI 兼容 HTTP 客户端。"""
+    from .vision.vlm import VlmClient
+
+    return VlmClient(
+        settings.vlm_base_url, settings.vlm_api_key, settings.vlm_model, settings.vlm_timeout_s,
+        settings.jpeg_quality,
+        context_tokens=settings.vlm_context_tokens,
+        tokens_per_image=settings.vlm_tokens_per_image,
+        prompt_tokens=settings.vlm_prompt_tokens,
+        output_reserve_tokens=settings.vlm_output_reserve_tokens,
+        context_overflow_retries=settings.vlm_context_overflow_retries,
+        response_format=settings.vlm_response_format,
+    )
+
+
+def _build_yolo_pose(settings: Any) -> Any:
+    """默认姿态估计：延迟导入 ultralytics。"""
+    from .vision.pose import YoloPoseEstimator
+
+    return YoloPoseEstimator(
+        settings.pose_model,
+        settings.pose_conf,
+        settings.pose_device,
+        fall_threshold=settings.pose_fall_threshold,
+        use_roi=settings.roi_enabled,
+        roi_pad=settings.roi_pad,
+        roi_min_gain_ratio=settings.roi_min_gain_ratio,
+    )
+
+
+def _build_insightface(settings: Any) -> Any:
+    """默认人脸比对：先确认可选依赖已安装，再延迟构造识别器。"""
+    import insightface  # noqa: F401
+    import onnxruntime  # noqa: F401
+    from .vision.face import InsightFaceRecognizer
+
+    return InsightFaceRecognizer(
+        settings.face_dir,
+        threshold=settings.face_threshold,
+        model_name=settings.face_model,
+        det_size=settings.face_det_size,
+        min_face_px=settings.face_min_px,
+        det_threshold=settings.face_det_threshold,
+        min_similarity=settings.face_min_similarity,
+        use_roi=settings.roi_enabled,
+        roi_pad=settings.roi_pad,
+        roi_min_gain_ratio=settings.roi_min_gain_ratio,
+        roi_min_side=settings.roi_min_side,
+        roi_max_scale=settings.roi_max_scale,
+        roi_face_boost=settings.roi_face_boost,
+        roi_face_boost_min_side=settings.roi_face_boost_min_side,
+        roi_face_boost_max_scale=settings.roi_face_boost_max_scale,
+        roi_face_boost_trigger_px=settings.roi_face_boost_trigger_px,
+    )
+
+
+def _build_mqtt_notifier(settings: Any) -> Any:
+    """默认通知器：未启用或依赖缺失时由 build_notifier 返回 NoopNotifier。"""
+    from .notify import build_notifier
+
+    return build_notifier(settings)
+
+
 register("detector", "yolo", _build_yolo_detector)
+register("vlm", "openai_compatible", _build_vlm_client)
+register("pose", "yolo", _build_yolo_pose)
+register("face", "insightface", _build_insightface)
+register("notifier", "mqtt", _build_mqtt_notifier)

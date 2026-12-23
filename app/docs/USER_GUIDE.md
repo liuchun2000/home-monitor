@@ -334,14 +334,15 @@ camwatch --check                       # 与 python -m camwatch.cli --check 等�
 
 `requirements.txt` 是全量运行时依赖锁定，`requirements-dev.txt` 是轻量测试依赖（供 CI 使用），两者的版本与 `pyproject.toml` 分组保持一致；版本号统一取自 `camwatch/__init__.py` 的 `__version__`。
 
-替换检测器无需修改 `camwatch/api/deps.py`：`camwatch/registry.py` 先查内置实现，再查 `importlib.metadata.entry_points(group="camwatch.components")`，注册名约定为 `<kind>.<name>`。第三方包声明：
+替换组件无需修改 `camwatch/api/deps.py`：`camwatch/registry.py` 先查内置实现，再查 `importlib.metadata.entry_points(group="camwatch.components")`，注册名约定为 `<kind>.<name>`。支持 `detector` / `vlm` / `pose` / `face` / `notifier` 五类，工厂签名统一为 `(settings) -> 组件实例`。第三方包声明：
 
 ```toml
 [project.entry-points."camwatch.components"]
 detector.acme = "acme_camwatch:build_detector"
+vlm.acme = "acme_camwatch:build_vlm"
 ```
 
-再在 `.env` 设置 `CAMWATCH_DETECTOR_IMPL=acme`（工厂签名 `(settings) -> Detector`）。`CAMWATCH_VLM_IMPL` / `CAMWATCH_POSE_IMPL` / `CAMWATCH_FACE_IMPL` / `CAMWATCH_NOTIFIER_IMPL` 已在 `.env.example` 预留，当前版本仅 `detector_impl` 生效；装配失败会记入 `component_errors` 并退回默认实现。验收用例见 `tests/test_registry.py`。
+再在 `.env` 设置对应的 `CAMWATCH_<KIND>_IMPL=acme`（默认实现见 [8. 完整配置项参考](#8-完整配置项参考)）。装配失败会记入 `component_errors`：关键组件退回默认实现，可选初筛（pose/face）置 None 退回 P0 行为；演示模式（`CAMWATCH_STUB=1`）固定使用 Stub 视觉组件。验收用例见 `tests/test_registry.py`。
 
 ---
 
@@ -755,11 +756,11 @@ curl -s localhost:8080/api/faces | python3 -m json.tool
 | `CAMWATCH_LOG_BACKUP_COUNT` | `5` | 保留备份个数上限 |
 | `CAMWATCH_LOG_TOTAL_MAX_BYTES` | `52428800` | 所有日志文件总大小上限 |
 | `CAMWATCH_STUB` | 未设置 | 设为 `1` 启用演示模式 |
-| `CAMWATCH_DETECTOR_IMPL` | 空（默认 `yolo`） | 组件扩展点：第三方通过 `camwatch.components` entry_points 注册的检测器名（当前已生效，见 [4.6](#46-二次开发可安装包与组件扩展)） |
-| `CAMWATCH_VLM_IMPL` | 空（默认 `openai_compatible`） | 预留组件扩展点 |
-| `CAMWATCH_POSE_IMPL` | 空（默认 `yolo`） | 预留组件扩展点 |
-| `CAMWATCH_FACE_IMPL` | 空（默认 `insightface`） | 预留组件扩展点 |
-| `CAMWATCH_NOTIFIER_IMPL` | 空（默认 `mqtt`） | 预留组件扩展点 |
+| `CAMWATCH_DETECTOR_IMPL` | 空（默认 `yolo`） | 组件扩展点：第三方通过 `camwatch.components` entry_points 注册的检测器名（见 [4.6](#46-二次开发可安装包与组件扩展)） |
+| `CAMWATCH_VLM_IMPL` | 空（默认 `openai_compatible`） | 组件扩展点：`vlm.<name>` 注册的 VLM 分析器名 |
+| `CAMWATCH_POSE_IMPL` | 空（默认 `yolo`） | 组件扩展点：`pose.<name>` 注册的姿态估计器名 |
+| `CAMWATCH_FACE_IMPL` | 空（默认 `insightface`） | 组件扩展点：`face.<name>` 注册的人脸识别器名 |
+| `CAMWATCH_NOTIFIER_IMPL` | 空（默认 `mqtt`） | 组件扩展点：`notifier.<name>` 注册的通知器名 |
 
 回滚 P1 增强无需改代码：
 
