@@ -42,11 +42,16 @@ REST 路由有两种接入方式：
 
 ## 2. 公开契约与版本
 
-**所有插件只应导入 `camwatch.plugins` 与 `camwatch.registry`**，不要依赖 `camwatch.vision.*`、`camwatch.pipeline.*`、`camwatch.api.*` 等内部实现路径（它们是 0.x 阶段可重构的内部结构）。
+**所有插件只应导入 `camwatch.plugins`（或 `camwatch.contracts`）与 `camwatch.registry`**，不要依赖 `camwatch.vision.*`、`camwatch.pipeline.*`、`camwatch.api.*`、`camwatch.notify*` 等内部实现路径（它们是 0.x 阶段可重构的内部结构）。
+
+公开契约的**单一定义源**是 `camwatch.contracts`：十类组件的 Protocol 与数据模型均定义于此，内部实现模块反向导入并 re-export，因此 0.x 重构内部包路径不会改变公开符号的身份与签名。`camwatch.plugins` 是面向插件作者的稳定门面（re-export `camwatch.contracts` 与插件配置工具），两者导出的契约对象为同一对象（`is` 相同）。
+
+工厂参数类型注解请使用只读视图协议 `SettingsView` / `CameraView` / `IncidentView` / `NotificationPolicyView`（宿主实际传入的内部对象结构化满足这些视图），不要直接导入 `camwatch.config.Settings` / `camwatch.models.Camera` / `Incident` / `NotificationPolicy`。
 
 ```python
 from camwatch.plugins import (
     CONTRACT_VERSION, COMPONENT_KINDS, Factory,
+    SettingsView, CameraView, IncidentView, NotificationPolicyView,
     Detector, Detection, TrackableDetector,
     VlmAnalyzer, VlmVerdict,
     PoseEstimator, FallAssessment,
@@ -119,13 +124,13 @@ debug = cfg.get_bool("debug", False)
 | `tracker` | `CAMWATCH_TRACKER_IMPL` | `yolo` | `track(frame, *, persist=True) -> list[Detection]`，见 `Tracker` | `CAMWATCH_TRACK_ENABLED=1` 且该路开启跟踪时构造 |
 | `clip_encoder` | `CAMWATCH_CLIP_ENCODER_IMPL` | `ffmpeg` | `write(frame)`、`close()`，见 `ClipEncoder` | 每个事件录像片段独立构造 |
 
-工厂签名（`settings` 是 `camwatch.config.Settings`，Pydantic 模型，包含全部 `CAMWATCH_*` 配置项）：
+工厂签名（`settings` 的公开只读类型见 `SettingsView`；宿主实际传入 `Settings` 对象，包含全部 `CAMWATCH_*` 配置项，插件也可通过 `plugin_config()` 读取自有配置命名空间）：
 
 | 类别 | 工厂签名 |
 |---|---|
-| `detector` / `vlm` / `pose` / `face` / `notifier` / `face_gate` / `notify_policy` | `(settings) -> 组件实例` |
-| `stream` / `tracker` | `(settings, camera) -> 实例`（`camera` 为 `camwatch.models.Camera`） |
-| `clip_encoder` | `(settings, path, width, height, fps) -> 实例` |
+| `detector` / `vlm` / `pose` / `face` / `notifier` / `face_gate` / `notify_policy` | `(settings: SettingsView) -> 组件实例` |
+| `stream` / `tracker` | `(settings: SettingsView, camera: CameraView) -> 实例` |
+| `clip_encoder` | `(settings: SettingsView, path, width, height, fps) -> 实例` |
 
 关键契约约定：
 

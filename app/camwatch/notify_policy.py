@@ -26,63 +26,15 @@ import logging
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Protocol, runtime_checkable
+from typing import Any, Callable
 
+from .contracts import NotifyDecision, NotifyPolicy
 from .models import Incident, NotificationPolicy
 from .timeutil import now_iso, now_local
 
 logger = logging.getLogger(__name__)
 
 __all__ = ["NotifyDecision", "NotifyPolicy", "DefaultNotifyPolicy"]
-
-
-@dataclass
-class NotifyDecision:
-    """单条事件的通知裁决；``deliver=True`` 才会调用内层 Notifier 发布。"""
-
-    deliver: bool = True
-    quiet: bool = False
-    suppressed: bool = False
-    dedup_skipped: bool = False
-    group_count: int = 0
-    reason: str = ""
-
-    def evidence(self) -> dict[str, Any]:
-        """写回 ``evidence.notify_decision`` 的结构化裁决（默认策略字段与旧版一致）。"""
-        data: dict[str, Any] = {
-            "quiet": self.quiet,
-            "suppressed": self.suppressed,
-            "dedup_skipped": self.dedup_skipped,
-            "group_count": self.group_count,
-        }
-        if self.reason:
-            data["reason"] = self.reason
-        return data
-
-
-@runtime_checkable
-class NotifyPolicy(Protocol):
-    """通知策略协议：可插拔的「发不发」裁决器（鸭子类型，无需继承）。"""
-
-    def bind(self, publish: Callable[[Incident], bool]) -> None:
-        """宿主注入延迟投递回调（摘要/补发）；不需要延迟投递时实现为空函数。"""
-        ...
-
-    def decide(self, incident: Incident, policy: NotificationPolicy) -> NotifyDecision:
-        """对一条事件给出裁决；应为纯决策，投递由宿主按 ``deliver`` 执行。"""
-        ...
-
-    def flush_due(self, now_mono: float | None = None) -> int:
-        """结算到期的延迟投递（如摘要），返回实际投递条数。"""
-        ...
-
-    def describe(self, camera_id: str, policy: NotificationPolicy) -> dict[str, Any]:
-        """返回该路摄像头的策略运行态，至少含 quiet_now / suppressed_today / dedup_window_s。"""
-        ...
-
-    def close(self) -> None:
-        """释放定时器等资源（应用关闭时调用）。"""
-        ...
 
 
 @dataclass

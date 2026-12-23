@@ -52,6 +52,7 @@ Factory = Callable[..., Any]  # (settings, ...) -> 组件实例；参数随 kind
 _BUILTIN: dict[str, dict[str, Factory]] = {}
 
 # 可插拔组件的默认实现名（与 .env.example 中的 *_impl 注释一致）
+# 工厂参数的公开只读注解见 camwatch.contracts.SettingsView / CameraView。
 # 算法组件（工厂签名 (settings) -> 实例）：detector/vlm/pose/face/notifier/face_gate/notify_policy
 # 结构组件（1.2 新增，工厂签名随构造上下文变化）：
 #   stream       工厂 (settings, camera) -> 流对象（read/close/health）

@@ -1,0 +1,104 @@
+"""公开契约稳定层：单一定义源、只读视图与导入隔离。"""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from camwatch import contracts, plugins
+from camwatch.config import Settings
+from camwatch.models import Camera, Incident, NotificationPolicy
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "Detection", "Detector", "TrackableDetector",
+        "VlmVerdict", "VlmAnalyzer",
+        "FallAssessment", "PoseEstimator",
+        "FaceAssessment", "FaceRecognizer", "FaceLibrary", "FACE_LIBRARY_METHODS",
+        "supports_face_library",
+        "Notifier", "NotifyDecision", "NotifyPolicy",
+        "FaceDecision", "FaceGateContext", "FaceGateLog", "FaceGateDecision", "FaceGatePolicy",
+        "decision_from_note", "decision_from_rt",
+        "StreamSource", "Tracker", "ClipEncoder",
+        "COMPONENT_KINDS", "ComponentKind",
+    ],
+)
+def test_public_contracts_single_source(name: str) -> None:
+    """camwatch.plugins 与 camwatch.contracts 导出的必须是同一对象。"""
+    assert getattr(plugins, name) is getattr(contracts, name)
+
+
+def test_internal_legacy_imports_share_identity() -> None:
+    """内部历史导入路径 re-export 同一契约对象，避免 isinstance 双份定义漂移。"""
+    from camwatch.notify import Notifier
+    from camwatch.notify_policy import NotifyDecision, NotifyPolicy
+    from camwatch.plugins.face import FaceLibrary
+    from camwatch.plugins.gate import FaceDecision, FaceGateContext, FaceGatePolicy
+    from camwatch.plugins.structure import ClipEncoder, StreamSource, Tracker
+    from camwatch.vision.detector import Detection, Detector, TrackableDetector
+    from camwatch.vision.face.models import FaceAssessment, FaceRecognizer
+    from camwatch.vision.pose import FallAssessment, PoseEstimator
+    from camwatch.vision.vlm.models import VlmAnalyzer, VlmVerdict
+
+    pairs: list[tuple[Any, Any]] = [
+        (Notifier, contracts.Notifier),
+        (NotifyDecision, contracts.NotifyDecision),
+        (NotifyPolicy, contracts.NotifyPolicy),
+        (FaceLibrary, contracts.FaceLibrary),
+        (FaceDecision, contracts.FaceDecision),
+        (FaceGateContext, contracts.FaceGateContext),
+        (FaceGatePolicy, contracts.FaceGatePolicy),
+        (ClipEncoder, contracts.ClipEncoder),
+        (StreamSource, contracts.StreamSource),
+        (Tracker, contracts.Tracker),
+        (Detection, contracts.Detection),
+        (Detector, contracts.Detector),
+        (TrackableDetector, contracts.TrackableDetector),
+        (FaceAssessment, contracts.FaceAssessment),
+        (FaceRecognizer, contracts.FaceRecognizer),
+        (FallAssessment, contracts.FallAssessment),
+        (PoseEstimator, contracts.PoseEstimator),
+        (VlmAnalyzer, contracts.VlmAnalyzer),
+        (VlmVerdict, contracts.VlmVerdict),
+    ]
+    for legacy, canonical in pairs:
+        assert legacy is canonical
+
+
+def test_readonly_views_satisfied_by_host_models() -> None:
+    """宿主实际传入工厂/组件的对象结构化满足只读视图，插件无需导入内部模型。"""
+    settings = Settings()
+    camera = Camera(space_id="s1", name="门口")
+    incident = Incident(camera_id="c1", rule_id="r1", incident_type="fall", severity="high", title="t")
+    policy = NotificationPolicy()
+
+    assert isinstance(settings, plugins.SettingsView)
+    assert isinstance(camera, plugins.CameraView)
+    assert isinstance(incident, plugins.IncidentView)
+    assert isinstance(policy, plugins.NotificationPolicyView)
+    assert settings.db_path and isinstance(camera.pull_url, str)
+    assert incident.id and policy.enabled is True
+
+
+def test_importing_plugins_does_not_pull_internal_packages() -> None:
+    """稳定门面导入不触发内部实现包与可选重依赖的导入期副作用。"""
+    code = (
+        "import sys, camwatch.plugins, camwatch.contracts\n"
+        "internal = [m for m in sys.modules if m.startswith(('camwatch.vision', "
+        "'camwatch.pipeline', 'camwatch.notify', 'camwatch.streaming'))]\n"
+        "assert not internal, internal\n"
+        "assert not {'ultralytics', 'insightface', 'paho'} & set(sys.modules)\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True, text=True, cwd=ROOT, check=False,
+    )
+    assert result.returncode == 0, result.stderr

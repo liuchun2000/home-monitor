@@ -7,31 +7,12 @@ Detector 是协议，StubDetector 用于无模型自测。
 from __future__ import annotations
 
 import threading
-from dataclasses import dataclass
-from typing import Any, Protocol, runtime_checkable
+from typing import Any
 
+# 公开契约的单一定义源在 camwatch.contracts；此处 re-export 保持内部历史导入兼容。
+from ..contracts import Detection, Detector, TrackableDetector
 
-@dataclass(frozen=True)
-class Detection:
-    class_name: str
-    confidence: float
-    bbox: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)  # x1,y1,x2,y2
-    # 阶段1：ByteTrack 分配的轨迹 id；-1 表示未跟踪（旧 detect() 路径或不参与跟踪的类别）。
-    # 默认 -1 保证既有 Detection(name, conf, bbox) 三参构造完全兼容。
-    track_id: int = -1
-
-
-@runtime_checkable
-class Detector(Protocol):
-    def detect(self, frame: Any) -> list[Detection]:
-        ...
-
-
-class TrackableDetector(Protocol):
-    """可选协议：支持跨帧跟踪的检测器（如 YoloDetector.track）。"""
-
-    def track(self, frame: Any, *, persist: bool = True) -> list[Detection]:
-        ...
+__all__ = ["Detection", "Detector", "TrackableDetector", "YoloDetector", "StubDetector"]
 
 
 class YoloDetector:

@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,6 +7,8 @@ name = "camwatch"
 dynamic = ["version"]
 description = "自托管家庭监控应用：动态采样管道 + VLM 事件判定"
 readme = "README.md"
+# 主许可为 AGPL-3.0-only，全文见仓库根目录 LICENSE 与 NOTICE；PEP 639 许可表达式需 setuptools>=77
+license = "AGPL-3.0-only"
 # numpy==1.26.4 / opencv-python-headless==4.10.0.84 无 Python 3.13 的预编译 wheel，
 # 在 3.13 上会退化为源码编译并失败，因此显式限制上限
 requires-python = ">=3.11,<3.13"

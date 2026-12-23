@@ -17,8 +17,9 @@ from __future__ import annotations
 import json
 import logging
 import threading
-from typing import Any, Protocol, runtime_checkable
+from typing import Any
 
+from .contracts import Notifier
 from .models import Incident
 from .notify_policy import DefaultNotifyPolicy, NotifyDecision, NotifyPolicy
 from .timeutil import get_timezone_name, now_local
@@ -29,16 +30,6 @@ __all__ = [
 ]
 
 logger = logging.getLogger(__name__)
-
-
-@runtime_checkable
-class Notifier(Protocol):
-    def publish(self, incident: Incident) -> bool:
-        """发布一条事件，成功返回 True；失败不应抛异常（由调用方兜底）。"""
-        ...
-
-    def close(self) -> None:
-        ...
 
 
 class NoopNotifier:
