@@ -10,26 +10,11 @@ from ...vision.vlm import VlmVerdict
 from .._worker_common import (
     RuleRuntime, WorkerBase, _strip_local_paths, logger,
 )
-
-
-def _classify_per_face(per_face: list[dict], ceiling: float) -> tuple[list, list, list]:
-    """把逐脸比对结果分为 (陌生人, 不确定, 未匹配)。纯计算，从 _face_gate 提取。
-
-    判据与内联代码逐字一致：未匹配 = known 为假；陌生人 = 未匹配中 sim < ceiling；
-    不确定 = 未匹配中 sim >= ceiling。
-    """
-    unmatched = [p for p in per_face if not p.get("known")]
-    strangers = [p for p in unmatched if float(p.get("similarity", 0.0)) < ceiling]
-    uncertain = [p for p in unmatched if float(p.get("similarity", 0.0)) >= ceiling]
-    return strangers, uncertain, unmatched
-
-
-def _face_detail_lines(faces: list[dict]) -> str:
-    """逐脸明细文案：最像家人=X(sim=Y)，以顿号连接。纯计算，从 _face_gate 提取。"""
-    return "、".join(
-        f"最像家人={p.get('best_name') or '未知'}(sim={float(p.get('similarity', 0.0)):.2f})"
-        for p in faces
-    )
+# `_classify_per_face` 仅在此 re-export，保持既有测试/调用方的 import 路径不变
+from ._gate_policy import (
+    FaceDecision, FaceGateContext, ThreeBandPolicy, _classify_per_face,  # noqa: F401
+    _face_detail_lines, decision_from_rt,
+)
 
 
 class GateMixin(WorkerBase):
@@ -289,17 +274,16 @@ class GateMixin(WorkerBase):
     def _face_gate(
         self, rt: RuleRuntime, ts: float, frame: Any, hits: list[Any]
     ) -> tuple[bool, str]:
-        """人脸比对三档分区：明确陌生人放行；不确定带放行（携参考照交 VLM 仲裁）；家人跳过。
+        """人脸门控编排：取证据 → 调策略 → 回写 rt / 日志。
 
         D4：阈值来源统一为规则级 rule.face_threshold，直接传给识别器，
         避免"识别器用全局阈值判 known、门控用规则阈值判放行"的语义耦合。
         D5：per_face 逐脸判断，家人 + 陌生人同框不再被"最像家人的那张脸"掩盖。
         D3：组件不可用时 deps 会把 self.face 置 None，这里退回 P0 纯 VLM 判断。
-        家人库空：rule.face_empty_as_stranger=True（默认）时把检出人脸视为陌生人并放行，
-        关掉则退回旧的"库空跳过"保守行为。
+        判定规则本身收敛到 `FaceGatePolicy`（默认 `ThreeBandPolicy`），可单测、可替换。
         """
         rule = rt.rule
-        rt.face_decision = "skip"
+        rt.face_decision = FaceDecision.SKIP
         if self.face is None:
             return True, ""
         arbitration = self._face_vlm_arbitration(rt)
@@ -319,198 +303,25 @@ class GateMixin(WorkerBase):
                            self.camera.name, rule.name, exc)
             return True, ""
 
-        if fa.faces == 0:
-            # fa.faces=0 表示 insightface 全图一张脸都没检出，不等于"YOLO 识别到人"。
-            # YOLO 未检出 person + 人脸 0 张 = 画面无人：默认完全静默，别把日志刷满；
-            # YOLO 检出 person 却没有可用脸 = 背对/低头/过远：保留一条诊断 INFO。
-            if hits:
-                # 阶段1：无脸帧若命中已建轨迹锚点，直接继承身份（本方案核心收益）。
-                # 家人锚 → 跳过不告警；陌生人锚 → 放行裁决。未建锚则维持原"跳过"行为。
-                id_dec = self._identity_gate(rt, ts, fa, hits)
-                if id_dec is not None and id_dec.decided and id_dec.anchor is not None:
-                    a = id_dec.anchor
-                    rt.face_decision = "stranger" if id_dec.kind == "stranger" else "known"
-                    rt.gate_notes["face"] = {
-                        "inherited": True,
-                        "best_name": a.label,
-                        "similarity": round(a.similarity, 3),
-                        "face_px": round(a.face_px, 1),
-                        "identity": a.as_dict(),
-                        "reason": id_dec.reason,
-                        "_decision": rt.face_decision,
-                    }
-                    logger.info(
-                        "摄像头 %s 规则 %s：无脸帧（背对/低头/过远）继承轨迹锚点 %s(%s) → %s",
-                        self.camera.name, rule.name, a.label, a.kind,
-                        "放行裁决" if rt.face_decision == "stranger" else "不告警",
-                    )
-                    return rt.face_decision == "stranger", ""
-                logger.info(
-                    "摄像头 %s 规则 %s：YOLO 检出 person 但未检出可用人脸，"
-                    "跳过人脸比对（背对/低头/过远，无轨迹锚点可继承）：%s",
-                    self.camera.name, rule.name, fa.reason,
-                )
-                return False, "检出 person，但未检出人脸，跳过（背对/低头时不误报）"
-            note = f"未检出人脸，跳过人脸比对：{fa.reason}"
-            if self.settings.face_no_face_log:
-                logger.debug("摄像头 %s 规则 %s：%s", self.camera.name, rule.name, note)
-            return False, note
-        if getattr(fa, "gallery_size", 1) == 0:
-            # 家人库为空：由开关决定"见到人就当陌生人"还是沿用旧的库空跳过。
-            # 默认 face_empty_as_stranger=True，库空且检出人脸即放行触发；
-            # 关掉则退回"无法确认身份，跳过"的保守行为（老版本语义）。
-            if getattr(rule, "face_empty_as_stranger", True):
-                rt.face_decision = "stranger"
-                rt.gate_notes["face"] = {
-                    **fa.as_dict(),
-                    "threshold": rule.face_threshold,
-                    "gallery_empty": True,
-                    "empty_policy": "stranger",
-                    "_decision": "stranger",
-                }
-                logger.info("摄像头 %s 规则 %s：识别到人脸但家人库为空，按陌生人处理 → 进入裁决流程（face_empty_as_stranger=1）",
-                            self.camera.name, rule.name)
-                return True, ""
-            logger.info("摄像头 %s 规则 %s：家人库为空，无法确认身份，跳过（face_empty_as_stranger=0）：%s",
-                        self.camera.name, rule.name, fa.reason)
-            return False, f"家人库为空，无法确认身份，跳过：{fa.reason}"
+        # 轨迹身份跟踪：无脸帧仅在有 hits 时问锚点；有脸帧在家人库非空时问锚点。
+        # 候选期(None)落回策略的三档逐帧判定。
+        id_dec = None
+        if (fa.faces == 0 and hits) or (fa.faces > 0 and getattr(fa, "gallery_size", 1) != 0):
+            id_dec = self._identity_gate(rt, ts, fa, hits)
 
-        per_face = getattr(fa, "per_face", None) or []
-        # 阶段1：有脸帧先问轨迹身份跟踪器。已建锚/继承到确定身份时直接采用，
-        # 跳过逐帧漂移判定；候选期(None)则落回下面的原三档逻辑继续投票/仲裁。
-        id_dec = self._identity_gate(rt, ts, fa, hits)
-        if id_dec is not None and id_dec.decided and id_dec.anchor is not None:
-            a = id_dec.anchor
-            rt.face_decision = "stranger" if id_dec.kind == "stranger" else "known"
-            pick = {
-                "similarity": round(a.similarity, 3), "face_px": round(a.face_px, 1),
-                "det_score": round(a.det_score, 3), "best_name": a.label,
-            }
-            rt.gate_notes["face"] = {
-                **fa.as_dict(),
-                "threshold": rule.face_threshold,
-                "unknown_band": round(band, 3),
-                "stranger_ceiling": round(ceiling, 3),
-                "inherited": id_dec.source == "inherit",
-                "identity": a.as_dict(),
-                "stranger": pick,
-                "_decision": rt.face_decision,
-            }
-            logger.info(
-                "摄像头 %s 规则 %s：轨迹身份跟踪(%s) → %s(%s, sim=%.2f, hits=%d)%s",
-                self.camera.name, rule.name, id_dec.source, a.label, a.kind,
-                a.similarity, a.hits,
-                "，放行裁决" if rt.face_decision == "stranger" else "，不告警",
-            )
-            return rt.face_decision == "stranger", ""
-
-        if per_face:
-            strangers, uncertain, _unmatched = _classify_per_face(per_face, ceiling)
-            if strangers:
-                rt.face_decision = "stranger"
-                pick = min(strangers, key=lambda p: float(p.get("similarity", 0.0)))
-                rt.gate_notes["face"] = {
-                    **fa.as_dict(),
-                    "threshold": rule.face_threshold,
-                    "unknown_band": round(band, 3),
-                    "stranger_ceiling": round(ceiling, 3),
-                    "stranger": pick,
-                    "faces_evaluated": len(per_face),
-                    "_decision": "stranger",
-                }
-                # 识别到人、判为陌生人 → 这里只是单帧门控判定，还要过跨帧投票关
-                # （_face_vote_step）确认后才最终裁决；把每张贴脸比对结果也打到日志。
-                stranger_detail = _face_detail_lines(strangers)
-                logger.info(
-                    "摄像头 %s 规则 %s：人脸门控单帧判为陌生人（共 %d 张脸，%d 张陌生人：%s，阈值 %.2f），"
-                    "待跨帧投票确认（%s）",
-                    self.camera.name, rule.name, len(per_face), len(strangers),
-                    stranger_detail, rule.face_threshold,
-                    "确认后送 VLM 复核" if arbitration else "确认后直接告警，不调用 VLM",
-                )
-                return True, ""
-            if uncertain:
-                # 不确定带：人脸自己拿不准，不再直接拦截，而是放行给 VLM：
-                # prompt 注入"不确定"说明，并附 top1-2 最接近的家人参考照让 VLM 做辅助比对。
-                rt.face_decision = "uncertain"
-                detail = _face_detail_lines(uncertain)
-                rt.gate_notes["face"] = {
-                    **fa.as_dict(),
-                    "threshold": rule.face_threshold,
-                    "unknown_band": round(band, 3),
-                    "stranger_ceiling": round(ceiling, 3),
-                    "uncertain": uncertain[:10],
-                    "_decision": "uncertain",
-                }
-                refs = len(rt.gate_notes["face"].get("reference_photos") or [])
-                logger.info(
-                    "摄像头 %s 规则 %s：人脸相似度处于不确定带 [%.2f, %.2f)，%s（%d 张脸：%s；参考照 %d 张）",
-                    self.camera.name, rule.name, ceiling, rule.face_threshold,
-                    "交 VLM 结合参考照仲裁" if arbitration else "以人脸为准不告警、不调用 VLM",
-                    len(uncertain), detail, refs,
-                )
-                return True, ""
-            names = "、".join(sorted({str(p.get("best_name") or "") for p in per_face}))
-            # 识别到人、但不判为陌生人：把匹配到的家人姓名与相似度也打到日志
-            details = _face_detail_lines(per_face)
-            logger.info(
-                "摄像头 %s 规则 %s：人脸比对识别到家人（%d 张脸，均非陌生人），"
-                "家人库命中：%s；不告警",
-                self.camera.name, rule.name, len(per_face), details,
-            )
-            rt.face_decision = "known"
-            return False, f"人脸库命中家人 {names}（{len(per_face)} 张脸），不告警"
-
-        # 兼容未提供 per_face 的组件：仍以规则级阈值为唯一判据
-        similarity = float(fa.similarity)
-        if similarity <= 0.0:
-            logger.info("摄像头 %s 规则 %s：人脸不可比对，跳过：%s",
-                        self.camera.name, rule.name, fa.reason)
-            return False, f"家人库为空或人脸不可比对，跳过：{fa.reason}"
-        if similarity >= rule.face_threshold:
-            rt.face_decision = "known"
-            logger.info(
-                "摄像头 %s 规则 %s：人脸比对识别到家人 %s（sim=%.2f ≥ 阈值 %.2f），"
-                "非陌生人，不告警",
-                self.camera.name, rule.name, fa.best_name or "未知",
-                similarity, rule.face_threshold,
-            )
-            return False, f"人脸库命中家人 {fa.best_name or ''}（sim={similarity:.2f}），不告警"
-        if similarity >= ceiling:
-            rt.face_decision = "uncertain"
-            rt.gate_notes["face"] = {
-                **fa.as_dict(),
-                "threshold": rule.face_threshold,
-                "unknown_band": round(band, 3),
-                "stranger_ceiling": round(ceiling, 3),
-                "uncertain": [{
-                    "similarity": round(similarity, 3),
-                    "best_name": fa.best_name or "",
-                    "known": False,
-                }],
-                "_decision": "uncertain",
-            }
-            refs = len(rt.gate_notes["face"].get("reference_photos") or [])
-            logger.info(
-                "摄像头 %s 规则 %s：人脸相似度 %.2f 落在不确定带 [%.2f, %.2f)，%s（参考照 %d 张）",
-                self.camera.name, rule.name, similarity, ceiling, rule.face_threshold,
-                "交 VLM 结合参考照仲裁" if arbitration else "以人脸为准不告警、不调用 VLM",
-                refs,
-            )
-            return True, ""
-        rt.face_decision = "stranger"
-        rt.gate_notes["face"] = {
-            **fa.as_dict(), "threshold": rule.face_threshold,
-            "unknown_band": round(band, 3), "stranger_ceiling": round(ceiling, 3),
-            "_decision": "stranger",
-        }
-        logger.info(
-            "摄像头 %s 规则 %s：人脸门控单帧判为陌生人（最像家人 %s，sim=%.2f < 阈值 %.2f），"
-            "待跨帧投票确认（%s）",
-            self.camera.name, rule.name, fa.best_name or "未知", similarity, rule.face_threshold,
-            "确认后送 VLM 复核" if arbitration else "确认后直接告警，不调用 VLM",
-        )
-        return True, ""
+        policy = getattr(self, "face_gate_policy", None) or ThreeBandPolicy()
+        outcome = policy.decide(FaceGateContext(
+            camera_name=self.camera.name,
+            fa=fa, hits=hits, rule=rule, settings=self.settings,
+            band=band, ceiling=ceiling, arbitration=arbitration,
+            id_dec=id_dec, no_face_log=bool(self.settings.face_no_face_log),
+        ))
+        rt.face_decision = outcome.decision
+        if outcome.note is not None:
+            rt.gate_notes["face"] = outcome.note
+        if outcome.log is not None:
+            logger.log(outcome.log.level, outcome.log.msg, *outcome.log.args)
+        return outcome.passed, outcome.reason
 
 
     def _effective_frame_too_small_to_anchor(self, rt: RuleRuntime) -> bool:
@@ -561,26 +372,26 @@ class GateMixin(WorkerBase):
         """
         need = max(1, int(self.settings.face_vote_frames))
         window = max(0.1, float(self.settings.face_vote_window_s))
-        decision = rt.face_decision
+        decision = decision_from_rt(rt)
         # 统一先淘汰窗口外旧票，skip/uncertain 帧同样适用，避免陈旧票无限滞留。
         rt.face_votes = [t for t in rt.face_votes if ts - t <= window]
-        if decision == "known":
+        if decision == FaceDecision.KNOWN:
             # 只有明确识别到家人才作废本轮确认；单纯的"没检出脸"不能清票。
             rt.face_votes.clear()
-        elif decision == "stranger" and passed:
+        elif decision == FaceDecision.STRANGER and passed:
             rt.face_votes.append(ts)
             # 退化：轨迹开着但本帧脸达不到建锚门槛 → 无法建锚，以有效帧为准。
             # 轨迹关闭时保持原多票语义（不退化），避免改变未启用轨迹的既有行为。
             if self.track_enabled and self._effective_frame_too_small_to_anchor(rt):
                 need = 1
-        elif decision == "skip" and rt.face_votes:
+        elif decision == FaceDecision.SKIP and rt.face_votes:
             # 无脸/过小脸帧保留已有票（走得快的陌生人不应被中间几帧洗掉），
             # 留一条 debug 便于追溯"票为何没被清空"。
             logger.debug(
                 "摄像头 %s 规则 %s：本帧未检出可用脸（skip），保留已投陌生人票 %d/%d，窗口 %.1fs",
                 self.camera.name, rt.rule.name, len(rt.face_votes), need, window,
             )
-        if passed and decision == "uncertain":
+        if passed and decision == FaceDecision.UNCERTAIN:
             if not vlm_arbitration:
                 logger.info(
                     "摄像头 %s 规则 %s：人脸处于不确定带 → 以人脸为准，不告警、不调用 VLM",
@@ -593,7 +404,7 @@ class GateMixin(WorkerBase):
             )
             return True, ""
         votes = len(rt.face_votes)
-        if not passed or decision != "stranger":
+        if not passed or decision != FaceDecision.STRANGER:
             return False, ""
         if votes < need:
             # 投票未达标不做最终裁决：此前只更新内存状态、日志无任何痕迹，
@@ -622,6 +433,8 @@ class GateMixin(WorkerBase):
 
     def _emit_face_authoritative(self, rt: RuleRuntime, now: float) -> None:
         """face_authoritative=True：人脸判陌生人即最终裁决，不调用 VLM 直接告警。"""
+        if decision_from_rt(rt) != FaceDecision.STRANGER:
+            return
         rule = rt.rule
         note = rt.gate_notes.get("face") or {}
         pick = note.get("stranger") or {}

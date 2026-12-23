@@ -15,6 +15,7 @@ from ...vision.vlm_executor import priority_for_severity
 from .._worker_common import (
     RuleRuntime, WorkerBase, _pick_frames, _pick_pose_frames, logger,
 )
+from ._gate_policy import FaceDecision, decision_from_note
 
 
 def _face_note_summary(face_note: dict, is_event: bool) -> tuple[str, str, str]:
@@ -32,7 +33,7 @@ def _face_note_summary(face_note: dict, is_event: bool) -> tuple[str, str, str]:
         sim_text = f"，人脸最像 {matched} sim={float(sim):.2f}" if sim != "" else ""
     except (TypeError, ValueError):
         sim_text = ""
-    face_stranger = face_note.get("_decision") == "stranger"
+    face_stranger = decision_from_note(face_note) == FaceDecision.STRANGER
     agreement = (
         "一致" if face_stranger == is_event else "不一致"
     ) if face_note else "无人脸门控"
@@ -132,12 +133,14 @@ class VlmMixin(WorkerBase):
         rule = rt.rule
         base = rule.vlm_prompt or ""
         face_note = rt.gate_notes.get("face") or {}
-        decision = face_note.get("_decision")
-        if not rule.use_face or not face_note or decision not in ("stranger", "uncertain"):
+        decision = decision_from_note(face_note)
+        if not rule.use_face or not face_note or decision not in (
+            FaceDecision.STRANGER, FaceDecision.UNCERTAIN
+        ):
             return base, []
         threshold = float(face_note.get("threshold", rule.face_threshold))
         ceiling = float(face_note.get("stranger_ceiling", threshold))
-        if decision == "stranger":
+        if decision == FaceDecision.STRANGER:
             pick = face_note.get("stranger") or {}
             sim_raw = pick.get("similarity", face_note.get("similarity", 0.0))
             try:
@@ -337,7 +340,7 @@ class VlmMixin(WorkerBase):
         if (
             rule.use_face
             and not bool(getattr(rule, "face_authoritative", False))
-            and face_note.get("_decision") == "stranger"
+            and decision_from_note(face_note) == FaceDecision.STRANGER
             and not verdict.is_event
         ):
             pick = face_note.get("stranger") or {}
@@ -419,7 +422,7 @@ class VlmMixin(WorkerBase):
             #    每 ~30~60s 重复提交，近似占满全局单并发队列 → 至少按规则冷却退避；
             #  - 其它 OBJECT 规则：按 CAMWATCH_VLM_MISS_BACKOFF_S 短退避（0=旧行为），
             #    压住"人持续躺地 / 宠物常驻 / YOLO 误检"造成的调用放大器。
-            uncertain_miss = face_note.get("_decision") == "uncertain"
+            uncertain_miss = decision_from_note(face_note) == FaceDecision.UNCERTAIN
             backoff = (
                 float(self.settings.vlm_miss_backoff_s)
                 if rule.trigger_mode != TriggerMode.SCHEDULE else 0.0

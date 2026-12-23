@@ -67,6 +67,7 @@ class CameraWorker(StreamMixin, ScheduleMixin, GateMixin, VlmMixin, EvidenceMixi
         face: Any = None,
         on_incident: Callable[[Incident], None] | None = None,
         recorder: Any = None,
+        face_gate_policy: Any = None,
     ) -> None:
         self.camera = camera
         self.settings = settings
@@ -75,6 +76,8 @@ class CameraWorker(StreamMixin, ScheduleMixin, GateMixin, VlmMixin, EvidenceMixi
         self.vlm = vlm
         self.pose = pose
         self.face = face
+        # D：人脸门控判定策略；None 时 _face_gate 退回默认 ThreeBandPolicy
+        self.face_gate_policy = face_gate_policy
         self.on_incident = on_incident
         # D1：事件触发录像管理器（None=不录制，兼容旧测试与手写 worker）
         self.recorder = recorder

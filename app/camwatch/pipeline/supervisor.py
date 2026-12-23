@@ -69,6 +69,7 @@ class Supervisor:
         face: Any = None,
         on_incident: Callable[[Incident], None] | None = None,
         recorder: Any = None,
+        face_gate_policy: Any = None,
     ) -> None:
         self.settings = settings
         self.db = db
@@ -76,6 +77,7 @@ class Supervisor:
         self.vlm = vlm
         self.pose = pose
         self.face = face
+        self.face_gate_policy = face_gate_policy
         self.stream_factory = stream_factory
         self.on_incident = on_incident
         # D1：事件触发录像管理器（与 worker 共享；None=不录制）
@@ -122,6 +124,7 @@ class Supervisor:
                     face=self.face,
                     on_incident=self.on_incident,
                     recorder=self.recorder,
+                    face_gate_policy=self.face_gate_policy,
                 )
                 self.workers[cam.id] = worker
                 self._signatures[cam.id] = sig
@@ -206,6 +209,7 @@ class Supervisor:
                     face=self.face,
                     on_incident=self.on_incident,
                     recorder=self.recorder,
+                    face_gate_policy=self.face_gate_policy,
                 )
                 self.workers[camera_id] = worker
                 self._signatures[camera_id] = self._signature(cam, resolved)
