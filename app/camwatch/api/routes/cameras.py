@@ -175,7 +175,7 @@ def camera_snapshot(camera_id: str, st: StateDep) -> Response:
         # 摄像头未启动 / 流未连上 / 帧已过期：前端据此显示"等待画面"。
         raise HTTPException(503, "该摄像头当前没有实时画面（可能未启动或流未连接）")
     try:
-        import cv2  # type: ignore
+        import cv2
 
         quality = max(1, min(100, int(getattr(st.settings, "jpeg_quality", 80))))
         ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
@@ -195,7 +195,10 @@ def camera_snapshot(camera_id: str, st: StateDep) -> Response:
 def start_camera(camera_id: str, st: StateDep) -> dict[str, Any]:
     if not st.supervisor.start_camera(camera_id):
         raise HTTPException(400, "启动失败：摄像头不存在或没有可用规则")
-    return {"ok": True, "status": st.supervisor.get_status(camera_id).model_dump()}
+    status = st.supervisor.get_status(camera_id)
+    if status is None:
+        raise HTTPException(500, "摄像头已启动但无法读取状态")
+    return {"ok": True, "status": status.model_dump()}
 
 
 

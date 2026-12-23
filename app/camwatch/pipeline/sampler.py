@@ -269,7 +269,7 @@ class CameraWorker(StreamMixin, ScheduleMixin, GateMixin, VlmMixin, EvidenceMixi
             if w <= self.prefetch_width:
                 return frame
             scale = self.prefetch_width / float(w)
-            import cv2  # type: ignore
+            import cv2
             return cv2.resize(
                 frame, (self.prefetch_width, max(1, int(h * scale))), interpolation=cv2.INTER_AREA
             )

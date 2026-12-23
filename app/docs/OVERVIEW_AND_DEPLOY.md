@@ -1,7 +1,7 @@
 # camwatch 项目总览与部署指南
 
 > **文档定位**：本文是项目总览、功能现状与部署方式的**唯一现行口径**。
-> 适用代码基线：`2026-12-23`（`camwatch.__version__ = 0.2.0`，单一来源见 `camwatch/__init__.py`），全量测试 `334 collected / 333 passed / 1 skipped`（跳过项为需要真实 MQTT broker 的 `--live` 测试；CI 真装 `examples/camwatch-plugin-demo` 后运行），CI 另含 `ruff check .`、`mypy camwatch`（覆盖 62 个文件：配置/契约/存储/api/streaming/vision）与前端 `node --check` 语法检查（`scripts/check_js.sh`）；覆盖率门禁 `--cov-fail-under=79`（当前基线 80.1%，见 §13.3）。
+> 适用代码基线：`2026-12-23`（`camwatch.__version__ = 0.2.0`，单一来源见 `camwatch/__init__.py`），全量测试 `336 collected / 335 passed / 1 skipped`（跳过项为需要真实 MQTT broker 的 `--live` 测试；CI 真装 `examples/camwatch-plugin-demo` 后运行），CI 另含 `ruff check .`、`mypy camwatch`（覆盖 86 个文件：全部 camwatch 生产代码，仅排除 tests）与前端 `node --check` 语法检查（`scripts/check_js.sh`）；覆盖率门禁 `--cov-fail-under=79`（当前基线 80.1%，见 §13.3）。
 >
 > 与 `README.md`、`REAL_MODE_SETUP.md`、`USER_GUIDE.md` 中旧内容冲突时，以**本文 + 当前代码**为准；功能状态、安装与部署运维以本文为准，参数/配置/界面/API 以 `USER_GUIDE.md` 为准，本机脚本与现场操作以 `USAGE.md` 为准，第三方组件扩展以 [PLUGIN_DEVELOPMENT.md](PLUGIN_DEVELOPMENT.md) 为准；`docs/` 下其余文档保留为专题资料。
 > 本文所有"状态"均按代码实际实现标注；"预置默认"与"线上库当前值"分开描述，避免把现场调过的参数当成代码默认。
@@ -195,7 +195,7 @@ flowchart LR
 | `camwatch/web/` | 单页管理界面（`index.html` + `static/modules/*.js` 原生 ES Module + `vendor/hls.min.js`） |
 | `deploy/` | Dockerfile、docker-compose、入口脚本、部署环境变量模板 |
 | `scripts/` | 一键启动/停止、推流、拉流探针、规则同步、人脸阈值标定等 |
-| `tests/` | pytest 用例（50 个测试文件，全部使用 stub/临时目录） |
+| `tests/` | pytest 用例（51 个测试文件，全部使用 stub/临时目录） |
 | `docs/` | 本文 + 专题文档（使用说明、部署、MediaMTX、P1、跟踪、容量、评估等） |
 
 ### 4.1 数据库表（schema v2）
@@ -647,7 +647,7 @@ cd app
 bash scripts/check_js.sh   # 前端 ES module 语法校验（需要 node；vendor 跳过）
 .venv/bin/python -m pytest -q
 .venv/bin/python -m pytest -q --cov --cov-report=term-missing   # 覆盖率（CI 门禁 --cov-fail-under=79）
-# 当前基线（2026-12-23）：334 collected, 333 passed, 1 skipped（MQTT live 用例；示例插件已真装）
+# 当前基线（2026-12-23）：336 collected, 335 passed, 1 skipped（MQTT live 用例；示例插件已真装）
 ```
 
 真实模式链路验收顺序：流可达（测试流/ffprobe）→ 采样帧增长 → YOLO 命中增长 → 触发加密采样 → VLM 调用与事件落库 → 证据图/片段/标注/通知符合配置 → 健康接口无持续告警。准确率建议用「评估与漏报」页记录人工确认与漏报区间后按分层指标实测，不达标不建议作为唯一安全报警器。
@@ -655,7 +655,7 @@ bash scripts/check_js.sh   # 前端 ES module 语法校验（需要 node；vendo
 ### 13.3 覆盖率基线与门禁
 
 - 配置：`pyproject.toml` 的 `[tool.coverage.run]`（`source=["camwatch"]`、`branch=true`，`omit` 排除 `camwatch/web/*` 与 `__main__.py`）；本地默认 `pytest` 不加载覆盖率，只有显式 `--cov` 或 CI 才统计。
-- 测量方式（2026-12-23 裸基线）：`cd app && .venv/bin/python -m pytest -q --cov --cov-report=term-missing`，结果 **总覆盖率 80.1%**（8784 语句 / 1528 未覆盖，2376 分支 / 407 部分覆盖；31 个文件满覆盖，明细见 `term-missing`）。
+- 测量方式（2026-12-23 裸基线）：`cd app && .venv/bin/python -m pytest -q --cov --cov-report=term-missing`，结果 **总覆盖率 80.1%**（8788 语句 / 1530 未覆盖，2378 分支 / 406 部分覆盖；明细见 `term-missing`）。
 - CI 门禁：`--cov --cov-report=term-missing --cov-fail-under=79`（阈值比基线低 1 个百分点作缓冲，只拦回退，不强制新代码追高）。依赖 `pytest-cov==7.1.0` / `coverage==7.18.0` 已锁定在 `requirements-dev.txt` 与 `pyproject.toml` dev extras，不进入运行时依赖。
 - 低覆盖模块清单（< 70%，仅供后续补测排序，本轮不补测业务逻辑）：`cli.py` 24.6%、`vision/detector.py` 40.7%、`api/routes/rules.py` 48.6%、`vision/pose.py` 55.3%、`discovery.py` 55.7%、`api/routes/cameras.py` 60.2%、`api/routes/system.py` 64.9%、`vision/face.py` 65.1%、`vision/roi.py` 65.2%、`recording.py` 66.6%、`api/routes/spaces.py` 69.6%。共性原因是真实模式重依赖分支（YOLO/InsightFace/FFmpeg 编码器、ONVIF 探测）与 CLI 启动参数路径未被 stub 测试覆盖。
 - 一致性由 `tests/test_coverage_gate.py` 守护（配置 / 依赖锁定 / CI 阈值 / 文档基线）。

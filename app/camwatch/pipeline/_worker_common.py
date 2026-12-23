@@ -13,7 +13,7 @@ import threading
 from concurrent.futures import Future
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from ..config import Settings
 from ..models import Camera, CameraStatus, EventRule, Incident, PipelineState
@@ -172,6 +172,7 @@ class RuleRuntime:
         self.probe_pending: bool = False    # 冷却到期后是否要探测 VLM 是否恢复
         self.probe_inflight: bool = False   # 当前在途的 VLM 调用是不是一次降级探测
         self.fallback_incident_id: str = "" # 降级告警事件 id，探测成功后复核它而非重复告警
+        self.probe_frames: list[FrameItem] = []  # 降级探测复用的最近窗口帧
 
 
 class WorkerBase:
@@ -212,4 +213,70 @@ class WorkerBase:
     _track_detector: Any
     _executor: Any
     _evidence_executor: Any
+
+    if TYPE_CHECKING:
+        # 跨 mixin / CameraWorker 调用的协作方法与属性：仅作类型声明，运行时不存在
+        # （真正实现分布在对应 mixin 或 CameraWorker 中）。签名须与实现保持一致。
+        def latest_frame(self) -> Any | None: ...
+        def _build_window(self, trigger_ts: float, end_ts: float, pre_buffer_s: float) -> list[FrameItem]: ...
+        def _update_status(
+            self,
+            *,
+            state: PipelineState | None = None,
+            rule: str | None = None,
+            message: str | None = None,
+            error: str | None = None,
+            sample: bool = False,
+            hit: bool = False,
+            vlm_call: bool = False,
+            incident: bool = False,
+            vlm_failure: bool | None = None,
+        ) -> None: ...
+        def _set_rule_state(self, rt: RuleRuntime, state: PipelineState, message: str) -> None: ...
+        def _set_cooldown(
+            self, rt: RuleRuntime, seconds: float, *, now: float | None = None,
+            persist: bool | None = None,
+        ) -> None: ...
+        def _clear_cooldown(self, rt: RuleRuntime) -> None: ...
+        # 流健康与调度
+        def _stream_health(self) -> dict[str, Any]: ...
+        def _sync_stream_health(self) -> None: ...
+        def _keepalive_frame(self, now: float) -> None: ...
+        def _eval_interval(self, rt: RuleRuntime, now: float) -> float: ...
+        def _next_due(self, now: float) -> float | None: ...
+        # 门控（姿态 / 人脸）
+        def _pose_assessments(self, frame: Any, hits: list[Any]) -> list[Any] | None: ...
+        def _pose_gate(
+            self, rt: RuleRuntime, ts: float, frame: Any, hits: list[Any]
+        ) -> tuple[bool, str]: ...
+        def _face_vlm_arbitration(self, rt: RuleRuntime) -> bool: ...
+        def _face_gate(
+            self, rt: RuleRuntime, ts: float, frame: Any, hits: list[Any]
+        ) -> tuple[bool, str]: ...
+        def _face_vote_step(
+            self, rt: RuleRuntime, ts: float, passed: bool, *, vlm_arbitration: bool = True
+        ) -> tuple[bool, str]: ...
+        def _emit_face_authoritative(self, rt: RuleRuntime, now: float) -> None: ...
+        # VLM 提交 / 轮询 / 降级探测
+        def _submit_vlm(self, rt: RuleRuntime) -> None: ...
+        def _launch_vlm(
+            self, rt: RuleRuntime, frames: list[Any], *, update_status: bool = False
+        ) -> None: ...
+        def _poll_vlm(self, now: float) -> None: ...
+        def _start_probe(self, rt: RuleRuntime, now: float) -> None: ...
+        # 证据与录像
+        def _start_recording(self, rt: RuleRuntime, trigger_ts: float) -> None: ...
+        def _ensure_recording(self, rt: RuleRuntime) -> None: ...
+        def _cancel_unbound_recording(self, rt: RuleRuntime) -> None: ...
+        def _emit(
+            self,
+            rt: RuleRuntime,
+            verdict: VlmVerdict,
+            incident_type: str,
+            severity: str,
+            title: str,
+            *,
+            review_status: str | None = None,
+            notify: bool = True,
+        ) -> Incident: ...
 
