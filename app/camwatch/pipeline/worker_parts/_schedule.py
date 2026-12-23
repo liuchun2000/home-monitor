@@ -356,55 +356,7 @@ class ScheduleMixin(WorkerBase):
         now: float,
     ) -> None:
         rule = rt.rule
-
-        if rt.resource_wait_until > now:
-            return  # 等待全局 VLM 资源；保留窗口，不取新帧、不进入事件冷却
-        if rt.state == PipelineState.TRIGGERED and rt.resource_wait_until > 0.0:
-            # 正常情况下由 _expire_cooldowns() 先行发起重试；兜底处理直接步进到期的情形。
-            rt.resource_wait_until = 0.0
-            rt.retry_pending = False
-            self._set_rule_state(rt, PipelineState.VLM, "VLM 资源可用，重试原事件窗口")
-            self._launch_vlm(rt, rt.retry_frames)
-            return
-
-        if rt.state == PipelineState.COOLDOWN:
-            if now >= rt.cooldown_until:
-                if rt.probe_pending and rt.vlm_degraded:
-                    # 降级态恢复探测：全局节流，避免多规则同时把失败的 VLM 调用放大 N 倍。
-                    self._start_probe(rt, now)
-                elif rt.retry_pending and rt.retry_frames:
-                    # 块①：瞬态错误重试——复用同一帧窗口，不重走门控、不重发候选。
-                    rt.retry_pending = False
-                    self._set_rule_state(rt, PipelineState.VLM, "瞬态失败后重试同一帧窗口")
-                    self._launch_vlm(rt, rt.retry_frames)
-                else:
-                    rt.state = PipelineState.IDLE
-                    rt.last_eval_ts = now
-                    self._clear_cooldown(rt)
-                    self._set_rule_state(rt, PipelineState.IDLE, "回到巡检")
-            return
-
-        if rt.state == PipelineState.VLM:
-            return  # 由 _poll_vlm 处理
-
-        if rt.state == PipelineState.TRIGGERED:
-            if ts - rt.last_active_ts + 1e-9 < rule.active_interval_s:
-                return
-            rt.last_active_ts = ts
-            rt.window = self._build_window(rt.trigger_ts, ts, rule.pre_buffer_s)
-            with self._status_lock:
-                self._status.samples_total += 1
-            if ts - rt.trigger_ts >= rule.window_s:
-                self._submit_vlm(rt)
-            else:
-                self._update_status(
-                    state=PipelineState.TRIGGERED,
-                    rule=rule.id,
-                    message=(
-                        f"加密采样 {rule.active_interval_s}s/帧，窗口 "
-                        f"{ts - rt.trigger_ts:.1f}/{rule.window_s:.1f}s，已取 {len(rt.window)} 帧"
-                    ),
-                )
+        if self._step_non_idle(rt, ts, now):
             return
 
         # ---------------- IDLE：按本规则自己的评估节拍（C1 动态）评估
@@ -454,13 +406,78 @@ class ScheduleMixin(WorkerBase):
             return
 
         # ---- P1 初筛：先确认"值不值得叫 VLM"，再决定是否加密采样
+        passed, gate_message = self._run_p1_gates(rt, ts, frame, hits)
+        if not passed:
+            self._update_status(state=PipelineState.IDLE, rule=rule.id, message=gate_message)
+            return
+
+        self._begin_triggered(rt, ts, hits, now, pose_independent, face_independent)
+
+    def _step_non_idle(self, rt: RuleRuntime, ts: float, now: float) -> bool:
+        """处理非 IDLE 态（资源等待 / 冷却 / VLM 轮询 / TRIGGERED 加密采样）；已处理返回 True。"""
+        rule = rt.rule
+        if rt.resource_wait_until > now:
+            return True  # 等待全局 VLM 资源；保留窗口，不取新帧、不进入事件冷却
+        if rt.state == PipelineState.TRIGGERED and rt.resource_wait_until > 0.0:
+            # 正常情况下由 _expire_cooldowns() 先行发起重试；兜底处理直接步进到期的情形。
+            rt.resource_wait_until = 0.0
+            rt.retry_pending = False
+            self._set_rule_state(rt, PipelineState.VLM, "VLM 资源可用，重试原事件窗口")
+            self._launch_vlm(rt, rt.retry_frames)
+            return True
+
+        if rt.state == PipelineState.COOLDOWN:
+            if now >= rt.cooldown_until:
+                if rt.probe_pending and rt.vlm_degraded:
+                    # 降级态恢复探测：全局节流，避免多规则同时把失败的 VLM 调用放大 N 倍。
+                    self._start_probe(rt, now)
+                elif rt.retry_pending and rt.retry_frames:
+                    # 块①：瞬态错误重试——复用同一帧窗口，不重走门控、不重发候选。
+                    rt.retry_pending = False
+                    self._set_rule_state(rt, PipelineState.VLM, "瞬态失败后重试同一帧窗口")
+                    self._launch_vlm(rt, rt.retry_frames)
+                else:
+                    rt.state = PipelineState.IDLE
+                    rt.last_eval_ts = now
+                    self._clear_cooldown(rt)
+                    self._set_rule_state(rt, PipelineState.IDLE, "回到巡检")
+            return True
+
+        if rt.state == PipelineState.VLM:
+            return True  # 由 _poll_vlm 处理
+
+        if rt.state == PipelineState.TRIGGERED:
+            if ts - rt.last_active_ts + 1e-9 < rule.active_interval_s:
+                return True
+            rt.last_active_ts = ts
+            rt.window = self._build_window(rt.trigger_ts, ts, rule.pre_buffer_s)
+            with self._status_lock:
+                self._status.samples_total += 1
+            if ts - rt.trigger_ts >= rule.window_s:
+                self._submit_vlm(rt)
+            else:
+                self._update_status(
+                    state=PipelineState.TRIGGERED,
+                    rule=rule.id,
+                    message=(
+                        f"加密采样 {rule.active_interval_s}s/帧，窗口 "
+                        f"{ts - rt.trigger_ts:.1f}/{rule.window_s:.1f}s，已取 {len(rt.window)} 帧"
+                    ),
+                )
+            return True
+        return False
+
+    def _run_p1_gates(
+        self, rt: RuleRuntime, ts: float, frame: Any, hits: list[Any]
+    ) -> tuple[bool, str]:
+        """执行姿态/人脸初筛（含不确定带跨帧投票），返回 (是否通过, 未通过时的状态文案)。"""
+        rule = rt.rule
         rt.gate_notes = {}
         if rule.use_pose:
             # hits 为空时姿态模型直接在全图检测；有通用检测框时仍用框做 ROI。
             passed, note = self._pose_gate(rt, ts, frame, hits)
             if not passed:
-                self._update_status(state=PipelineState.IDLE, rule=rule.id, message=note)
-                return
+                return False, note
 
         if rule.use_face:
             passed, note = self._face_gate(rt, ts, frame, hits)
@@ -476,12 +493,20 @@ class ScheduleMixin(WorkerBase):
                 rt, ts, passed, vlm_arbitration=self._face_vlm_arbitration(rt)
             )
             if not passed or not voted:
-                self._update_status(
-                    state=PipelineState.IDLE, rule=rule.id,
-                    message=note if not passed else vote_note,
-                )
-                return
+                return False, note if not passed else vote_note
+        return True, ""
 
+    def _begin_triggered(
+        self,
+        rt: RuleRuntime,
+        ts: float,
+        hits: list[Any],
+        now: float,
+        pose_independent: bool,
+        face_independent: bool,
+    ) -> None:
+        """门控通过后进入 TRIGGERED：重置候选态、建窗口、启录像并落候选事件。"""
+        rule = rt.rule
         # D2：进入 TRIGGERED 时清掉持续确认状态，下一次巡检必须重新累计倒地时长
         rt.pose_since = 0.0
         rt.pose_hits = 0
@@ -548,4 +573,3 @@ class ScheduleMixin(WorkerBase):
             rt.candidate_is_cached = not notify_coarse
             with self._status_lock:
                 self._status.candidates_sent += 1
-
