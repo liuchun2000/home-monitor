@@ -23,6 +23,7 @@ from typing import Annotated, Any
 from fastapi import Depends
 
 from ..config import Settings
+from ..events import EventBus
 from ..health import HealthMonitor
 from ..notify import Notifier, PolicyNotifier
 from ..pipeline.supervisor import Supervisor
@@ -75,6 +76,8 @@ class AppState:
     recorder: RecordingManager | None = None
     # E 组：系统健康告警评估器（接口 GET /api/health/alerts 使用）
     health_monitor: HealthMonitor | None = None
+    # D2：进程内事件总线（事件落库后经 on_incident 派发，默认同步模式）
+    event_bus: EventBus | None = None
 
     def component_status(self) -> dict[str, Any]:
         """真实可用性 + 插件可观测性：impls 反映实际生效实现，失败原因写进 errors。"""
@@ -144,6 +147,8 @@ class AppState:
             ("face_gate", self.face_gate_policy),
         ):
             _close_component(name, comp)
+        if self.event_bus is not None:
+            self.event_bus.close()
         self.db.close()
 
 

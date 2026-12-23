@@ -22,6 +22,7 @@ import os
 from typing import Any, Callable
 
 from ..config import Settings
+from ..events import INCIDENT_EVENT, EventBus
 from ..health import HealthMonitor
 from ..models import NotificationPolicy
 from ..notify import Notifier, PolicyNotifier
@@ -224,7 +225,12 @@ def build_state(settings: Settings | None = None, *, db: Storage | None = None) 
         engine=notify_policy_engine,
     )
     notifier: Notifier = policy_notifier
-    on_incident = notifier.publish
+
+    # D2：事件总线。通知策略订阅者优先级最高（裁决只做一次且先于其它副作用），
+    # on_incident 适配为总线派发，Supervisor/Sampler/worker 无需感知总线存在。
+    event_bus = EventBus()
+    event_bus.subscribe(INCIDENT_EVENT, policy_notifier.publish, priority=100)
+    on_incident = event_bus.emit_incident
 
     # D 组：事件触发录像（门控通过即录片段）+ 保留策略；ffmpeg 缺失时自动降级为不录制。
     recorder = RecordingManager(s, db)
@@ -247,4 +253,5 @@ def build_state(settings: Settings | None = None, *, db: Storage | None = None) 
         component_contracts=component_contracts,
         recorder=recorder,
         health_monitor=health_monitor,
+        event_bus=event_bus,
     )
