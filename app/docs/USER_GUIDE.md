@@ -343,7 +343,13 @@ vlm.acme = "acme_camwatch:build_vlm"
 face_gate.acme = "acme_camwatch:build_face_gate"
 ```
 
-再在 `.env` 设置对应的 `CAMWATCH_<KIND>_IMPL=acme`（默认实现见 [8. 完整配置项参考](#8-完整配置项参考)）。装配失败会记入 `component_errors`：关键组件（detector/vlm/notifier/face_gate）退回默认实现，可选初筛（pose/face）置 None 退回 P0 行为；演示模式（`CAMWATCH_STUB=1`）固定使用 Stub 视觉组件。验收用例见 `tests/test_registry.py`、`tests/test_gate_policy.py`。
+再在 `.env` 设置对应的 `CAMWATCH_<KIND>_IMPL=acme`（默认实现见 [8. 完整配置项参考](#8-完整配置项参考)）。装配失败会记入 `component_errors`：关键组件（detector/vlm/notifier/face_gate/notify_policy）退回默认实现，可选初筛（pose/face）置 None 退回 P0 行为；演示模式（`CAMWATCH_STUB=1`）固定使用 Stub 视觉组件。验收用例见 `tests/test_registry.py`、`tests/test_gate_policy.py`、`tests/test_structure_plugins.py`。
+
+事件订阅与通知多通道（契约 1.4 / 1.3）：
+
+- **事件订阅**：第三方包通过 `camwatch.events` entry_points 注册 `<event>.<name>` 处理器（入口值指向可调用对象，如 `incident.acme = "acme_camwatch.events:on_incident"`）。事件落库后经进程内 `EventBus` 派发：宿主通知策略优先级 100 先裁决，第三方默认 0 随后执行（`camwatch_priority` 可调）；`camwatch_contract` 可写在模块或 handler 上。加载失败/契约不兼容记入 `/api/health` 的 `plugins.event_errors`，已订阅清单见 `plugins.event_subscribers`；`camwatch --check` 输出「事件订阅（camwatch.events）」段落。详见 [PLUGIN_DEVELOPMENT.md](PLUGIN_DEVELOPMENT.md) §6。
+- **通知器多通道广播**：`CAMWATCH_NOTIFIER_IMPLS=mqtt,acme`（逗号分隔有序列表，与 `CAMWATCH_NOTIFIER_IMPL` 互斥）；先经通知策略裁决一次，再 fan-out 到各通道，失败通道跳过不影响其它通道。
+- **存储后端**：`CAMWATCH_STORAGE_BACKEND`（当前内置仅 `sqlite`，未知值启动/`--check` 显式报错）；代码/测试可经 `build_state(settings, db=...)` / `create_app(settings, db=...)` 注入自定义 `Storage` 实现（同样经 `Storage` 协议校验）。
 
 ---
 
@@ -667,6 +673,7 @@ curl -s localhost:8080/api/faces | python3 -m json.tool
 | 配置 | 默认值 | 说明 |
 |---|---|---|
 | `CAMWATCH_DB` | `data/camwatch.db` | SQLite 数据库路径 |
+| `CAMWATCH_STORAGE_BACKEND` | `sqlite` | 存储后端选择；当前内置仅 `sqlite`，未知值启动/`--check` 显式报错；测试可经 `build_state(..., db=...)` 注入 `Storage` 实现 |
 | `CAMWATCH_EVIDENCE_DIR` | `data/evidence` | 事件证据图目录 |
 | `CAMWATCH_MEDIA_RTSP_BASE` | `rtsp://127.0.0.1:8554` | MediaMTX 基地址，用于拼接 `pull_url` |
 | `CAMWATCH_YOLO_MODEL` | `yolov8n.pt` | YOLO 权重 |
@@ -764,6 +771,8 @@ curl -s localhost:8080/api/faces | python3 -m json.tool
 | `CAMWATCH_POSE_IMPL` | 空（默认 `yolo`） | 组件扩展点：`pose.<name>` 注册的姿态估计器名 |
 | `CAMWATCH_FACE_IMPL` | 空（默认 `insightface`） | 组件扩展点：`face.<name>` 注册的人脸识别器名 |
 | `CAMWATCH_NOTIFIER_IMPL` | 空（默认 `mqtt`） | 组件扩展点：`notifier.<name>` 注册的通知器名 |
+| `CAMWATCH_NOTIFIER_IMPLS` | 空 | 通知器多通道广播（D3，逗号分隔有序列表，如 `mqtt,acme`）；与 `CAMWATCH_NOTIFIER_IMPL` 互斥，冲突/空项/重复项显式报错 |
+| `CAMWATCH_NOTIFY_POLICY_IMPL` | 空（默认 `default`） | 通知策略扩展点：`notify_policy.<name>` 注册的裁决器名（静默/去重/摘要，与通知通道正交） |
 | `CAMWATCH_FACE_GATE_IMPL` | 空（默认 `three_band`） | 人脸门控判定策略扩展点：`face_gate.<name>` 注册的策略名（与 `FACE_IMPL` 独立） |
 | `CAMWATCH_STREAM_IMPL` | 空（默认 `video`） | 流源扩展点：`stream.<name>` 注册的实现名，工厂 `(settings, camera)` |
 | `CAMWATCH_TRACKER_IMPL` | 空（默认 `yolo`） | 跟踪器扩展点：`tracker.<name>` 注册的实现名，显式配置时优先于 detector 自带 `track()` |
@@ -794,7 +803,7 @@ CAMWATCH_VLM_KEEPALIVE_INTERVAL=0  # P5：VLM 期间不再续帧
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/` | 单页管理界面 |
-| GET | `/api/health` | 运行模式 / 健康与组件状态（`components` 含 `contract_version`、实际生效 `impls`、`contracts`、`available`、`capabilities`、`errors`）/ 预览与存储录制状态 / VLM 队列 / 版本 |
+| GET | `/api/health` | 运行模式 / 健康与组件状态（`components` 含 `contract_version`、实际生效 `impls`、`contracts`、`available`、`capabilities`、`errors`；`plugins` 含第三方路由 `routes`/`errors` 与事件订阅 `event_subscribers`/`event_errors`）/ 预览与存储录制状态 / VLM 队列 / 版本 |
 | GET | `/api/health/alerts` | 健康告警（摄像头离线/画面卡死/VLM 不可达/磁盘水位） |
 | GET | `/api/plugins` | 已挂载的第三方插件路由与前端面板清单（`camwatch.routes` entry_points，挂载前缀 `/api/plugins/<name>`） |
 | GET | `/api/status` | 各摄像头运行状态（含 per-rule、VLM 队列、通知策略态） |

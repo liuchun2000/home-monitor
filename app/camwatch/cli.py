@@ -74,6 +74,32 @@ def _check_plugins(settings: Settings, stub: bool, lines: list[str], *, deep: bo
     return ok
 
 
+def _check_event_subscribers(lines: list[str]) -> bool:
+    """事件订阅预检（契约 1.4）：解析 camwatch.events entry_points 并校验契约，不实际订阅。"""
+    from .events import (
+        EVENT_ENTRY_POINT_GROUP,
+        iter_event_entry_points,
+        probe_event_subscriber,
+    )
+
+    eps = iter_event_entry_points()
+    if not eps:
+        return True
+    lines.append(f"事件订阅（{EVENT_ENTRY_POINT_GROUP}）:")
+    ok = True
+    for ep in eps:
+        info = probe_event_subscriber(ep)
+        status = "[可用]" if info["compatible"] else "[不兼容]"
+        contract = info["contract"] or "未声明"
+        lines.append(
+            f"{status} {info['label']} (契约 {contract}，优先级 {info['priority']})"
+        )
+        if not info["compatible"]:
+            ok = False
+            lines.append(f"    {info['reason']}")
+    return ok
+
+
 def _check_storage(settings: Settings, lines: list[str]) -> bool:
     """存储后端校验段落：后端可解析、协议校验通过、schema 版本匹配。"""
     from .storage import SCHEMA_VERSION, StorageConfigError, available_backends, build_storage
@@ -189,6 +215,9 @@ def _check(settings: Settings, *, deep: bool = False) -> int:
 
     # P0-2：插件组件契约预检（默认不构造实例；--deep 显式 opt-in 构造并校验形状）
     if not _check_plugins(settings, stub, lines, deep=deep):
+        ok = False
+    # 1.4：第三方事件订阅（camwatch.events entry_points）契约预检
+    if not _check_event_subscribers(lines):
         ok = False
 
     print("\n".join(lines))

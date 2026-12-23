@@ -140,6 +140,38 @@ def test_demo_jsonl_notifier() -> None:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_demo_event_subscriber_in_bus_and_health(monkeypatch: pytest.MonkeyPatch) -> None:
+    """示例插件 camwatch.events 订阅（incident.demo）：装配可观测 + 事件总线派发写 JSONL。"""
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("CAMWATCH_STUB", "1")
+    tmp = Path(tempfile.mkdtemp(prefix="camwatch-demo-events-"))
+    out = tmp / "events.jsonl"
+    monkeypatch.setenv("CAMWATCH_PLUGIN_DEMO_EVENTS_OUT", str(out))
+    s = _settings(tmp)
+    state = build_state(s)
+    set_state(state)
+    try:
+        subs = {x["label"]: x for x in state.event_subscribers}
+        assert subs["incident.demo"]["contract"] == "1.1"
+        assert subs["incident.demo"]["priority"] == 0
+        assert "incident.demo" not in state.event_subscriber_errors
+        incident = Incident(
+            camera_id="c1", rule_id="r1", incident_type="fall",
+            severity="critical", title="事件订阅示例",
+        )
+        state.event_bus.emit_incident(incident)
+        rows = [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines()]
+        assert rows and rows[-1]["id"] == incident.id
+        plugins = TestClient(create_app(s)).get("/api/health").json()["plugins"]
+        assert any(x["label"] == "incident.demo" for x in plugins["event_subscribers"])
+        assert plugins["event_errors"] == {}
+    finally:
+        state.shutdown()
+        set_state(None)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_demo_health_exposes_impls_and_contracts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -157,7 +189,7 @@ def test_demo_health_exposes_impls_and_contracts(
         resp = client.get("/api/health")
         assert resp.status_code == 200, resp.text
         comp = resp.json()["components"]
-        assert comp["contract_version"] == "1.3"
+        assert comp["contract_version"] == "1.4"
         for kind in ("detector", "notifier", "face_gate"):
             assert comp["impls"][kind] == "demo"
             assert comp["contracts"][kind] == "1.1"

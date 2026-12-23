@@ -10,9 +10,11 @@ P1 之后多了两个可注入组件：
 
 B3/D：真实模式下算法组件统一经 camwatch.registry 解析（默认实现 + 第三方 entry_points），
 分别由 CAMWATCH_<KIND>_IMPL 选择；face_gate 为人脸门控判定策略，与 face 识别器独立。
-1.2 起结构组件（stream/tracker/clip_encoder）与 1.3 通知策略（notify_policy）同经注册点解析。
+1.2 起结构组件（stream/tracker/clip_encoder）与 1.3 通知策略（notify_policy）同经注册点解析；
+1.4 起事件总线在装配时加载 ``camwatch.events`` entry_points（第三方事件订阅者），
+结果写入 AppState 供 ``/api/health`` 暴露。
 演示模式（CAMWATCH_STUB=1）固定使用 Stub 视觉组件，*_impl 仅对 notifier / face_gate /
-notify_policy 生效。
+notify_policy 生效；事件订阅者、插件路由在演示模式下同样加载。
 """
 
 from __future__ import annotations
@@ -22,7 +24,7 @@ import os
 from typing import Any, Callable
 
 from ..config import Settings
-from ..events import INCIDENT_EVENT, EventBus
+from ..events import INCIDENT_EVENT, EventBus, discover_event_subscribers
 from ..health import HealthMonitor
 from ..models import NotificationPolicy
 from ..notify import (
@@ -57,6 +59,9 @@ class _Assembler:
         self.component_errors: dict[str, str] = {}
         self.effective_impls: dict[str, str | None] = {k: None for k in DEFAULT_IMPL}
         self.component_contracts: dict[str, str | None] = {k: None for k in DEFAULT_IMPL}
+        # 1.4：第三方事件订阅结果（camwatch.events entry_points，按事件名/订阅者名记录）
+        self.event_subscribers: list[dict[str, Any]] = []
+        self.event_errors: dict[str, str] = {}
 
     def _disable(self, kind: str) -> None:
         self.effective_impls[kind] = None
@@ -274,6 +279,11 @@ class _Assembler:
         # on_incident 适配为总线派发，Supervisor/Sampler/worker 无需感知总线存在。
         event_bus = EventBus()
         event_bus.subscribe(INCIDENT_EVENT, policy_notifier.publish, priority=100)
+        # 1.4：第三方事件订阅（camwatch.events entry_points）；默认 priority=0 在通知策略
+        # 之后收到已裁决放行的事件，加载/契约失败只记 event_errors 并跳过。
+        loaded, errors = discover_event_subscribers(event_bus)
+        self.event_subscribers = [sub.as_dict() for sub in loaded]
+        self.event_errors = errors
         return notifier, policy_notifier, notifier_members, event_bus
 
     def component_members(self, notifier_members: list[str]) -> dict[str, list[str]]:
@@ -349,4 +359,6 @@ def build_state(settings: Settings | None = None, *, db: Storage | None = None) 
         health_monitor=health_monitor,
         event_bus=event_bus,
         component_members=assembler.component_members(notifier_members),
+        event_subscribers=assembler.event_subscribers,
+        event_subscriber_errors=assembler.event_errors,
     )

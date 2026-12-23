@@ -8,9 +8,9 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 APP_ROOT = REPO_ROOT / "app"
 
-# CI 门禁阈值（%）：当前基线 79.1%–79.9%（线程时序抖动），阈值略低于基线下限，只拦回退、不要求新代码追高
+# CI 门禁阈值（%）：当前基线 80.6%（线程时序小幅抖动），阈值低于基线约 1.6 个百分点，只拦回退、不要求新代码追高
 MIN_COVERAGE = 79
-BASELINE_TEXT = "79.1%–79.9%"
+BASELINE_TEXT = "80.6%"
 
 
 def _pyproject() -> dict:

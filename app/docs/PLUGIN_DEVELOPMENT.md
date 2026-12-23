@@ -1,11 +1,11 @@
 # camwatch 插件开发指南
 
-> 适用基线：`camwatch 0.2.0`，公开契约版本 `CONTRACT_VERSION = "1.3"`（见 `camwatch.plugins`；1.1 新增可选管理能力 `FaceLibrary`，1.2 新增 `stream` / `tracker` / `clip_encoder` 三类结构扩展点，1.3 新增通知策略 `notify_policy`）。
-> 本文是第三方扩展组件与 REST 路由域的现行口径；功能与部署总览见 [OVERVIEW_AND_DEPLOY.md](OVERVIEW_AND_DEPLOY.md)。
+> 适用基线：`camwatch 0.2.0`，公开契约版本 `CONTRACT_VERSION = "1.4"`（见 `camwatch.plugins`；1.1 新增可选管理能力 `FaceLibrary`，1.2 新增 `stream` / `tracker` / `clip_encoder` 三类结构扩展点，1.3 新增通知策略 `notify_policy`，1.4 新增事件订阅扩展点 `camwatch.events`）。
+> 本文是第三方扩展组件、REST 路由与事件订阅的现行口径；功能与部署总览见 [OVERVIEW_AND_DEPLOY.md](OVERVIEW_AND_DEPLOY.md)。
 
 ## 1. 扩展方式
 
-> **官方示例插件**：仓库根 [examples/camwatch-plugin-demo](../../examples/camwatch-plugin-demo/README.md) 是可直接 `pip install` 跑通的参考实现（detector / notifier / face_gate 组件 + `camwatch.routes` 路由与前端面板 + 契约声明），见 §7 三步跑通。
+> **官方示例插件**：仓库根 [examples/camwatch-plugin-demo](../../examples/camwatch-plugin-demo/README.md) 是可直接 `pip install` 跑通的参考实现（detector / notifier / face_gate 组件 + `camwatch.routes` 路由与前端面板 + `camwatch.events` 事件订阅 + 契约声明），见 §8 三步跑通。
 
 camwatch 通过 Python 标准 `importlib.metadata.entry_points` 发现第三方组件，无需修改主仓代码：
 
@@ -15,6 +15,9 @@ camwatch 通过 Python 标准 `importlib.metadata.entry_points` 发现第三方�
 detector.acme = "acme_camwatch:build_detector"
 vlm.acme = "acme_camwatch:build_vlm"
 face_gate.acme = "acme_camwatch:build_face_gate"
+
+[project.entry-points."camwatch.events"]
+incident.acme = "acme_camwatch.events:on_incident"   # 事件订阅，见 §6
 ```
 
 ```python
@@ -36,8 +39,9 @@ build_detector.camwatch_contract = "1.1"  # 声明所遵循的契约版本（也
 
 安装第三方包后，在 camwatch 的 `.env` 中设置 `CAMWATCH_DETECTOR_IMPL=acme` 并重启。`importlib.metadata` 依赖包元数据，因此第三方包须以 `pip install` 安装（含 `pip install -e .`），仅在 `PYTHONPATH` 中放源码目录不会被发现。
 
-REST 路由有两种接入方式：
-- **第三方插件**：通过 `camwatch.routes` entry_points 注册路由模块，宿主统一挂到 `/api/plugins/<name>` 前缀下并支持前端面板，见 §5；
+REST 路由与事件订阅同样走 entry_points，不改主仓代码：
+- **REST 路由**：通过 `camwatch.routes` entry_points 注册路由模块，宿主统一挂到 `/api/plugins/<name>` 前缀下并支持前端面板，见 §5；
+- **事件订阅**：通过 `camwatch.events` entry_points 注册 `<event>.<name>` 处理器（如 `incident.acme`），事件落库后经宿主事件总线派发，见 §6；
 - **主仓内二次开发**：在 `camwatch/api/routes/` 下新增 `<domain>.py` 并定义 `router = APIRouter(prefix="/api")` 即被自动聚合（不走 entry_points）。
 
 ## 2. 公开契约与版本
@@ -78,12 +82,12 @@ class AcmeDetector:
 
 装配前由 `registry.check_contract` 校验，宿主契约为 `CONTRACT_VERSION`（单一定义源在 `camwatch.registry`，`camwatch.plugins` re-export）。兼容规则（单主版本号整数比较）：
 
-| 插件声明 | 宿主 1.3 | 结果 |
+| 插件声明 | 宿主 1.4 | 结果 |
 |---|---|---|
-| `1.0` / `1.1` / `1.2` / `1.3` | ✅ | 兼容，记录声明值（`/api/health` 的 `components.contracts` 可见） |
-| `1.4` | ❌ | 插件按更新的契约构建，拒绝并提示升级 camwatch |
+| `1.0` / `1.1` / `1.2` / `1.3` / `1.4` | ✅ | 兼容，记录声明值（`/api/health` 的 `components.contracts` 可见） |
+| `1.5` | ❌ | 插件按更新的契约构建，拒绝并提示升级 camwatch |
 | `2.0` / `0.9` | ❌ | 主版本不兼容，拒绝并提示升级 camwatch 或适配插件 |
-| 未声明 | ⚠️ | 1.x 期间按兼容处理并告警一次，`contracts` 记 `"undeclared"`；**2.0 起改为直接拒绝** |
+| 未声明 | ⚠️ | 1.x 期间按兼容处理并告警一次，`contracts` / `events` 记 `"undeclared"`；**2.0 起改为直接拒绝** |
 
 不兼容的插件**不会被构造实例**（工厂体不执行），记入 `component_errors` 并走既有降级路径：关键组件退回内置默认，可选组件置 `None`。若工厂未声明而组件类声明了不兼容契约，则先调用可选 `close()` 再拒绝。
 
@@ -146,8 +150,8 @@ debug = cfg.get_bool("debug", False)
 
 - 组件可选实现 `close() -> None`：应用关闭时 `AppState.shutdown()` 会对 `detector` / `vlm` / `pose` / `face` / `face_gate` / `notifier`（经 `PolicyNotifier` 转调）统一调用，`notify_policy` 策略由 `PolicyNotifier.close()` 转调，异常只记日志、不阻断其它资源释放。建议释放模型、网络连接与后台线程。
 - 工厂抛异常时会记入 `component_errors` 并可经 `/api/health` 查看；关键组件（`detector` / `vlm` / `notifier` / `face_gate` / `notify_policy`）退回内置默认，可选初筛（`pose` / `face`）置 `None` 并退回纯 VLM 判断。
-- 演示模式（`CAMWATCH_STUB=1`）固定使用 Stub 视觉组件与合成流（`impls.stream="synthetic"`），`*_impl` 仅对 `notifier`、`face_gate`、`notify_policy`、`tracker` 与 `clip_encoder` 生效。
-- `/api/health` 的 `components` 字段暴露 `contract_version`、`impls`（十类实际生效实现名，未装配/关闭为 `null`，装配失败回退时显示默认实现名）、`contracts`（每类实际生效实现声明的契约版本，当前宿主为 `"1.3"`，另有 `"1.0"`/`"1.1"`/`"1.2"`/`"undeclared"`/`null`）、`available`（每类可用实现列表）、`capabilities`（组件可选能力，目前为 `{"face_library": bool}`）与 `errors`；顶层 `plugins` 字段暴露已挂载的插件路由清单与加载失败原因（`routes` / `errors`）。
+- 演示模式（`CAMWATCH_STUB=1`）固定使用 Stub 视觉组件与合成流（`impls.stream="synthetic"`），`*_impl` 仅对 `notifier`、`face_gate`、`notify_policy`、`tracker` 与 `clip_encoder` 生效；事件订阅者与插件路由在演示模式下同样加载。
+- `/api/health` 的 `components` 字段暴露 `contract_version`、`impls`（十类实际生效实现名，未装配/关闭为 `null`，装配失败回退时显示默认实现名）、`contracts`（每类实际生效实现声明的契约版本，当前宿主为 `"1.4"`，另有 `"1.0"`–`"1.3"`/`"undeclared"`/`null`）、`available`（每类可用实现列表）、`capabilities`（组件可选能力，目前为 `{"face_library": bool}`）与 `errors`；顶层 `plugins` 字段暴露已挂载的插件路由清单与加载失败原因（`routes` / `errors`），以及第三方事件订阅者清单与失败原因（`event_subscribers` / `event_errors`，见 §6）。
 
 ## 5. 插件 REST 路由与前端面板
 
@@ -188,25 +192,54 @@ export async function refresh(ctx) { /* 可选：再次进入时调用，未提�
 
 `ctx = { name, root, api, S, $, esc, toast }`：`root` 是插件专属容器，`api` 自动带登录态与 CSRF 头，样式沿用宿主 `card` / `muted` / `btn` 等类即可。插件前端模块须自包含（原生 ES module，无打包步骤）。参考实现见示例插件的 `camwatch_plugin_demo.routes`。
 
-## 6. 安全与许可
+## 6. 事件订阅扩展点（camwatch.events）
+
+第三方包可以订阅宿主进程内事件总线（`camwatch/events.py::EventBus`），在事件落库后收到回调，无需改主仓代码：
+
+```toml
+# 第三方包 pyproject.toml —— 入口名为 <event>.<name>，入口值指向可调用对象
+[project.entry-points."camwatch.events"]
+incident.acme = "acme_camwatch.events:on_incident"
+```
+
+```python
+# acme_camwatch/events.py
+from camwatch.plugins import IncidentView
+
+camwatch_contract = "1.4"   # 可写在模块或 handler 上（handler 优先）
+camwatch_priority = 50      # 可选，整数，默认 0；越大越先执行
+
+def on_incident(incident: IncidentView) -> None:
+    ...  # 事件已落库；payload 为 Incident 对象，核心字段见 IncidentView
+```
+
+- **事件与 payload**：目前事件名只有 `incident`（`events.INCIDENT_EVENT`），payload 为已落库的 `Incident` 对象（只读核心字段见 `camwatch.plugins.IncidentView`，含 `id` / `camera_id` / `space_id` / `rule_id` / `incident_type` / `severity` / `title` / `ts` / `evidence`；需要完整字段时自行向下转型 `model_dump()`）。
+- **执行顺序与语义**：按 `priority` 降序、同优先级按注册顺序执行。宿主内部 `PolicyNotifier` 订阅优先级为 **100**，因此第三方默认（0）在其后收到事件；此时通知策略已裁决并把结果写入 `evidence.notify_decision`（被静默/去重抑制的事件也会派发到总线，处理器如需区分可读该字段；`deliver=false` 时不会调用通知器）。声明 `camwatch_priority > 100` 可先于通知策略执行（此时 `notify_decision` 尚未写入）。
+- **同步派发**：默认在事件落库链路上同步执行（`EventBus(async_mode="sync")`），处理器应尽快返回；耗时工作请自行转后台线程/队列，或评估由宿主改为队列模式。处理器抛异常由总线逐个隔离并记日志，不影响落库、其它订阅者与通知。
+- **失败隔离**：单个 entry point 导入失败、入口值不可调用、名称不满足 `<event>.<name>`、或 `camwatch_contract` 与宿主不兼容（如 `2.0` / `1.5`）时，该订阅被跳过并记入 `/api/health` 的 `plugins.event_errors`（键为完整 `<event>.<name>`），不影响其它订阅者与主链路。未声明契约在 1.x 期间按兼容处理并告警一次，`contract` 记为 `"undeclared"`，2.0 起拒绝。`camwatch_priority` 非整数时告警并按 0 处理。
+- **可观测**：`/api/health` 的 `plugins.event_subscribers` 列出已订阅的 `{event, name, label, priority, contract}`，`plugins.event_errors` 列出失败原因；`camwatch --check` 额外输出「事件订阅（camwatch.events）」段落（`[可用] incident.acme (契约 1.4，优先级 50)` / `[不兼容]` 及原因，任一不兼容即退出码 1）；不实际订阅、不执行 handler。注意 `--check` 会加载入口对象（导入插件模块），与组件预检同为只加载不构造。
+- **演示模式**：`CAMWATCH_STUB=1` 下事件订阅者照常加载，便于在无摄像头/模型环境验证插件。
+- 参考实现：示例插件 `camwatch_plugin_demo.events:on_incident`（entry `incident.demo`，设置 `CAMWATCH_PLUGIN_DEMO_EVENTS_OUT` 后把事件追加写 JSONL，见其 [README](../../examples/camwatch-plugin-demo/README.md)）；验收用例见 `tests/test_event_subscribers.py`。
+
+## 7. 安全与许可
 
 - `entry_points` 是**进程内代码执行**，第三方插件等同被信任的代码，只应安装来源可靠的包。
 - 主仓采用 AGPL-3.0-only；以网络服务形式提供 camwatch 时须遵守第 13 节向交互用户提供源码。第三方插件若与 camwatch 形成结合作品，其许可兼容性需自行评估（见根目录 [NOTICE](../../NOTICE)）。
 - 默认人脸实现依赖的 `insightface buffalo_l` 预训练模型仅限非商业学术研究，商用需自行取得模型授权或关闭人脸比对；替换为人脸组件时请同样核对模型许可。
 
-## 7. 官方示例插件与本地验证
+## 8. 官方示例插件与本地验证
 
-仓库根 `examples/camwatch-plugin-demo/` 是官方示例包，演示 `entry_points` 发现（组件 + 路由）、契约版本声明、`close()` 生命周期与插件配置命名空间。从仓库根三步跑通：
+仓库根 `examples/camwatch-plugin-demo/` 是官方示例包，演示 `entry_points` 发现（组件 + 路由 + 事件订阅）、契约版本声明、`close()` 生命周期与插件配置命名空间。从仓库根三步跑通：
 
 ```bash
 pip install --no-deps -e ./app                            # 1. 安装宿主（如已装可跳过）
 pip install --no-deps -e ./examples/camwatch-plugin-demo   # 2. 真装示例插件（必须 pip install）
-CAMWATCH_STUB=0 CAMWATCH_DETECTOR_IMPL=demo camwatch --check  # 3. 预检契约，确认 [可用] detector=demo (契约 1.1)
+CAMWATCH_STUB=0 CAMWATCH_DETECTOR_IMPL=demo camwatch --check  # 3. 预检契约，确认 [可用] detector=demo (契约 1.1) 与事件订阅 incident.demo
 CAMWATCH_STUB=0 CAMWATCH_DETECTOR_IMPL=demo camwatch --check --deep  # 可选：构造组件并校验形状/签名
 ```
 
-启动后可用 `CAMWATCH_DETECTOR_IMPL=demo` / `CAMWATCH_NOTIFIER_IMPL=demo` / `CAMWATCH_FACE_GATE_IMPL=demo` 替换对应组件，并多出「示例面板」导航（`GET /api/plugins/demo/ping`）；示例插件的 `CAMWATCH_PLUGIN_DEMO_*` 配置见其 [README](../../examples/camwatch-plugin-demo/README.md)。
+启动后可用 `CAMWATCH_DETECTOR_IMPL=demo` / `CAMWATCH_NOTIFIER_IMPL=demo` / `CAMWATCH_FACE_GATE_IMPL=demo` 替换对应组件，并多出「示例面板」导航（`GET /api/plugins/demo/ping`）；事件订阅者 `incident.demo` 默认随装配生效（`CAMWATCH_PLUGIN_DEMO_EVENTS_OUT=/tmp/events.jsonl` 可观察收到的事件）。示例插件的 `CAMWATCH_PLUGIN_DEMO_*` 配置见其 [README](../../examples/camwatch-plugin-demo/README.md)。
 
-CI 在 `ruff` / `mypy` 之后用 `pip install --no-deps` 真装宿主与示例插件，再跑全量 `pytest`（含 `tests/test_example_plugin.py` 的 5 例：发现、装配与 `close()`、管道调用、JSONL 通知、`/api/health`；以及 `tests/test_plugin_routes.py` 对插件路由前缀、契约拒绝、隔离与鉴权的验收）。该文件以 `pytest.importorskip("camwatch_plugin_demo")` 保护，本地未装示例插件时自动跳过。
+CI 在 `ruff` / `mypy` 之后用 `pip install --no-deps` 真装宿主与示例插件，再跑全量 `pytest`（含 `tests/test_example_plugin.py` 的 6 例：发现、装配与 `close()`、管道调用、JSONL 通知、事件订阅进总线、`/api/health`；以及 `tests/test_plugin_routes.py` 对插件路由前缀、契约拒绝、隔离与鉴权的验收、`tests/test_event_subscribers.py` 对事件订阅的验收）。该文件以 `pytest.importorskip("camwatch_plugin_demo")` 保护，本地未装示例插件时自动跳过。
 
-提交新插件前建议至少覆盖：工厂成功装配、契约不兼容被拒绝、`close()` 释放与管道端到端运行。`tests/test_registry.py` 的 `test_entry_point_detector_in_build_state` 展示了用临时 `dist-info/entry_points.txt` + `sys.path` 注入模拟第三方包的轻量做法。
+提交新插件前建议至少覆盖：工厂成功装配、契约不兼容被拒绝、`close()` 释放与管道端到端运行、事件订阅派发。`tests/test_registry.py` 的 `test_entry_point_detector_in_build_state` 与 `tests/test_event_subscribers.py` 的 `fake_events` 夹具展示了用临时 `dist-info/entry_points.txt` + `sys.path` 注入模拟第三方包的轻量做法。

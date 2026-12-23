@@ -172,6 +172,8 @@ def test_build_state_wires_event_bus(monkeypatch: pytest.MonkeyPatch) -> None:
         state = build_state(settings)
         assert isinstance(state.event_bus, EventBus)
         assert state.supervisor.on_incident == state.event_bus.emit_incident
+        assert isinstance(state.event_subscribers, list)
+        assert state.event_subscriber_errors == {}
         extra: list[str] = []
         state.event_bus.subscribe(INCIDENT_EVENT, lambda inc: extra.append(inc.camera_id))
         state.event_bus.emit_incident(type("IncidentStub", (), {"camera_id": "cam-x"})())
