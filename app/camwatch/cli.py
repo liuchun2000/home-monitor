@@ -62,6 +62,37 @@ def _check_plugins(settings: Settings, stub: bool, lines: list[str], *, deep: bo
     return ok
 
 
+def _check_storage(settings: Settings, lines: list[str]) -> bool:
+    """存储后端校验段落：后端可解析、协议校验通过、schema 版本匹配。"""
+    from .storage import SCHEMA_VERSION, StorageConfigError, available_backends, build_storage
+
+    backend = (settings.storage_backend or "sqlite").strip().lower()
+    choices = ", ".join(available_backends())
+    lines.append(f"存储后端: {backend}（可选: {choices}）")
+    try:
+        db = build_storage(settings)
+    except StorageConfigError as exc:
+        lines.append(f"[不可用] 存储后端 {backend}: {exc}")
+        return False
+    except Exception as exc:  # noqa: BLE001 - 自检要把任何打开失败报出来而非崩溃
+        lines.append(f"[不可用] 存储后端 {backend} 打开失败: {exc}")
+        return False
+    try:
+        version = getattr(db, "schema_version", None)
+        if version is None:
+            lines.append(f"[可用] 存储后端 {backend}")
+            return True
+        if version != SCHEMA_VERSION:
+            lines.append(f"[不兼容] 数据库 schema v{version}，期望 v{SCHEMA_VERSION}")
+            return False
+        lines.append(f"[可用] 存储后端 {backend} (schema v{version})")
+        return True
+    finally:
+        close = getattr(db, "close", None)
+        if callable(close):
+            close()
+
+
 def _check(settings: Settings, *, deep: bool = False) -> int:
     """启动前自检：把最容易踩的坑提前报出来，而不是等到运行中报错。"""
     lines: list[str] = []
@@ -74,6 +105,9 @@ def _check(settings: Settings, *, deep: bool = False) -> int:
     lines.append(f"YOLO: {settings.yolo_model} device={settings.yolo_device} conf={settings.yolo_conf}")
     lines.append(f"VLM: {settings.vlm_model} @ {settings.vlm_base_url}")
     lines.append(f"监听: {settings.host}:{settings.port}")
+
+    if not _check_storage(settings, lines):
+        ok = False
 
     if not stub:
         try:

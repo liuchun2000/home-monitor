@@ -60,6 +60,12 @@ class DatabaseBase(SqliteStore):
         self.seed_default_rules()
         self.seed_default_user()
 
+    @property
+    def schema_version(self) -> int:
+        """当前库的 SQLite schema 版本（PRAGMA user_version，迁移后应等于 SCHEMA_VERSION）。"""
+        row = self._conn.execute("PRAGMA user_version").fetchone()
+        return int(row[0] or 0)
+
     # ---------------------------------------------------------------- schema
     def _init_schema(self) -> None:
         with self._lock, self._conn:

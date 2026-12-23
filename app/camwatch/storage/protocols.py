@@ -7,8 +7,11 @@
 
 约定：
   - 协议方法签名与 ``Database`` 对应方法一致（参数名、默认值、返回值）；
-  - ``Storage`` 是全部域协议的合集，``isinstance(db, Storage)`` 可用于冒烟校验实现完整性；
-  - 第三方数据库后端不在当前支持范围内（宿主未提供后端选择配置）。
+  - ``Storage`` 是全部域协议的合集，``isinstance(db, Storage)`` 可用于冒烟校验实现完整性，
+    装配期由 ``storage.factory.validate_storage`` 做完整成员 + 签名校验；
+  - 当前内置后端只有 SQLite（``CAMWATCH_STORAGE_BACKEND=sqlite``）；宿主支持
+    ``build_state(settings, db=...)`` / ``create_app(settings, db=...)`` 直接注入
+    ``Storage`` 实现，第三方数据库后端不在当前支持范围内。
 """
 
 from __future__ import annotations

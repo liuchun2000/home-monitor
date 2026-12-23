@@ -27,7 +27,7 @@ from ..models import NotificationPolicy
 from ..notify import Notifier, PolicyNotifier
 from ..pipeline.supervisor import Supervisor
 from ..recording import RecordingManager
-from ..storage import Database
+from ..storage import Storage, build_storage, validate_storage
 from ..streaming.synthetic import SyntheticStream
 from ..vision.detector import Detector, StubDetector
 from ..vision.face import StubFaceRecognizer
@@ -39,10 +39,18 @@ from .state import AppState
 logger = logging.getLogger(__name__)
 
 
-def build_state(settings: Settings | None = None) -> AppState:
-    """按配置装配完整应用状态（存储、组件、管道、通知、录像、健康监控）。"""
+def build_state(settings: Settings | None = None, *, db: Storage | None = None) -> AppState:
+    """按配置装配完整应用状态（存储、组件、管道、通知、录像、健康监控）。
+
+    ``db`` 为 None 时经 ``storage.build_storage(settings)`` 按配置构造后端（默认 SQLite）；
+    传入时直接使用该 ``Storage`` 实现并先做协议校验（成员 + 宽松签名）。注入的存储
+    实例所有权移交 ``AppState``，由 ``shutdown()`` 统一 ``close()``。
+    """
     s = settings or Settings.load()
-    db = Database(s.db_path)
+    if db is None:
+        db = build_storage(s)
+    else:
+        validate_storage(db)
     stub = os.getenv("CAMWATCH_STUB", "0") == "1"
 
     stream_factory: Callable[[], Any] | None = None

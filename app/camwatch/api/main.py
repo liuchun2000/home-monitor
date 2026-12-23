@@ -22,6 +22,7 @@ from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Resp
 from .. import __version__
 from ..config import Settings
 from ..logrotate import SizeTotalRotatingFileHandler
+from ..storage import Storage
 from .plugin_routes import discover_plugin_routes
 from .routes import router as api_router
 from .state import get_state, set_state
@@ -90,14 +91,14 @@ def configure_logging(settings: Settings) -> None:
         logging.getLogger(__name__).warning("文件日志初始化失败 %s: %s", log_file, exc)
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(settings: Settings | None = None, *, db: Storage | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         s = settings or Settings.load()
         configure_logging(s)
         from .bootstrap import build_state
 
-        state = build_state(s)
+        state = build_state(s, db=db)
         set_state(state)
         logger.info(
             "camwatch 启动: stub=%s db=%s evidence=%s",
