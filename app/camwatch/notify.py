@@ -25,11 +25,74 @@ from .notify_policy import DefaultNotifyPolicy, NotifyDecision, NotifyPolicy
 from .timeutil import get_timezone_name, now_local
 
 __all__ = [
-    "Notifier", "NoopNotifier", "MqttNotifier", "PolicyNotifier", "build_notifier",
+    "Notifier", "NoopNotifier", "MqttNotifier", "CompositeNotifier", "PolicyNotifier",
+    "build_notifier", "NotifierConfigError", "parse_notifier_impls",
     "DefaultNotifyPolicy", "NotifyDecision", "NotifyPolicy",
 ]
 
 logger = logging.getLogger(__name__)
+
+
+class NotifierConfigError(ValueError):
+    """通知器配置错误（单/多实现互斥、空实现名、重复实现）。"""
+
+
+def parse_notifier_impls(settings: Any) -> list[str]:
+    """解析 ``CAMWATCH_NOTIFIER_IMPLS``（逗号分隔有序列表）。
+
+    - 与单实现 ``CAMWATCH_NOTIFIER_IMPL`` 互斥，同时配置直接报错，不留隐式优先级；
+    - 空项 / 重复项报错；返回去空白、小写化后的实现名列表（空配置返回 ``[]``）。
+    """
+    single = str(getattr(settings, "notifier_impl", "") or "").strip()
+    raw = str(getattr(settings, "notifier_impls", "") or "").strip()
+    if single and raw:
+        raise NotifierConfigError(
+            "CAMWATCH_NOTIFIER_IMPL 与 CAMWATCH_NOTIFIER_IMPLS 互斥，请只配置一个"
+        )
+    if not raw:
+        return []
+    parts = [part.strip().lower() for part in raw.split(",")]
+    if any(not part for part in parts):
+        raise NotifierConfigError(f"CAMWATCH_NOTIFIER_IMPLS 含空实现名: {raw!r}")
+    names: list[str] = []
+    for part in parts:
+        if part in names:
+            raise NotifierConfigError(f"CAMWATCH_NOTIFIER_IMPLS 含重复实现 {part!r}")
+        names.append(part)
+    return names
+
+
+class CompositeNotifier:
+    """广播通知器：按配置顺序把事件发给所有成员通道。
+
+    - ``publish`` 返回「任一通道成功」；单个成员抛错只记日志，不影响其它成员；
+    - ``close`` 逐个关闭并隔离异常；
+    - 策略裁决由外层 ``PolicyNotifier`` 做一次，再 fan-out 到各通道。
+    """
+
+    def __init__(self, members: list[Notifier]) -> None:
+        self.members: list[Notifier] = list(members)
+
+    def publish(self, incident: IncidentView) -> bool:
+        ok = False
+        for idx, member in enumerate(self.members):
+            try:
+                if member.publish(incident):
+                    ok = True
+            except Exception as exc:  # noqa: BLE001 - 单通道失败不影响其它通道与落库
+                logger.warning(
+                    "通知通道 #%d (%s) 发布失败: %s", idx, type(member).__name__, exc
+                )
+        return ok
+
+    def close(self) -> None:
+        for idx, member in enumerate(self.members):
+            try:
+                member.close()
+            except Exception as exc:  # noqa: BLE001 - 关闭阶段逐个隔离
+                logger.warning(
+                    "通知通道 #%d (%s) 关闭失败: %s", idx, type(member).__name__, exc
+                )
 
 
 class NoopNotifier:

@@ -39,26 +39,38 @@ def _deep_preflight_args(kind: str, settings: Settings) -> tuple[Any, ...]:
 def _check_plugins(settings: Settings, stub: bool, lines: list[str], *, deep: bool = False) -> bool:
     """插件契约预检段落：默认不构造实例，deep=True 时构造并校验形状。"""
     from . import registry
+    from .notify import NotifierConfigError, parse_notifier_impls
     from .plugins import COMPONENT_KINDS
 
     lines.append(f"插件契约: {registry.CONTRACT_VERSION}" + ("（深预检）" if deep else ""))
     ok = True
+    notifier_multi: list[str] = []
+    try:
+        notifier_multi = parse_notifier_impls(settings)
+    except NotifierConfigError as exc:
+        lines.append(f"[配置错误] 通知器多通道: {exc}")
+        ok = False
     for kind in COMPONENT_KINDS:
         if stub and kind in ("detector", "vlm", "pose", "face"):
             continue  # 演示模式视觉四类是固定 stub，*_impl 不生效
-        name = getattr(settings, f"{kind}_impl", "") or registry.DEFAULT_IMPL[kind]
-        args = _deep_preflight_args(kind, settings) if deep else ()
-        try:
-            result = registry.preflight(kind, name, deep=deep, args=args)
-        finally:
-            if deep and kind == "clip_encoder":
-                Path(args[1]).unlink(missing_ok=True)  # 清理深预检产生的临时片段文件
-        status = "[可用]" if result["compatible"] else "[不兼容]"
-        contract = result["contract"] or "未声明"
-        lines.append(f"{status} {kind}={result['name']} (契约 {contract})")
-        if not result["compatible"]:
-            ok = False
-            lines.append(f"    {result['reason']}")
+        if kind == "notifier" and notifier_multi:
+            names = notifier_multi
+        else:
+            names = [getattr(settings, f"{kind}_impl", "") or registry.DEFAULT_IMPL[kind]]
+        for name in names:
+            args = _deep_preflight_args(kind, settings) if deep else ()
+            try:
+                result = registry.preflight(kind, name, deep=deep, args=args)
+            finally:
+                if deep and kind == "clip_encoder":
+                    Path(args[1]).unlink(missing_ok=True)  # 清理深预检产生的临时片段文件
+            status = "[可用]" if result["compatible"] else "[不兼容]"
+            contract = result["contract"] or "未声明"
+            label = f"{kind}[{name}]" if kind == "notifier" and notifier_multi else f"{kind}={result['name']}"
+            lines.append(f"{status} {label} (契约 {contract})")
+            if not result["compatible"]:
+                ok = False
+                lines.append(f"    {result['reason']}")
     return ok
 
 

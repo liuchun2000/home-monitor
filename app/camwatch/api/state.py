@@ -72,6 +72,8 @@ class AppState:
     effective_impls: dict[str, str | None] = field(default_factory=dict)
     # 实际生效实现声明的契约版本（"1.3" / "undeclared" / None=未装配），供 /api/health 暴露
     component_contracts: dict[str, str | None] = field(default_factory=dict)
+    # D3：每类组件实际生效的实现名列表（notifier 可多通道，其余单实现）
+    component_members: dict[str, list[str]] = field(default_factory=dict)
     # D 组：事件触发录像管理器（None=未启用录制）
     recorder: RecordingManager | None = None
     # E 组：系统健康告警评估器（接口 GET /api/health/alerts 使用）
@@ -123,6 +125,7 @@ class AppState:
             "contract_version": CONTRACT_VERSION,
             "impls": impls,
             "contracts": contracts,
+            "members": {kind: list(self.component_members.get(kind, [])) for kind in COMPONENT_KINDS},
             "available": {kind: available(kind) for kind in COMPONENT_KINDS},
             # 组件可选能力：face_library=当前 face 组件是否实现 FaceLibrary（家人库管理）
             "capabilities": {"face_library": supports_face_library(self.face)},
