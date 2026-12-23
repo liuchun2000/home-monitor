@@ -35,7 +35,11 @@ resolve() 先查内置注册表，再查 entry_points；名称为空时使用 DE
 from __future__ import annotations
 
 import importlib.metadata
+import logging
+from dataclasses import dataclass
 from typing import Any, Callable
+
+logger = logging.getLogger(__name__)
 
 # 公开契约版本单一定义源（camwatch.plugins 从此 re-export，避免循环导入）
 # 1.0 初始契约；1.1 拆 FaceLibrary 能力；1.2 结构组件 stream/tracker/clip_encoder；
@@ -118,6 +122,10 @@ def resolve(kind: str, name: str | None, *, default: str | None = None) -> Facto
 class PluginContractError(RuntimeError):
     """插件声明的契约版本与宿主不兼容（装配前拒绝，不会构造实例）。"""
 
+    def __init__(self, message: str, *, declared: str | None = None) -> None:
+        super().__init__(message)
+        self.declared = declared
+
 
 def contract_of(obj: Any) -> str | None:
     """读取工厂函数或组件类/实例上的 ``camwatch_contract`` 声明。
@@ -175,55 +183,100 @@ def check_contract(
     return True, f"契约 {declared} 兼容宿主 {host}"
 
 
+@dataclass(frozen=True)
+class ResolvedComponent:
+    """解析与契约校验的结果（不构造实例）。"""
+
+    kind: str
+    name: str
+    factory: Factory
+    contract: str | None  # 工厂声明的契约版本；None=未声明
+
+
+def resolve_checked(
+    kind: str, name: str | None, *, default: str | None = None
+) -> ResolvedComponent:
+    """解析工厂并校验契约版本，返回元信息；**不构造实例**。
+
+    这是契约解析与校验的唯一入口：``preflight`` / ``build_component_info`` /
+    ``api.bootstrap`` 均复用它，避免各处重复实现导致语义漂移。
+    契约不兼容抛 ``PluginContractError``（附带 ``declared`` 供预检展示）。
+    """
+    default_name = (default or "").strip().lower() or DEFAULT_IMPL.get(kind.lower(), "")
+    chosen = (name or "").strip().lower() or default_name
+    factory = resolve(kind, name, default=default_name)
+    declared = contract_of(factory)
+    ok, reason = check_contract(declared)
+    if not ok:
+        raise PluginContractError(
+            f"{kind} 实现 {chosen!r} 契约不兼容: {reason}", declared=declared
+        )
+    return ResolvedComponent(kind.lower(), chosen, factory, declared)
+
+
 def preflight(kind: str, name: str | None) -> dict[str, Any]:
     """预检某类组件的实现是否可解析且契约兼容，**不构造实例**（供 --check 使用）。"""
     chosen = (name or "").strip().lower() or DEFAULT_IMPL.get(kind.lower(), "")
     try:
-        factory = resolve(kind, name, default=DEFAULT_IMPL.get(kind.lower()))
+        info = resolve_checked(kind, name, default=DEFAULT_IMPL.get(kind.lower()))
     except LookupError as exc:
         return {"kind": kind.lower(), "name": chosen, "contract": None,
                 "compatible": False, "reason": str(exc)}
-    declared = contract_of(factory)
-    ok, reason = check_contract(declared)
-    return {"kind": kind.lower(), "name": chosen, "contract": declared,
-            "compatible": ok, "reason": reason}
+    except PluginContractError as exc:
+        return {"kind": kind.lower(), "name": chosen, "contract": exc.declared,
+                "compatible": False, "reason": str(exc)}
+    return {"kind": info.kind, "name": info.name, "contract": info.contract,
+            "compatible": True, "reason": check_contract(info.contract)[1]}
 
 
-def build_component(
+def build_component_info(
     kind: str, name: str | None, *args: Any, default: str | None = None
-) -> tuple[Any, str | None]:
-    """解析实现、校验契约并调用工厂，返回 ``(组件实例, 声明的契约版本或 None)``。
+) -> tuple[Any, str | None, str]:
+    """解析、校验契约并调用工厂，返回 ``(组件实例, 声明的契约版本或 None, 实现名)``。
 
-    工厂签名按 kind 约定（前六类 ``(settings)``；``stream``/``tracker`` 为
+    工厂签名按 kind 约定（前七类 ``(settings)``；``stream``/``tracker`` 为
     ``(settings, camera)``；``clip_encoder`` 为 ``(settings, path, width, height, fps)``）。
     契约不兼容抛 ``PluginContractError`` 且**不构造实例**；若工厂未声明而组件实例声明了
-    不兼容契约，则先调用可选 ``close()`` 再拒绝。未声明契约时返回 ``None``（1.x 期间
-    按兼容处理，是否告警由调用方决定）。
+    不兼容契约，则先调用可选 ``close()`` 再拒绝。未声明契约时返回 ``None`` 并告警一次
+    （1.x 期间按兼容处理，2.0 起改为拒绝）。
     """
-    chosen = (
-        (name or "").strip().lower()
-        or (default or "").strip().lower()
-        or DEFAULT_IMPL.get(kind.lower(), "")
-    )
-    factory = resolve(kind, name or None, default=default or DEFAULT_IMPL.get(kind.lower()))
-    factory_contract = contract_of(factory)
-    ok, reason = check_contract(factory_contract)
-    if not ok:
-        raise PluginContractError(f"{kind} 实现 {chosen!r} 契约不兼容: {reason}")
-    comp = factory(*args)
+    info = resolve_checked(kind, name, default=default)
+    comp = info.factory(*args)
     instance_contract = contract_of(comp)
-    if instance_contract is not None and instance_contract != factory_contract:
-        ok2, reason2 = check_contract(instance_contract)
-        if not ok2:
+    declared: str | None
+    if instance_contract is not None and instance_contract != info.contract:
+        ok, reason = check_contract(instance_contract)
+        if not ok:
             close = getattr(comp, "close", None)
             if callable(close):
                 try:
                     close()
                 except Exception:  # noqa: BLE001 - 拒绝阶段关闭失败不覆盖契约错误
                     pass
-            raise PluginContractError(f"{kind} 实现 {chosen!r} 契约不兼容: {reason2}")
-        return comp, instance_contract
-    return comp, factory_contract
+            raise PluginContractError(
+                f"{kind} 实现 {info.name!r} 契约不兼容: {reason}",
+                declared=instance_contract,
+            )
+        declared = instance_contract
+    else:
+        declared = info.contract
+    if declared is None:
+        logger.warning(
+            "%s 实现 %r 未声明 camwatch_contract（1.x 期间按兼容处理，2.0 起拒绝）",
+            info.kind, info.name,
+        )
+    return comp, declared, info.name
+
+
+def build_component(
+    kind: str, name: str | None, *args: Any, default: str | None = None
+) -> tuple[Any, str | None]:
+    """兼容入口：返回 ``(组件实例, 声明的契约版本或 None)``。
+
+    契约解析、校验与告警统一由 ``build_component_info`` 承担。
+    """
+    comp, declared, _ = build_component_info(kind, name, *args, default=default)
+    return comp, declared
 
 
 def _build_yolo_detector(settings: Any) -> Any:
