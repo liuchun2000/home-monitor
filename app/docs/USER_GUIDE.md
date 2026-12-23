@@ -334,7 +334,7 @@ camwatch --check                       # 与 python -m camwatch.cli --check 等�
 
 `requirements.txt` 是全量运行时依赖锁定（不含 ruff / mypy），`requirements-dev.txt` 是轻量测试与静态检查依赖（含 ruff / mypy，不含运行时，供 CI 使用），二者的版本与 `pyproject.toml` 的 `dev` 组保持一致；版本号统一取自 `camwatch/__init__.py` 的 `__version__`。
 
-替换组件无需修改 `camwatch/api/deps.py`：`camwatch/registry.py` 先查内置实现，再查 `importlib.metadata.entry_points(group="camwatch.components")`，注册名约定为 `<kind>.<name>`。支持 `detector` / `vlm` / `pose` / `face` / `notifier` / `face_gate` 六类算法组件（工厂签名 `(settings) -> 组件实例`）与 `stream` / `tracker` / `clip_encoder` 三类结构组件（工厂签名分别为 `(settings, camera)` 与 `(settings, path, width, height, fps)`，见 `PLUGIN_DEVELOPMENT.md` §3）。其中 `face_gate` 是人脸门控判定策略（`decide(ctx)`，默认 `three_band`），与 `face` 识别器相互独立；策略随 `FaceGateContext` 读取规则级阈值，公开契约见 `camwatch.plugins`（开发指南见 [PLUGIN_DEVELOPMENT.md](PLUGIN_DEVELOPMENT.md)）。第三方包声明：
+替换组件无需修改宿主代码：`camwatch/registry.py` 先查内置实现，再查 `importlib.metadata.entry_points(group="camwatch.components")`，注册名约定为 `<kind>.<name>`。支持 `detector` / `vlm` / `pose` / `face` / `notifier` / `face_gate` / `notify_policy` 七类算法组件（工厂签名 `(settings) -> 组件实例`）与 `stream` / `tracker` / `clip_encoder` 三类结构组件（工厂签名分别为 `(settings, camera)` 与 `(settings, path, width, height, fps)`，见 `PLUGIN_DEVELOPMENT.md` §3）。其中 `face_gate` 是人脸门控判定策略（`decide(ctx)`，默认 `three_band`），与 `face` 识别器相互独立；`notify_policy` 是通知策略（`decide(incident, policy)`，默认 `default` 实现静默/去重/摘要），与 `notifier` 发布通道正交；公开契约见 `camwatch.plugins`（开发指南见 [PLUGIN_DEVELOPMENT.md](PLUGIN_DEVELOPMENT.md)）。第三方包声明：
 
 ```toml
 [project.entry-points."camwatch.components"]
@@ -852,7 +852,7 @@ cd app
 .venv/bin/python -m pytest -q
 .venv/bin/python -m ruff check .
 .venv/bin/python -m mypy camwatch
-# 当前基线（2026-12-23）：311 collected, 310 passed, 1 skipped（需要真实 MQTT broker 的 --live 用例；examples 示例插件已真装）
+# 当前基线（2026-12-23）：328 collected, 327 passed, 1 skipped（需要真实 MQTT broker 的 --live 用例；examples 示例插件已真装）
 # 或指定文件：
 .venv/bin/python -m pytest -q tests/test_pipeline.py tests/test_pose_face.py \
   tests/test_prefetch_roi.py tests/test_recording.py tests/test_notify_policy.py \
@@ -915,7 +915,7 @@ cd app
 | `docs/REAL_MODE_SETUP.md` | 真实模式从零部署（安装、RTSP、Ollama、界面初始化、launchd 自启、检查清单） |
 | `docs/MEDIAMTX_GUIDE.md` | MediaMTX 推流/拉流、账号权限、Docker、录像、排错 |
 | `docs/OVERVIEW_AND_DEPLOY.md` | **统一项目总览、功能状态、部署与运维（现行口径）** |
-| `docs/PLUGIN_DEVELOPMENT.md` | 插件开发指南：公开契约与版本、九类扩展点、生命周期与许可 |
+| `docs/PLUGIN_DEVELOPMENT.md` | 插件开发指南：公开契约与版本、十类扩展点、生命周期与许可 |
 | `docs/USAGE.md` | 本机操作速查：启停脚本、本地视频推流、emqx 告警订阅 |
 
 > 说明：早期文档中的"预置规则参数"为示例值，与代码略有出入；代码初始默认值以 `camwatch/rule_specs.py` 的 `PRESET_RULES` 为唯一事实来源（`camwatch/db.py` 的 `_default_rules()` 仅负责载入，见本文 [6.6](#66-预置的-5-类规则代码实际默认值)）。
