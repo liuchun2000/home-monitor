@@ -72,6 +72,8 @@ class AppState:
     component_errors: dict[str, str] = field(default_factory=dict)
     # 真实生效实现名（六类齐全；None=未装配/已关闭），由 build_state 装配时写入
     effective_impls: dict[str, str | None] = field(default_factory=dict)
+    # 实际生效实现声明的契约版本（"1.1" / "undeclared" / None=未装配），供 /api/health 暴露
+    component_contracts: dict[str, str | None] = field(default_factory=dict)
     # D 组：事件触发录像管理器（None=未启用录制）
     recorder: RecordingManager | None = None
     # E 组：系统健康告警评估器（接口 GET /api/health/alerts 使用）
@@ -79,8 +81,8 @@ class AppState:
 
     def component_status(self) -> dict[str, Any]:
         """真实可用性 + 插件可观测性：impls 反映实际生效实现，失败原因写进 errors。"""
-        from ..plugins import COMPONENT_KINDS, CONTRACT_VERSION, supports_face_library
-        from ..registry import DEFAULT_IMPL, available
+        from ..plugins import COMPONENT_KINDS, supports_face_library
+        from ..registry import CONTRACT_VERSION, DEFAULT_IMPL, available
 
         declared: dict[str, str] = {
             "detector": (self.settings.detector_impl or DEFAULT_IMPL["detector"]).strip().lower(),
@@ -107,6 +109,14 @@ class AppState:
                     None if kind in ("pose", "face") and getattr(self, kind) is None
                     else DEFAULT_IMPL[kind]
                 )
+        # 直接构造 AppState（未走 build_state）时按 impls 推断内置契约；
+        # 走 build_state 时用装配期记录的真实声明值（含 "undeclared"）。
+        contracts = {
+            k: self.component_contracts.get(
+                k, CONTRACT_VERSION if impls.get(k) is not None else None
+            )
+            for k in COMPONENT_KINDS
+        }
         return {
             "pose_ready": self.pose is not None,
             "face_ready": self.face is not None,
@@ -114,6 +124,7 @@ class AppState:
             "errors": dict(self.component_errors),
             "contract_version": CONTRACT_VERSION,
             "impls": impls,
+            "contracts": contracts,
             "available": {kind: available(kind) for kind in COMPONENT_KINDS},
             # 组件可选能力：face_library=当前 face 组件是否实现 FaceLibrary（家人库管理）
             "capabilities": {"face_library": supports_face_library(self.face)},
@@ -154,17 +165,57 @@ def build_state(settings: Settings | None = None) -> AppState:
     face: Any = None
     component_errors: dict[str, str] = {}
 
-    from ..registry import DEFAULT_IMPL
+    from ..registry import (
+        CONTRACT_VERSION,
+        DEFAULT_IMPL,
+        PluginContractError,
+        check_contract,
+        contract_of,
+    )
     from ..registry import resolve as resolve_component
 
     effective_impls: dict[str, str | None] = {k: None for k in DEFAULT_IMPL}
+    component_contracts: dict[str, str | None] = {k: None for k in DEFAULT_IMPL}
 
     def _resolve(kind: str, name: str, *, fallback_to_default: bool) -> Any:
-        """按注册点装配组件；失败记录原因，关键组件退回默认、可选组件置 None。"""
+        """按注册点装配组件；先校验契约版本，失败记原因并走既有降级路径。
+
+        契约不兼容的插件在构造前即被拒绝（工厂体不会执行）；若工厂未声明而组件
+        类/实例声明了不兼容契约，则先调用可选 close() 再拒绝。未声明在 1.x 期间
+        按兼容处理并告警一次，contracts 记为 "undeclared"。
+        """
         default = DEFAULT_IMPL[kind]
         chosen = (name or "").strip().lower() or default
         try:
-            comp = resolve_component(kind, name, default=default)(s)
+            factory = resolve_component(kind, name, default=default)
+            factory_contract = contract_of(factory)
+            ok, reason = check_contract(factory_contract)
+            if not ok:
+                raise PluginContractError(
+                    f"{kind} 实现 {chosen!r} 契约不兼容: {reason}"
+                )
+            comp = factory(s)
+            # 工厂未声明但组件类/实例声明时，以组件声明为准做二次校验
+            instance_contract = contract_of(comp)
+            declared: str | None
+            if instance_contract is not None and instance_contract != factory_contract:
+                ok2, reason2 = check_contract(instance_contract)
+                if not ok2:
+                    _close_component(f"{kind}:{chosen}", comp)
+                    raise PluginContractError(
+                        f"{kind} 实现 {chosen!r} 契约不兼容: {reason2}"
+                    )
+                declared = instance_contract
+            else:
+                declared = factory_contract
+            if declared is None:
+                logger.warning(
+                    "%s 实现 %r 未声明 camwatch_contract（1.x 期间按兼容处理，2.0 起拒绝）",
+                    kind, chosen,
+                )
+                component_contracts[kind] = "undeclared"
+            else:
+                component_contracts[kind] = declared
             effective_impls[kind] = chosen
             return comp
         except Exception as exc:  # noqa: BLE001
@@ -173,9 +224,11 @@ def build_state(settings: Settings | None = None) -> AppState:
                 logger.warning("%s 实现 %r 不可用，退回默认 %s: %s", kind, name, default, exc)
                 comp = resolve_component(kind, "", default=default)(s)
                 effective_impls[kind] = default
+                component_contracts[kind] = CONTRACT_VERSION
                 return comp
             logger.warning("%s 实现 %r 不可用，已关闭该组件: %s", kind, name, exc)
             effective_impls[kind] = None
+            component_contracts[kind] = None
             return None
 
     if stub:
@@ -195,6 +248,7 @@ def build_state(settings: Settings | None = None) -> AppState:
         stream_factory = lambda: SyntheticStream()
         for kind in ("detector", "vlm", "pose", "face"):
             effective_impls[kind] = "stub"
+            component_contracts[kind] = CONTRACT_VERSION
     else:
         # B3：视觉/通知五类组件经注册点装配（内置默认实现 + 第三方 entry_points）；
         # face_gate 策略在 if/else 外统一装配，演示模式也可替换。
@@ -273,6 +327,7 @@ def build_state(settings: Settings | None = None) -> AppState:
         vlm_executor=vlm_executor,
         component_errors=component_errors,
         effective_impls=effective_impls,
+        component_contracts=component_contracts,
         recorder=recorder,
         health_monitor=health_monitor,
     )

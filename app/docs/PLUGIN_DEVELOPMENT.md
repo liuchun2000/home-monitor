@@ -28,6 +28,8 @@ class AcmeDetector:
 
 def build_detector(settings):
     return AcmeDetector()
+
+build_detector.camwatch_contract = "1.1"  # 声明所遵循的契约版本（也可写在组件类上）
 ```
 
 安装第三方包后，在 camwatch 的 `.env` 中设置 `CAMWATCH_DETECTOR_IMPL=acme` 并重启。`importlib.metadata` 依赖包元数据，因此第三方包须以 `pip install` 安装（含 `pip install -e .`），仅在 `PYTHONPATH` 中放源码目录不会被发现。
@@ -51,6 +53,30 @@ from camwatch.plugins import (
 ```
 
 契约版本遵循「主版本变化 = 不兼容调整，次版本变化 = 向后兼容新增」。升级 camwatch 时若 `CONTRACT_VERSION` 主版本变化，插件需同步适配。
+
+### 2.1 声明与运行时协商
+
+在**工厂函数或组件类**上设置 `camwatch_contract` 属性即可声明契约版本（类属性等价，装配时由 `registry.contract_of` 读取）：
+
+```python
+build_detector.camwatch_contract = "1.1"
+# 或
+class AcmeDetector:
+    camwatch_contract = "1.1"
+```
+
+装配前由 `registry.check_contract` 校验，宿主契约为 `CONTRACT_VERSION`（单一定义源在 `camwatch.registry`，`camwatch.plugins` re-export）。兼容规则（单主版本号整数比较）：
+
+| 插件声明 | 宿主 1.1 | 结果 |
+|---|---|---|
+| `1.0` / `1.1` | ✅ | 兼容，记录声明值（`/api/health` 的 `components.contracts` 可见） |
+| `1.2` | ❌ | 插件按更新的契约构建，拒绝并提示升级 camwatch |
+| `2.0` / `0.9` | ❌ | 主版本不兼容，拒绝并提示升级 camwatch 或适配插件 |
+| 未声明 | ⚠️ | 1.x 期间按兼容处理并告警一次，`contracts` 记 `"undeclared"`；**2.0 起改为直接拒绝** |
+
+不兼容的插件**不会被构造实例**（工厂体不执行），记入 `component_errors` 并走既有降级路径：关键组件退回内置默认，可选组件置 `None`。若工厂未声明而组件类声明了不兼容契约，则先调用可选 `close()` 再拒绝。
+
+启动前可用 `camwatch --check` 预检（`registry.preflight`，不构造实例），输出每类实现的契约与 `[可用]` / `[不兼容]`，任一不兼容即返回退出码 1。
 
 ## 3. 六类扩展点
 
@@ -77,7 +103,7 @@ from camwatch.plugins import (
 - 组件可选实现 `close() -> None`：应用关闭时 `AppState.shutdown()` 会对 `detector` / `vlm` / `pose` / `face` / `face_gate` / `notifier`（经 `PolicyNotifier` 转调）统一调用，异常只记日志、不阻断其它资源释放。建议释放模型、网络连接与后台线程。
 - 工厂抛异常时会记入 `component_errors` 并可经 `/api/health` 查看；关键组件（`detector` / `vlm` / `notifier` / `face_gate`）退回内置默认，可选初筛（`pose` / `face`）置 `None` 并退回纯 VLM 判断。
 - 演示模式（`CAMWATCH_STUB=1`）固定使用 Stub 视觉组件，`*_impl` 仅对 `notifier` 与 `face_gate` 生效。
-- `/api/health` 的 `components` 字段暴露 `contract_version`、`impls`（每类实际生效实现名，未装配/关闭为 `null`，装配失败回退时显示默认实现名）、`available`（每类可用实现列表）、`capabilities`（组件可选能力，目前为 `{"face_library": bool}`）与 `errors`，可用于确认插件是否真正装配成功。
+- `/api/health` 的 `components` 字段暴露 `contract_version`、`impls`（每类实际生效实现名，未装配/关闭为 `null`，装配失败回退时显示默认实现名）、`contracts`（每类实际生效实现声明的契约版本，`"1.1"` / `"undeclared"` / `null`）、`available`（每类可用实现列表）、`capabilities`（组件可选能力，目前为 `{"face_library": bool}`）与 `errors`，可用于确认插件是否真正装配成功。
 
 ## 5. 安全与许可
 

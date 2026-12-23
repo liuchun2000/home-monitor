@@ -4,7 +4,7 @@
     python -m camwatch.cli                      # 读 .env，默认 127.0.0.1:8080
     python -m camwatch.cli --port 9000 --reload
     CAMWATCH_STUB=1 python -m camwatch.cli      # 演示模式，无需摄像头与模型
-    python -m camwatch.cli --check              # 只做自检：配置、依赖、数据库
+    python -m camwatch.cli --check              # 只做自检：配置、依赖、数据库、插件契约
 """
 
 from __future__ import annotations
@@ -15,6 +15,27 @@ import sys
 from pathlib import Path
 
 from .config import Settings
+
+
+def _check_plugins(settings: Settings, stub: bool, lines: list[str]) -> bool:
+    """插件契约预检段落：不构造实例，返回是否全部兼容。"""
+    from . import registry
+    from .plugins import COMPONENT_KINDS
+
+    lines.append(f"插件契约: {registry.CONTRACT_VERSION}")
+    ok = True
+    for kind in COMPONENT_KINDS:
+        if stub and kind in ("detector", "vlm", "pose", "face"):
+            continue  # 演示模式视觉四类是固定 stub，*_impl 不生效
+        name = getattr(settings, f"{kind}_impl", "") or registry.DEFAULT_IMPL[kind]
+        result = registry.preflight(kind, name)
+        status = "[可用]" if result["compatible"] else "[不兼容]"
+        contract = result["contract"] or "未声明"
+        lines.append(f"{status} {kind}={result['name']} (契约 {contract})")
+        if not result["compatible"]:
+            ok = False
+            lines.append(f"    {result['reason']}")
+    return ok
 
 
 def _check(settings: Settings) -> int:
@@ -95,6 +116,10 @@ def _check(settings: Settings) -> int:
                 f"[警告] VLM 服务不可用：{err}；真实模式不会产生判定结果。"
                 f"请启动 Ollama 并 pull {settings.vlm_model}"
             )
+
+    # P0-2：插件组件契约预检（不构造实例，避免触发重依赖与模型加载）
+    if not _check_plugins(settings, stub, lines):
+        ok = False
 
     print("\n".join(lines))
     return 0 if ok else 1

@@ -22,15 +22,23 @@ resolve() 先查内置注册表，再查 entry_points；名称为空时使用 DE
 `face_gate` 为门控判定策略（契约见 camwatch.plugins.FaceGatePolicy），
 与 `face`（人脸识别器）是两个独立扩展点。
 
-公开插件契约统一从 `camwatch.plugins` 导入（CONTRACT_VERSION 标明契约版本），
+公开插件契约统一从 `camwatch.plugins` 导入（re-export 本模块的 CONTRACT_VERSION），
 第三方不要依赖 camwatch.pipeline.* / camwatch.vision.* 等内部实现路径。
 组件可选实现 `close() -> None`，由 AppState.shutdown() 统一触发资源释放。
+
+契约版本协商（P0-2）：第三方在工厂函数或组件类上声明 ``camwatch_contract = "1.1"``；
+装配前由 ``check_contract`` 校验，不兼容的插件不会被构造实例，而是记入
+``component_errors`` 并走既有降级路径。未声明在 1.x 期间按兼容处理并告警，
+2.0 起改为拒绝。``preflight`` 可在不构造实例的前提下预检（-check 使用）。
 """
 
 from __future__ import annotations
 
 import importlib.metadata
 from typing import Any, Callable
+
+# 公开契约版本单一定义源（camwatch.plugins 从此 re-export，避免循环导入）
+CONTRACT_VERSION = "1.1"
 
 ENTRY_POINT_GROUP = "camwatch.components"
 Factory = Callable[[Any], Any]
@@ -48,7 +56,14 @@ DEFAULT_IMPL: dict[str, str] = {
 
 
 def register(kind: str, name: str, factory: Factory) -> None:
-    """注册内置组件工厂（大小写不敏感）。"""
+    """注册内置组件工厂（大小写不敏感），自动标注宿主契约版本。"""
+    # 内置实现始终按当前宿主契约构建；第三方 entry_points 不经过此函数，
+    # 因此其 camwatch_contract 声明（或缺失）可被 check_contract 真实识别。
+    if getattr(factory, "camwatch_contract", None) is None:
+        try:
+            setattr(factory, "camwatch_contract", CONTRACT_VERSION)
+        except (AttributeError, TypeError):
+            pass
     _BUILTIN.setdefault(kind.lower(), {})[name.lower()] = factory
 
 
@@ -87,6 +102,80 @@ def resolve(kind: str, name: str | None, *, default: str | None = None) -> Facto
             f"第三方包可通过 {ENTRY_POINT_GROUP} 的 {kind}.{key} 注册"
         )
     return factory
+
+
+class PluginContractError(RuntimeError):
+    """插件声明的契约版本与宿主不兼容（装配前拒绝，不会构造实例）。"""
+
+
+def contract_of(obj: Any) -> str | None:
+    """读取工厂函数或组件类/实例上的 ``camwatch_contract`` 声明。
+
+    ``getattr`` 会自动回溯类属性，因此同时支持：
+    ``build_detector.camwatch_contract = "1.1"`` 与
+    ``class AcmeDetector: camwatch_contract = "1.1"``。
+    """
+    if obj is None:
+        return None
+    declared = getattr(obj, "camwatch_contract", None)
+    if not isinstance(declared, str):
+        return None
+    declared = declared.strip()
+    return declared or None
+
+
+def _parse_version(text: str) -> tuple[int, int]:
+    parts = text.strip().split(".")
+    if len(parts) not in (2, 3):
+        raise ValueError(f"应为 major.minor 形式，实际为 {text!r}")
+    major, minor = int(parts[0]), int(parts[1])
+    if major < 0 or minor < 0:
+        raise ValueError(f"版本号不能为负: {text!r}")
+    return major, minor
+
+
+def check_contract(
+    declared: str | None, host: str = CONTRACT_VERSION
+) -> tuple[bool, str]:
+    """校验插件声明的契约版本与宿主是否兼容，返回 ``(compatible, reason)``。
+
+    规则（单主版本号整数比较）：
+      - 主版本相同且次版本 <= 宿主次版本 → 兼容（如 1.0 / 1.1 对宿主 1.1）
+      - 主版本相同但次版本 > 宿主次版本 → 不兼容（插件用了宿主还没有的能力，需升级 camwatch）
+      - 主版本不同（含 0.x / 2.x）→ 不兼容
+      - 未声明 → 1.x 期间按兼容处理并告警，2.0 起改为拒绝
+    """
+    if declared is None:
+        return True, "未声明 camwatch_contract（1.x 期间按兼容处理，2.0 起拒绝）"
+    try:
+        major, minor = _parse_version(declared)
+        host_major, host_minor = _parse_version(host)
+    except ValueError as exc:
+        return False, f"契约版本声明非法: {exc}"
+    if major != host_major:
+        return False, (
+            f"主版本不兼容：插件声明契约 {declared}，宿主契约为 {host}；"
+            "请升级 camwatch 或让插件适配当前契约"
+        )
+    if minor > host_minor:
+        return False, (
+            f"插件按更新的契约 {declared} 构建，当前宿主仅支持 {host}；请升级 camwatch"
+        )
+    return True, f"契约 {declared} 兼容宿主 {host}"
+
+
+def preflight(kind: str, name: str | None) -> dict[str, Any]:
+    """预检某类组件的实现是否可解析且契约兼容，**不构造实例**（供 --check 使用）。"""
+    chosen = (name or "").strip().lower() or DEFAULT_IMPL.get(kind.lower(), "")
+    try:
+        factory = resolve(kind, name, default=DEFAULT_IMPL.get(kind.lower()))
+    except LookupError as exc:
+        return {"kind": kind.lower(), "name": chosen, "contract": None,
+                "compatible": False, "reason": str(exc)}
+    declared = contract_of(factory)
+    ok, reason = check_contract(declared)
+    return {"kind": kind.lower(), "name": chosen, "contract": declared,
+            "compatible": ok, "reason": reason}
 
 
 def _build_yolo_detector(settings: Any) -> Any:
