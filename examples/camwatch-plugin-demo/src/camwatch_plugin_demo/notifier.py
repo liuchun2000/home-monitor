@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
-from camwatch.plugins import plugin_config
+from camwatch.plugins import IncidentView, plugin_config
 
 
 class JsonlNotifier:
@@ -19,7 +19,7 @@ class JsonlNotifier:
         self.out_path = out_path or plugin_config("demo").get("out", "")
         self.closed = 0
 
-    def publish(self, incident: Any) -> bool:
+    def publish(self, incident: IncidentView) -> bool:
         if not self.out_path:
             return True
         path = Path(self.out_path)
@@ -27,7 +27,8 @@ class JsonlNotifier:
         if isinstance(incident, dict):
             row = incident
         elif hasattr(incident, "model_dump"):
-            row = incident.model_dump(mode="json")
+            # 宿主传入完整 Incident；只读视图只承诺核心字段，完整序列化需向下转型。
+            row = cast(Any, incident).model_dump(mode="json")
         else:
             row = {"incident": str(incident)}
         with path.open("a", encoding="utf-8") as fp:

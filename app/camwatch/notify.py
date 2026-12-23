@@ -17,9 +17,9 @@ from __future__ import annotations
 import json
 import logging
 import threading
-from typing import Any
+from typing import Any, cast
 
-from .contracts import Notifier
+from .contracts import IncidentView, Notifier
 from .models import Incident
 from .notify_policy import DefaultNotifyPolicy, NotifyDecision, NotifyPolicy
 from .timeutil import get_timezone_name, now_local
@@ -35,7 +35,7 @@ logger = logging.getLogger(__name__)
 class NoopNotifier:
     """空通知器：未启用通知或缺少依赖时使用，行为等价于关闭。"""
 
-    def publish(self, incident: Incident) -> bool:
+    def publish(self, incident: IncidentView) -> bool:
         return False
 
     def close(self) -> None:
@@ -118,20 +118,22 @@ class MqttNotifier:
                 logger.warning("MQTT 启动失败（不影响主应用）: %s", exc)
 
     @staticmethod
-    def payload(incident: Incident) -> str:
-        data = incident.model_dump()
+    def payload(incident: IncidentView) -> str:
+        # 宿主实际传入完整 Incident；payload 透传全部字段，需要 model_dump。
+        full = cast("Incident", incident)
+        data = full.model_dump()
         # ts 在 Incident 生成/读入时已按配置时区规范化（带 +08:00 等偏移），
         # 同时把时区名一并推送，消费方无需猜测偏移含义。
-        data["ts"] = incident.ts
+        data["ts"] = full.ts
         data["timezone"] = get_timezone_name()
         return json.dumps(data, ensure_ascii=False)
 
-    def topic(self, incident: Incident) -> str:
+    def topic(self, incident: IncidentView) -> str:
         safe_cam = (incident.camera_id or "unknown").replace("/", "_")
         safe_type = (incident.incident_type or "unknown").replace("/", "_")
         return f"{self.topic_prefix}/{safe_cam}/{safe_type}"
 
-    def publish(self, incident: Incident) -> bool:
+    def publish(self, incident: IncidentView) -> bool:
         """发布事件；任何异常都吞掉并记日志，保证不影响落库主流程。"""
         with self._lock:
             client = self._client
@@ -238,7 +240,7 @@ class PolicyNotifier:
                if k not in {"quiet_now", "suppressed_today", "dedup_window_s"}},
         }
 
-    def publish(self, incident: Incident) -> bool:
+    def publish(self, incident: IncidentView) -> bool:
         """施加策略后决定是否调用内层 notifier；任何异常都吞掉，绝不影响落库。"""
         try:
             policy = self._resolve_policy(incident.camera_id)
@@ -277,21 +279,22 @@ class PolicyNotifier:
             return 0
         return int(count(camera_id))
 
-    def _publish_summary(self, summary: Incident) -> bool:
+    def _publish_summary(self, summary: IncidentView) -> bool:
         try:
             return bool(self._inner.publish(summary))
         except Exception as exc:  # noqa: BLE001
             logger.warning("通知摘要发布失败: %s", exc)
             return False
 
-    def _write_decision(self, incident: Incident, decision: dict[str, Any]) -> None:
+    def _write_decision(self, incident: IncidentView, decision: dict[str, Any]) -> None:
         # 同对象回写 + DB 持久化双管：同一进程内其他读取者能看到，DB 供评估跨进程读取。
-        evidence = dict(incident.evidence or {})
+        full = cast("Incident", incident)
+        evidence = dict(full.evidence or {})
         evidence["notify_decision"] = dict(decision)
-        incident.evidence = evidence
+        full.evidence = evidence
         if self._db is not None:
             try:
-                self._db.update_incident_notify_decision(incident.id, decision)
+                self._db.update_incident_notify_decision(full.id, decision)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("通知决策回写失败: %s", exc)
 

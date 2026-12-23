@@ -44,7 +44,7 @@ REST 路由有两种接入方式：
 
 **所有插件只应导入 `camwatch.plugins`（或 `camwatch.contracts`）与 `camwatch.registry`**，不要依赖 `camwatch.vision.*`、`camwatch.pipeline.*`、`camwatch.api.*`、`camwatch.notify*` 等内部实现路径（它们是 0.x 阶段可重构的内部结构）。
 
-公开契约的**单一定义源**是 `camwatch.contracts`：十类组件的 Protocol 与数据模型均定义于此，内部实现模块反向导入并 re-export，因此 0.x 重构内部包路径不会改变公开符号的身份与签名。`camwatch.plugins` 是面向插件作者的稳定门面（re-export `camwatch.contracts` 与插件配置工具），两者导出的契约对象为同一对象（`is` 相同）。
+公开契约的**单一定义源**是 `camwatch.contracts`：十类组件的 Protocol 与数据模型均定义于此，内部实现模块反向导入并 re-export，因此 0.x 重构内部包路径不会改变公开符号的身份与签名。`camwatch.plugins` 是面向插件作者的稳定门面（re-export `camwatch.contracts` 与插件配置工具），两者导出的契约对象为同一对象（`is` 相同）。装配期结构校验的成员清单也由 `contracts.CONTRACT_PROTOCOLS` + `contracts.contract_methods(kind)` 从 Protocol 自动派生（`registry.COMPONENT_METHODS` 即该派生结果），给 Protocol 新增方法后校验清单自动同步，不存在两份手工清单漂移。
 
 工厂参数类型注解请使用只读视图协议 `SettingsView` / `CameraView` / `IncidentView` / `NotificationPolicyView`（宿主实际传入的内部对象结构化满足这些视图），不要直接导入 `camwatch.config.Settings` / `camwatch.models.Camera` / `Incident` / `NotificationPolicy`。
 
@@ -87,9 +87,9 @@ class AcmeDetector:
 
 不兼容的插件**不会被构造实例**（工厂体不执行），记入 `component_errors` 并走既有降级路径：关键组件退回内置默认，可选组件置 `None`。若工厂未声明而组件类声明了不兼容契约，则先调用可选 `close()` 再拒绝。
 
-**装配期结构契约校验**：版本声明只表示「声明兼容」，挡不住工厂返回错误形状的对象。构造完成后 `registry.build_component_info` 会按 kind 检查必需成员（`check_shape` / `COMPONENT_METHODS`，与下表「契约方法」一致）：缺失任何方法（或返回 `None`）时先调用可选 `close()`，再抛 `PluginContractError` 并走上述降级路径，错误写入 `component_errors`，`/api/health` 的 `impls` 不会显示未生效的第三方实现名。其中 `stream` 的 `health` 同时兼容方法 `health()` 与 `@property health`（内置 `VideoStream` 为属性形式）。校验只查成员是否存在且可调用，不校验签名与返回值；未登记的自定义 kind 不做校验。
+**装配期结构契约校验**：版本声明只表示「声明兼容」，挡不住工厂返回错误形状的对象。构造完成后 `registry.build_component_info` 会按 kind 检查必需成员（`check_shape` / `COMPONENT_METHODS`，由 `contracts.contract_methods` 从对应 Protocol 自动派生，与下表「契约方法」一致）：缺失任何方法（或返回 `None`）时先调用可选 `close()`，再抛 `PluginContractError` 并走上述降级路径，错误写入 `component_errors`，`/api/health` 的 `impls` 不会显示未生效的第三方实现名。其中 `stream` 的 `health` 同时兼容方法 `health()` 与 `@property health`（内置 `VideoStream` 为属性形式）。校验还包含**宽松签名检查**：按宿主实际调用形式（`registry.HOST_CALL_SHAPES`：位置参数个数与必传关键字）用 `inspect.signature.bind` 试绑定，兼容 `*args` / `**kwargs` 与默认值，不要求签名与 Protocol 完全一致，也不校验返回值类型；无法内省的 C 扩展方法宽容放行。未登记的自定义 kind 不做校验。
 
-启动前可用 `camwatch --check` 预检（`registry.preflight`，不构造实例），输出每类实现的契约与 `[可用]` / `[不兼容]`，任一不兼容即返回退出码 1。
+启动前可用 `camwatch --check` 预检（`registry.preflight`，默认不构造实例），输出每类实现的契约与 `[可用]` / `[不兼容]`，任一不兼容即返回退出码 1。加 `--deep` 为显式 opt-in 深预检：按各 kind 的构造上下文构造组件、执行 `check_shape`（含签名检查）后调用可选 `close()`；由于会加载模型/重依赖并产生真实副作用（如编码器进程），只在需要排查形状问题时使用。
 
 ### 2.2 插件配置命名空间
 
@@ -117,9 +117,9 @@ debug = cfg.get_bool("debug", False)
 | `vlm` | `CAMWATCH_VLM_IMPL` | `openai_compatible` | `analyze(frames, prompt, schema, *, ...) -> VlmVerdict` | 进程级单例，经 `GlobalVlmExecutor` 包装 |
 | `pose` | `CAMWATCH_POSE_IMPL` | `yolo` | `estimate(frame, boxes=None) -> FallAssessment \| None` | `CAMWATCH_POSE_ENABLED=1` 时装配 |
 | `face` | `CAMWATCH_FACE_IMPL` | `insightface` | `recognize(frame, boxes=None, *, threshold=None, reference_top_k=0, min_face_px=None) -> FaceAssessment`；可选管理能力 `FaceLibrary`（见下） | `CAMWATCH_FACE_ENABLED=1` 时装配 |
-| `notifier` | `CAMWATCH_NOTIFIER_IMPL` | `mqtt` | `publish(incident) -> bool`、`close()` | 经 `PolicyNotifier` 包装 |
+| `notifier` | `CAMWATCH_NOTIFIER_IMPL` | `mqtt` | `publish(incident: IncidentView) -> bool`、`close()` | 经 `PolicyNotifier` 包装 |
 | `face_gate` | `CAMWATCH_FACE_GATE_IMPL` | `three_band` | `decide(ctx) -> FaceGateDecision` | 进程级单例，演示模式也生效 |
-| `notify_policy` | `CAMWATCH_NOTIFY_POLICY_IMPL` | `default` | `bind(publish)`、`decide(incident, policy) -> NotifyDecision`、`flush_due(now_mono=None) -> int`、`describe(camera_id, policy) -> dict`、`close()` | 进程级单例，经 `PolicyNotifier` 包装，演示模式也生效 |
+| `notify_policy` | `CAMWATCH_NOTIFY_POLICY_IMPL` | `default` | `bind(publish: Callable[[IncidentView], bool])`、`decide(incident: IncidentView, policy: NotificationPolicyView) -> NotifyDecision`、`flush_due(now_mono=None) -> int`、`describe(camera_id, policy: NotificationPolicyView) -> dict`、`close()` | 进程级单例，经 `PolicyNotifier` 包装，演示模式也生效 |
 | `stream` | `CAMWATCH_STREAM_IMPL` | `video` | `read(*, latest=True)`、`close()`、`health() -> dict`（可选 `ensure_fresh`），见 `StreamSource` | 每路摄像头独立构造，演示模式固定合成流 |
 | `tracker` | `CAMWATCH_TRACKER_IMPL` | `yolo` | `track(frame, *, persist=True) -> list[Detection]`，见 `Tracker` | `CAMWATCH_TRACK_ENABLED=1` 且该路开启跟踪时构造 |
 | `clip_encoder` | `CAMWATCH_CLIP_ENCODER_IMPL` | `ffmpeg` | `write(frame)`、`close()`，见 `ClipEncoder` | 每个事件录像片段独立构造 |
@@ -138,6 +138,7 @@ debug = cfg.get_bool("debug", False)
 - **VlmAnalyzer**：`frames` 为 BGR 帧列表，`schema` 为规则声明的 JSON Schema；需返回 `VlmVerdict(is_event, confidence, reason, raw, ...)`。失败时务必按语义填写 `error`、`error_class`（`http_transient` / `http_permanent` / `network` / `parse` / `config` / `contract_mismatch` / `queue_*`）与 `retryable`，否则会影响重试、降级与状态统计。
 - **FaceRecognizer / FaceLibrary**：`recognize` 签名为 `(frame, boxes=None, *, threshold=None, reference_top_k=0, min_face_px=None)`；参数含义与内置 `InsightFaceRecognizer` 一致，管道会以完整关键字参数调用。**家人库管理是可选能力**：`FaceLibrary` 协议包含 `list_people()`、`add_person(name, image, save=True)`、`reload_gallery()`、`rename_person(old, new)`、`delete_person(name)` 五个方法（`supports_face_library(face)` 判定）。只实现 `FaceRecognizer` 时，`/api/faces` 返回 `library_capable: false`，写接口（录入/改名/删除/重建索引）返回 **501** 并提示缺少 `FaceLibrary`；实现了全部五个方法则管理页面与内置实现等价。
 - **StreamSource / Tracker / ClipEncoder**（1.2 结构扩展点）：`StreamSource.read(*, latest=True)` 返回 BGR 帧或 `None`，`health()` 返回含 `reconnects` / `last_frame_age_s` 等键的字典（宿主同步到 `/api/status`），`close()` 释放连接；`Tracker.track(frame, *, persist=True)` 返回带 `track_id` 的 `Detection` 列表，显式配置的 tracker 优先于 detector 自带的 `track()`；`ClipEncoder` 由 `RecordingManager` 逐片段调用 `write(frame)` / `close()`，使用第三方编码器时不检查系统 ffmpeg。三者契约不兼容或构造失败时分别退回内置 `video` / `yolo` / `ffmpeg` 并告警。
+- **Notifier / NotifyPolicy**：`Notifier.publish(incident: IncidentView)` 与 `NotifyPolicy` 的 `bind` / `decide` / `describe` 签名只引用只读视图 `IncidentView` / `NotificationPolicyView`（宿主传入的完整 `Incident` / `NotificationPolicy` 结构化满足视图，另含 `IncidentView.space_id`），插件无需导入 `camwatch.models` 即可获得静态类型提示；`Callable[[IncidentView], bool]` 的延迟投递回调同样只依赖视图。需要完整事件字段（如自带序列化）时在插件侧自行向下转型，不应把内部模型写进公开签名。
 - **FaceGatePolicy**：`decide(ctx)` 为纯计算，不写 `RuleRuntime`、不打日志，返回 `FaceGateDecision(decision, passed, reason, note, log)`；决策值与历史证据 JSON 兼容（`stranger` / `uncertain` / `known` / `skip`）。规则级阈值随 `FaceGateContext` 传入，策略对象保持无状态。
 - **NotifyPolicy**（1.3 通知策略扩展点）：与 `notifier`（往哪儿发）正交，负责「发不发」——静默时段、去重聚合、严重级别穿透等裁决。`decide(incident, policy)` 返回 `NotifyDecision(deliver, quiet, suppressed, dedup_skipped, group_count, reason)`：`deliver=False` 时不调用内层 `Notifier`，`evidence()` 写回 `incident.evidence.notify_decision`（带 `reason` 时并入）；`bind(publish)` 由宿主注入延迟投递回调（如摘要），`flush_due(now_mono)` 结算到期投递并返回条数，`describe(camera_id, policy)` 返回至少含 `quiet_now` / `suppressed_today` / `dedup_window_s` 的运行态（其余键并入 `/api/status` 的 `notify` 字段），`close()` 释放定时器。宿主已处理「摄像头未配置策略 / `enabled=False`」直接透传（不调用 `decide`、不写决策）；策略抛异常时降级为直接透传。默认 `default` 实现等价于拆分前的静默/去重/摘要逻辑（等价表见 `tests/test_notify_policy_equivalence.py`）。
 
@@ -201,6 +202,7 @@ export async function refresh(ctx) { /* 可选：再次进入时调用，未提�
 pip install --no-deps -e ./app                            # 1. 安装宿主（如已装可跳过）
 pip install --no-deps -e ./examples/camwatch-plugin-demo   # 2. 真装示例插件（必须 pip install）
 CAMWATCH_STUB=0 CAMWATCH_DETECTOR_IMPL=demo camwatch --check  # 3. 预检契约，确认 [可用] detector=demo (契约 1.1)
+CAMWATCH_STUB=0 CAMWATCH_DETECTOR_IMPL=demo camwatch --check --deep  # 可选：构造组件并校验形状/签名
 ```
 
 启动后可用 `CAMWATCH_DETECTOR_IMPL=demo` / `CAMWATCH_NOTIFIER_IMPL=demo` / `CAMWATCH_FACE_GATE_IMPL=demo` 替换对应组件，并多出「示例面板」导航（`GET /api/plugins/demo/ping`）；示例插件的 `CAMWATCH_PLUGIN_DEMO_*` 配置见其 [README](../../examples/camwatch-plugin-demo/README.md)。

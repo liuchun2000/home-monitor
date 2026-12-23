@@ -7,8 +7,25 @@ name = "camwatch"
 dynamic = ["version"]
 description = "自托管家庭监控应用：动态采样管道 + VLM 事件判定"
 readme = "README.md"
-# 主许可为 AGPL-3.0-only，全文见仓库根目录 LICENSE 与 NOTICE；PEP 639 许可表达式需 setuptools>=77
+# 主许可为 AGPL-3.0-only，全文见 app/LICENSE 与 app/NOTICE（与仓库根同名文件保持一致）；
+# PEP 639 许可表达式与 license-files 需 setuptools>=77
 license = "AGPL-3.0-only"
+license-files = ["LICENSE", "NOTICE"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Framework :: FastAPI",
+    "Intended Audience :: End Users/Desktop",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Home Automation",
+    "Topic :: Multimedia :: Video",
+    "Topic :: Security",
+]
 # numpy==1.26.4 / opencv-python-headless==4.10.0.84 无 Python 3.13 的预编译 wheel，
 # 在 3.13 上会退化为源码编译并失败，因此显式限制上限
 requires-python = ">=3.11,<3.13"
@@ -44,6 +61,12 @@ dev = [
 
 [project.scripts]
 camwatch = "camwatch.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/liuchun2000/home-monitor"
+Repository = "https://github.com/liuchun2000/home-monitor"
+Issues = "https://github.com/liuchun2000/home-monitor/issues"
+Documentation = "https://github.com/liuchun2000/home-monitor/blob/main/app/docs/OVERVIEW_AND_DEPLOY.md"
 
 [tool.setuptools.dynamic]
 version = { attr = "camwatch.__version__" }
