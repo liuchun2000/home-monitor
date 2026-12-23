@@ -18,7 +18,7 @@ from ...auth import (
     verify_password,
 )
 from ..authn import resolve_auth
-from ..deps import get_state
+from ..state import StateDep
 
 router = APIRouter(prefix="/api")
 
@@ -67,9 +67,8 @@ def _session_response(body: dict[str, Any], token: str, max_age: int) -> JSONRes
 
 
 @router.get("/auth/me")
-def auth_me(request: Request) -> dict[str, Any]:
+def auth_me(request: Request, st: StateDep) -> dict[str, Any]:
     """当前登录状态探测（公开）：未登录返回 authenticated=false，不报 401。"""
-    st = get_state()
     if not st.settings.auth_enabled:
         return {
             "authenticated": True,
@@ -93,12 +92,11 @@ def auth_me(request: Request) -> dict[str, Any]:
 
 
 @router.post("/auth/login")
-def auth_login(payload: LoginIn, request: Request) -> JSONResponse:
+def auth_login(payload: LoginIn, request: Request, st: StateDep) -> JSONResponse:
     if not (payload.username or "").strip() or not payload.password:
         raise HTTPException(400, "请输入用户名和密码")
     if not _same_origin(request):
         raise HTTPException(403, "跨站登录请求被拒绝")
-    st = get_state()
     db, settings = st.db, st.settings
     username = payload.username.strip()
     password = payload.password
@@ -141,9 +139,8 @@ def auth_login(payload: LoginIn, request: Request) -> JSONResponse:
 
 
 @router.post("/auth/logout")
-def auth_logout(request: Request) -> JSONResponse:
+def auth_logout(request: Request, st: StateDep) -> JSONResponse:
     """登出：吊销当前会话并清除 Cookie（幂等，未登录也可调用）。"""
-    st = get_state()
     cookie = request.cookies.get(COOKIE_NAME, "")
     if cookie:
         st.db.delete_session(hash_token(cookie))
@@ -153,9 +150,8 @@ def auth_logout(request: Request) -> JSONResponse:
 
 
 @router.post("/auth/change-password")
-def auth_change_password(payload: ChangePasswordIn, request: Request) -> JSONResponse:
+def auth_change_password(payload: ChangePasswordIn, request: Request, st: StateDep) -> JSONResponse:
     """修改密码（含首次登录强制改密）：成功后吊销该用户全部会话，需用新密码重新登录。"""
-    st = get_state()
     ctx = resolve_auth(request, st.settings, st.db)
     if not ctx.authenticated or ctx.user is None:
         raise HTTPException(401, "需要用户登录会话")

@@ -15,7 +15,7 @@ from ...evaluation import INCIDENT_EXPORT_COLUMNS, incident_export_row
 from ...models import AnnotationEvent, AnnotationLabel, Incident
 from ...recording import resolve_clip_path
 from ...timeutil import now_local
-from ..deps import get_state
+from ..state import StateDep
 from ._common import _check_time_range, _time_bound
 
 router = APIRouter(prefix="/api")
@@ -83,10 +83,11 @@ def _clear_all_clips(clips_dir: str | None) -> None:
 
 @router.get("/incidents", response_model=list[Incident])
 def list_incidents(
+    st: StateDep,
     camera_id: str | None = None,
     limit: int = Query(default=200, ge=1, le=1000),
 ) -> list[Incident]:
-    return get_state().db.list_incidents(camera_id=camera_id, limit=limit)
+    return st.db.list_incidents(camera_id=camera_id, limit=limit)
 
 
 
@@ -100,6 +101,7 @@ def _check_optional_annotation_label(label: str | None) -> str | None:
 
 @router.get("/incidents/search")
 def search_incidents(
+    st: StateDep,
     camera_id: str | None = None,
     space_id: str | None = None,
     incident_type: str | None = None,
@@ -119,7 +121,7 @@ def search_incidents(
     to_ts = _time_bound(to, end_of_day=True)
     _check_time_range(from_ts, to_ts)
     label = _check_optional_annotation_label(annotation_label)
-    items, total = get_state().db.search_incidents(
+    items, total = st.db.search_incidents(
         camera_id=camera_id or None,
         space_id=space_id or None,
         incident_type=incident_type or None,
@@ -138,6 +140,7 @@ def search_incidents(
 
 @router.get("/incidents/export.csv")
 def export_incidents_csv(
+    st: StateDep,
     camera_id: str | None = None,
     space_id: str | None = None,
     incident_type: str | None = None,
@@ -156,7 +159,7 @@ def export_incidents_csv(
     _check_time_range(from_ts, to_ts)
     label = _check_optional_annotation_label(annotation_label)
     limit = 5000
-    items, total = get_state().db.search_incidents(
+    items, total = st.db.search_incidents(
         camera_id=camera_id or None,
         space_id=space_id or None,
         incident_type=incident_type or None,
@@ -202,8 +205,10 @@ class IncidentIdsIn(BaseModel):
 
 
 @router.patch("/incidents/{incident_id}/note", response_model=Incident)
-def update_incident_note(incident_id: str, payload: IncidentNoteIn) -> Incident:
-    item = get_state().db.update_incident_note(incident_id, payload.note.strip())
+def update_incident_note(
+    incident_id: str, payload: IncidentNoteIn, st: StateDep
+) -> Incident:
+    item = st.db.update_incident_note(incident_id, payload.note.strip())
     if item is None:
         raise HTTPException(404, "事件不存在")
     return item
@@ -230,9 +235,11 @@ def _check_annotation_label(label: str) -> None:
 
 
 @router.patch("/incidents/{incident_id}/annotation", response_model=Incident)
-def update_incident_annotation(incident_id: str, payload: IncidentAnnotationIn) -> Incident:
+def update_incident_annotation(
+    incident_id: str, payload: IncidentAnnotationIn, st: StateDep
+) -> Incident:
     _check_annotation_label(payload.label)
-    item = get_state().db.update_incident_annotation(
+    item = st.db.update_incident_annotation(
         incident_id, payload.label, payload.reason.strip(), payload.actor.strip()
     )
     if item is None:
@@ -242,8 +249,7 @@ def update_incident_annotation(incident_id: str, payload: IncidentAnnotationIn) 
 
 
 @router.get("/incidents/{incident_id}/annotations", response_model=list[AnnotationEvent])
-def get_incident_annotations(incident_id: str) -> list[AnnotationEvent]:
-    st = get_state()
+def get_incident_annotations(incident_id: str, st: StateDep) -> list[AnnotationEvent]:
     if st.db.get_incident(incident_id) is None:
         raise HTTPException(404, "事件不存在")
     return st.db.list_incident_annotations(incident_id)
@@ -251,10 +257,12 @@ def get_incident_annotations(incident_id: str) -> list[AnnotationEvent]:
 
 
 @router.post("/incidents/batch-annotate")
-def batch_annotate_incidents(payload: IncidentBatchAnnotateIn) -> dict[str, Any]:
+def batch_annotate_incidents(
+    payload: IncidentBatchAnnotateIn, st: StateDep
+) -> dict[str, Any]:
     """批量标注（先勾选多条事件再统一设状态/说明/处理人）。"""
     _check_annotation_label(payload.label)
-    updated = get_state().db.batch_annotate_incidents(
+    updated = st.db.batch_annotate_incidents(
         payload.ids, payload.label, payload.reason.strip(), payload.actor.strip()
     )
     return {"ok": True, "updated": len(updated)}
@@ -262,9 +270,8 @@ def batch_annotate_incidents(payload: IncidentBatchAnnotateIn) -> dict[str, Any]
 
 
 @router.post("/incidents/batch-delete")
-def batch_delete_incidents(payload: IncidentIdsIn) -> dict[str, Any]:
+def batch_delete_incidents(payload: IncidentIdsIn, st: StateDep) -> dict[str, Any]:
     """按 id 批量删除事件并清理各自证据图/片段，返回实际删除条数。"""
-    st = get_state()
     removed = st.db.delete_incidents(payload.ids)
     _cleanup_evidence_files(removed, st.settings.clips_dir)
     return {"ok": True, "deleted": len(removed)}
@@ -272,9 +279,8 @@ def batch_delete_incidents(payload: IncidentIdsIn) -> dict[str, Any]:
 
 
 @router.delete("/incidents")
-def clear_incidents() -> dict[str, Any]:
+def clear_incidents(st: StateDep) -> dict[str, Any]:
     """清空全部事件并清理证据图及 clips_dir 下全部回放片段，返回实际删除条数。"""
-    st = get_state()
     removed = st.db.clear_incidents()
     _cleanup_evidence_files(removed, st.settings.clips_dir)
     _clear_all_clips(st.settings.clips_dir)
@@ -283,8 +289,7 @@ def clear_incidents() -> dict[str, Any]:
 
 
 @router.delete("/incidents/{incident_id}")
-def delete_incident(incident_id: str) -> dict[str, bool]:
-    st = get_state()
+def delete_incident(incident_id: str, st: StateDep) -> dict[str, bool]:
     item = st.db.delete_incident(incident_id)
     if item is None:
         raise HTTPException(404, "事件不存在")
@@ -295,8 +300,7 @@ def delete_incident(incident_id: str) -> dict[str, bool]:
 
 
 @router.get("/incidents/{incident_id}/frame")
-def incident_frame(incident_id: str) -> FileResponse:
-    st = get_state()
+def incident_frame(incident_id: str, st: StateDep) -> FileResponse:
     item = st.db.get_incident(incident_id)
     if item is None:
         raise HTTPException(404, "事件不存在")
@@ -341,9 +345,8 @@ def _parse_byte_range(header: str, size: int) -> tuple[int, int]:
 
 
 @router.get("/incidents/{incident_id}/clip")
-def incident_clip(incident_id: str, request: Request) -> Response:
+def incident_clip(incident_id: str, request: Request, st: StateDep) -> Response:
     """D2：回放事件触发录像片段（video/mp4）；支持单段 Range 以便前端拖动。"""
-    st = get_state()
     item = st.db.get_incident(incident_id)
     if item is None:
         raise HTTPException(404, "事件不存在")

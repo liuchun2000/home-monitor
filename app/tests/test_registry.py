@@ -111,7 +111,7 @@ def test_entry_point_detector_in_build_state(monkeypatch: pytest.MonkeyPatch) ->
 def test_builtin_defaults_registered() -> None:
     """九类组件（算法六类 + 结构三类）的默认实现均已注册，且解析不加载重依赖。"""
     assert set(registry.DEFAULT_IMPL) == {
-        "detector", "vlm", "pose", "face", "notifier", "face_gate",
+        "detector", "vlm", "pose", "face", "notifier", "face_gate", "notify_policy",
         "stream", "tracker", "clip_encoder",
     }
     for kind, name in registry.DEFAULT_IMPL.items():
@@ -303,7 +303,7 @@ def test_public_plugin_contracts() -> None:
     import camwatch.plugins as plugins
     from camwatch.pipeline.worker_parts import _gate_policy
 
-    assert plugins.CONTRACT_VERSION == "1.2"
+    assert plugins.CONTRACT_VERSION == "1.3"
     assert set(plugins.COMPONENT_KINDS) == set(registry.DEFAULT_IMPL)
     for name in (
         "Detector", "Detection", "TrackableDetector", "VlmAnalyzer", "VlmVerdict",
@@ -312,6 +312,7 @@ def test_public_plugin_contracts() -> None:
         "StreamSource", "Tracker", "ClipEncoder",
         "Notifier", "FaceGatePolicy", "FaceGateContext", "FaceGateDecision",
         "FaceGateLog", "FaceDecision",
+        "NotifyPolicy", "NotifyDecision",
     ):
         assert hasattr(plugins, name), f"camwatch.plugins 缺少公开契约 {name}"
     assert plugins.FaceGatePolicy is _gate_policy.FaceGatePolicy
@@ -339,7 +340,7 @@ def test_health_exposes_component_impls() -> None:
         resp = client.get("/api/health")
         assert resp.status_code == 200, resp.text
         comp = resp.json()["components"]
-        assert comp["contract_version"] == "1.2"
+        assert comp["contract_version"] == "1.3"
         assert set(comp["impls"]) == set(registry.DEFAULT_IMPL)
         assert set(comp["available"]) == set(registry.DEFAULT_IMPL)
         for kind, impl in comp["impls"].items():

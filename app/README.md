@@ -77,7 +77,7 @@ camwatch --check                       # 与 python -m camwatch.cli --check 等�
 camwatch
 ```
 
-`requirements.txt` 保留为全量运行时依赖锁定，`requirements-dev.txt` 为轻量测试与静态检查依赖（含 ruff / mypy，不含运行时）；`pyproject.toml` 的可选依赖组与二者对齐。九类组件（detector/vlm/pose/face/notifier/face_gate + 1.2 新增的 stream/tracker/clip_encoder）可按 `CAMWATCH_<KIND>_IMPL` 经 `camwatch/registry.py` 与 `camwatch.plugins` 公开契约扩展（指南见 [docs/PLUGIN_DEVELOPMENT.md](docs/PLUGIN_DEVELOPMENT.md)），其中 `face_gate` 为人脸门控判定策略（默认 `three_band`）；第三方插件路由通过 `camwatch.routes` entry_points 挂到 `/api/plugins/<name>`（可带前端面板），主仓内新路由域放入 `camwatch/api/routes/` 即自动发现。
+`requirements.txt` 保留为全量运行时依赖锁定，`requirements-dev.txt` 为轻量测试与静态检查依赖（含 ruff / mypy，不含运行时）；`pyproject.toml` 的可选依赖组与二者对齐。十类组件（detector/vlm/pose/face/notifier/face_gate/notify_policy + 1.2 新增的 stream/tracker/clip_encoder）可按 `CAMWATCH_<KIND>_IMPL` 经 `camwatch/registry.py` 与 `camwatch.plugins` 公开契约扩展（指南见 [docs/PLUGIN_DEVELOPMENT.md](docs/PLUGIN_DEVELOPMENT.md)），其中 `face_gate` 为人脸门控判定策略（默认 `three_band`）、`notify_policy` 为通知策略（默认 `default`：静默/去重/摘要）；第三方插件路由通过 `camwatch.routes` entry_points 挂到 `/api/plugins/<name>`（可带前端面板），主仓内新路由域放入 `camwatch/api/routes/` 即自动发现。
 
 ### 一键部署（Docker Compose：应用 + MediaMTX + Ollama + 可选 MQTT）
 
@@ -116,10 +116,13 @@ app/
 ├── ../examples/             官方插件示例包（camwatch-plugin-demo，真装冒烟）
 └── camwatch/
     ├── config.py + config_parts/   配置聚合与分片
-    ├── models.py / db.py / rule_specs.py   领域模型、SQLite schema v2、规则单一来源
+    ├── models.py / db.py / rule_specs.py   领域模型、db.py 兼容入口（re-export）、规则单一来源
+    ├── storage/               分域存储协议（protocols.py）+ SQLite 实现（sqlite/ 按域 mixin）
     ├── streaming/ vision/ pipeline/        拉流、检测/姿态/人脸/ROI/VLM 队列/跟踪、采样管道
-    ├── recording.py / notify.py / health.py / evaluation.py / discovery.py / logrotate.py
-    ├── api/                    FastAPI 入口、装配与按域路由
+    ├── recording.py / notify.py / notify_policy.py / health.py / evaluation.py / discovery.py / logrotate.py
+    ├── plugins/               公开插件契约（组件协议、配置命名空间、结构/人脸/通知策略）
+    ├── registry.py            组件注册点与契约版本协商（CONTRACT_VERSION 1.3）
+    ├── api/                    FastAPI 入口（main.py）、状态（state.py）、装配（bootstrap.py）、路由（routes/）与插件路由
     ├── web/                    单页界面（index.html + static/modules/*.js + hls.min.js）
     └── cli.py                  启动器与 --check
 ```
@@ -131,7 +134,7 @@ cd app
 .venv/bin/python -m pytest -q
 .venv/bin/python -m ruff check .
 .venv/bin/python -m mypy camwatch
-# 当前基线（2026-12-23）：311 collected, 310 passed, 1 skipped（需要真实 MQTT broker 的 --live 用例；examples 示例插件已真装）
+# 当前基线（2026-12-23）：328 collected, 327 passed, 1 skipped（需要真实 MQTT broker 的 --live 用例；examples 示例插件已真装）
 
 # 有本机 MQTT broker 时手动补跑 --live 回环（默认 127.0.0.1:60102，可用 CAMWATCH_MQTT_HOST/PORT 覆盖）
 .venv/bin/python tests/test_mqtt_notify.py --live
@@ -140,7 +143,7 @@ cd app
 ## 相关文档
 
 - **[docs/OVERVIEW_AND_DEPLOY.md](docs/OVERVIEW_AND_DEPLOY.md)** — 统一项目总览、功能状态、部署/配置/运维/安全与验收（现行口径）
-- [docs/PLUGIN_DEVELOPMENT.md](docs/PLUGIN_DEVELOPMENT.md) — 插件开发指南：公开契约、九类扩展点、生命周期与许可
+- [docs/PLUGIN_DEVELOPMENT.md](docs/PLUGIN_DEVELOPMENT.md) — 插件开发指南：公开契约、十类扩展点、生命周期与许可
 - [docs/USER_GUIDE.md](docs/USER_GUIDE.md) — 使用手册：界面、规则参数、完整配置、REST API、排查
 - [docs/TRACK_ENABLED_GUIDE.md](docs/TRACK_ENABLED_GUIDE.md) — 跨帧身份跟踪开关说明
 - [docs/MEDIAMTX_GUIDE.md](docs/MEDIAMTX_GUIDE.md) — MediaMTX 推流/拉流/认证/录像指南

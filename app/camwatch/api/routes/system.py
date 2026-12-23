@@ -17,8 +17,8 @@ from ...rule_specs import (
     rule_schema_payload,
 )
 from ...timeutil import get_timezone_name
-from ..deps import AppState, get_state
 from ..plugin_routes import snapshot as plugin_snapshot
+from ..state import AppState, StateDep
 from ._common import _merge  # noqa: F401 - 兼容旧 import（tests/test_per_camera_track.py）
 
 router = APIRouter(prefix="/api")
@@ -93,19 +93,18 @@ def _health_payload(st: AppState) -> dict[str, Any]:
 
 
 @router.get("/health")
-def health() -> dict[str, Any]:
-    return _health_payload(get_state())
+def health(st: StateDep) -> dict[str, Any]:
+    return _health_payload(st)
 
 
 
 @router.get("/health/alerts")
-def health_alerts() -> dict[str, Any]:
+def health_alerts(st: StateDep) -> dict[str, Any]:
     """E 组：系统健康告警接口（摄像头离线/画面卡死/VLM 不可达/片段存储水位）。
 
     按需评估：调用方按自身频率轮询，持续时间达 health_sustain_s 后进入 alerts，
     未达阈值进入 pending，条件消失记录 recovered。本版本只提供接口，不推送/不建页面。
     """
-    st = get_state()
     info = _health_payload(st)
     rows = st.supervisor.all_status()
     monitor = st.health_monitor
@@ -126,12 +125,11 @@ class DashboardIn(BaseModel):
 
 
 @router.get("/dashboard", response_model=list[str])
-def get_dashboard() -> list[str]:
+def get_dashboard(st: StateDep) -> list[str]:
     """返回看板摄像头 id 列表。
 
     摄像头可能已被删除，读取时顺手剔除失效条目并回写，避免前端拿到幽灵 id。
     """
-    st = get_state()
     ids = st.db.list_dashboard()
     existing = {c.id for c in st.db.list_cameras()}
     valid = [cid for cid in ids if cid in existing]
@@ -142,9 +140,8 @@ def get_dashboard() -> list[str]:
 
 
 @router.put("/dashboard", response_model=list[str])
-def set_dashboard(payload: DashboardIn) -> list[str]:
+def set_dashboard(payload: DashboardIn, st: StateDep) -> list[str]:
     """整体设置看板：摄像头须存在、去重保序、最多 9 路。"""
-    st = get_state()
     existing = {c.id for c in st.db.list_cameras()}
     for cid in payload.camera_ids:
         if cid not in existing:
@@ -181,13 +178,12 @@ def get_rule_schema() -> dict[str, Any]:
 
 
 @router.get("/status")
-def pipeline_status() -> list[dict[str, Any]]:
+def pipeline_status(st: StateDep) -> list[dict[str, Any]]:
     """P1：把全局 VLM 队列（含趋势告警）与 worker 的延迟队列随状态一并返回。
 
     之前 vlm_queue 只在 /api/health 里，前端 reloadAll() 只取 stub/timezone，
     运行状态页完全看不到排队与积压；现在每个摄像头状态都带同一份全局队列快照。
     """
-    st = get_state()
     rows = [s.model_dump() for s in st.supervisor.all_status()]
     vq = st.vlm_executor.stats() if st.vlm_executor is not None else None
     for row in rows:
@@ -206,8 +202,7 @@ def pipeline_status() -> list[dict[str, Any]]:
 
 
 @router.post("/pipeline/sync")
-def pipeline_sync() -> dict[str, Any]:
-    st = get_state()
+def pipeline_sync(st: StateDep) -> dict[str, Any]:
     states = st.supervisor.sync()
     return {"ok": True, "workers": states, "at": time.time()}
 

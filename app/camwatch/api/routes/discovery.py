@@ -13,7 +13,7 @@ from ...discovery import get_device_info as onvif_get_device_info
 from ...discovery import get_stream_uris as onvif_get_stream_uris
 from ...discovery import onvif_targets_from_pull_url
 from ...models import Camera, OnvifDeviceInfo, now_iso
-from ..deps import get_state
+from ..state import StateDep
 
 router = APIRouter(prefix="/api")
 logger = logging.getLogger(__name__)
@@ -129,13 +129,12 @@ class OnvifStreamUriInfo(BaseModel):
 
 
 @router.post("/onvif/discover")
-def onvif_discover_route(payload: OnvifDiscoverRequest) -> dict[str, Any]:
+def onvif_discover_route(payload: OnvifDiscoverRequest, st: StateDep) -> dict[str, Any]:
     """匿名扫描网段内的 ONVIF 设备（不需要用户名密码）。
 
     返回所有发现到的设备，并给每个设备打上 already_added 标记——
     已添加的设备照样出现在列表里，只是前端把「添加」按钮置灰。
     """
-    st = get_state()
     network = (payload.network or "").strip() or st.settings.onvif_network
     if st.stub:
         devices = _stub_discover_devices()
@@ -166,13 +165,14 @@ def onvif_discover_route(payload: OnvifDiscoverRequest) -> dict[str, Any]:
 
 
 @router.post("/onvif/device-info", response_model=OnvifDeviceInfoResponse)
-def onvif_device_info_route(payload: OnvifDeviceInfoRequest) -> OnvifDeviceInfoResponse:
+def onvif_device_info_route(
+    payload: OnvifDeviceInfoRequest, st: StateDep
+) -> OnvifDeviceInfoResponse:
     """用已添加摄像头自己的拉流凭据，带鉴权读取 ONVIF 设备信息并缓存到摄像头。
 
     凭据来自 cam.pull_url，仅用于本次 SOAP 请求；不写日志、不进返回结果。
     缓存的 onvif_info 会在后续 ONVIF 发现结果里回填给「已添加」的设备。
     """
-    st = get_state()
     cam = st.db.get_camera(payload.camera_id)
     if cam is None:
         raise HTTPException(404, "摄像头不存在")
@@ -215,12 +215,13 @@ def onvif_device_info_route(payload: OnvifDeviceInfoRequest) -> OnvifDeviceInfoR
 
 
 @router.post("/onvif/stream-uri", response_model=OnvifStreamUriInfo)
-def onvif_stream_uri_route(payload: OnvifStreamUriRequest) -> OnvifStreamUriInfo:
+def onvif_stream_uri_route(
+    payload: OnvifStreamUriRequest, st: StateDep
+) -> OnvifStreamUriInfo:
     """用用户名/密码鉴权，拿指定 ONVIF 设备的 RTSP 流地址。
 
     凭据只在本请求的入参里出现，不落库、不写日志、不进返回结果。
     """
-    st = get_state()
     if st.stub:
         return OnvifStreamUriInfo(
             ok=True,

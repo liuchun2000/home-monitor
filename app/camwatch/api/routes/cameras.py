@@ -12,7 +12,7 @@ from pydantic import BaseModel
 
 from ...models import Camera, CameraBase
 from ...streaming.source import VideoStream, resolve_url
-from ..deps import get_state
+from ..state import StateDep
 from ._common import _merge, _touch
 from .incidents import _cleanup_evidence_files
 
@@ -60,14 +60,13 @@ class ProbeInfo(BaseModel):
 
 
 @router.get("/cameras", response_model=list[Camera])
-def list_cameras() -> list[Camera]:
-    return get_state().db.list_cameras()
+def list_cameras(st: StateDep) -> list[Camera]:
+    return st.db.list_cameras()
 
 
 
 @router.post("/cameras", response_model=Camera)
-def create_camera(payload: CameraBase) -> Camera:
-    st = get_state()
+def create_camera(payload: CameraBase, st: StateDep) -> Camera:
     _validate_camera_rules(payload.rules)
     if payload.space_id and st.db.get_space(payload.space_id) is None:
         raise HTTPException(400, "space_id 不存在")
@@ -83,8 +82,7 @@ def create_camera(payload: CameraBase) -> Camera:
 
 
 @router.put("/cameras/{camera_id}", response_model=Camera)
-def update_camera(camera_id: str, payload: dict[str, Any]) -> Camera:
-    st = get_state()
+def update_camera(camera_id: str, payload: dict[str, Any], st: StateDep) -> Camera:
     cam = st.db.get_camera(camera_id)
     if cam is None:
         raise HTTPException(404, "摄像头不存在")
@@ -120,9 +118,8 @@ def _remove_camera_tree(base: str, camera_id: str) -> None:
 
 
 @router.delete("/cameras/{camera_id}")
-def delete_camera(camera_id: str) -> dict[str, bool]:
+def delete_camera(camera_id: str, st: StateDep) -> dict[str, bool]:
     """删除摄像头并级联清理其事件、标注、证据图、片段与冷却，避免隐私残留和存储泄漏。"""
-    st = get_state()
     if st.db.get_camera(camera_id) is None:
         raise HTTPException(404, "摄像头不存在")
     # 先停 worker，避免删除过程中仍有事件/录像落库或写文件。
@@ -141,8 +138,7 @@ def delete_camera(camera_id: str) -> dict[str, bool]:
 
 
 @router.post("/cameras/{camera_id}/probe", response_model=ProbeInfo)
-def probe_camera(camera_id: str) -> ProbeInfo:
-    st = get_state()
+def probe_camera(camera_id: str, st: StateDep) -> ProbeInfo:
     cam = st.db.get_camera(camera_id)
     if cam is None:
         raise HTTPException(404, "摄像头不存在")
@@ -165,14 +161,13 @@ def probe_camera(camera_id: str) -> ProbeInfo:
 
 
 @router.get("/cameras/{camera_id}/snapshot")
-def camera_snapshot(camera_id: str) -> Response:
+def camera_snapshot(camera_id: str, st: StateDep) -> Response:
     """实时监控取帧：返回该摄像头当前最新一帧的 JPEG。
 
     复用运行中 worker 的共享帧源（唯一 RTSP 连接发布的帧），前端按固定节拍
     轮询本接口拼出近似实时的画面，不额外建立拉流连接、不影响识别管道。
     走 /api 前缀，因此与其他接口一样受可选 Bearer 令牌保护。
     """
-    st = get_state()
     if st.db.get_camera(camera_id) is None:
         raise HTTPException(404, "摄像头不存在")
     frame = st.supervisor.latest_frame(camera_id)
@@ -197,8 +192,7 @@ def camera_snapshot(camera_id: str) -> Response:
 
 
 @router.post("/cameras/{camera_id}/start")
-def start_camera(camera_id: str) -> dict[str, Any]:
-    st = get_state()
+def start_camera(camera_id: str, st: StateDep) -> dict[str, Any]:
     if not st.supervisor.start_camera(camera_id):
         raise HTTPException(400, "启动失败：摄像头不存在或没有可用规则")
     return {"ok": True, "status": st.supervisor.get_status(camera_id).model_dump()}
@@ -206,17 +200,15 @@ def start_camera(camera_id: str) -> dict[str, Any]:
 
 
 @router.post("/cameras/{camera_id}/stop")
-def stop_camera(camera_id: str) -> dict[str, Any]:
-    st = get_state()
+def stop_camera(camera_id: str, st: StateDep) -> dict[str, Any]:
     ok = st.supervisor.stop_camera(camera_id)
     return {"ok": ok}
 
 
 
 @router.post("/cameras/{camera_id}/reset-cooldown")
-def reset_camera_cooldowns(camera_id: str) -> dict[str, Any]:
+def reset_camera_cooldowns(camera_id: str, st: StateDep) -> dict[str, Any]:
     """立即清掉该摄像头下所有规则的冷却，不影响其他摄像头。"""
-    st = get_state()
     if st.db.get_camera(camera_id) is None:
         raise HTTPException(404, "摄像头不存在")
     return {"ok": True, **st.supervisor.reset_camera_cooldowns(camera_id)}
@@ -224,9 +216,8 @@ def reset_camera_cooldowns(camera_id: str) -> dict[str, Any]:
 
 
 @router.post("/cameras/{camera_id}/rules/{rule_id}/reset-cooldown")
-def reset_cooldown(camera_id: str, rule_id: str) -> dict[str, Any]:
+def reset_cooldown(camera_id: str, rule_id: str, st: StateDep) -> dict[str, Any]:
     """立即清掉某路管道指定事件的冷却，规则回到巡检。"""
-    st = get_state()
     cam = st.db.get_camera(camera_id)
     if cam is None:
         raise HTTPException(404, "摄像头不存在")

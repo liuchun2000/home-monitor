@@ -7,7 +7,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 
 from ...models import EventRule, EventRuleBase
-from ..deps import get_state
+from ..state import StateDep
 from ._common import _merge, _touch
 
 router = APIRouter(prefix="/api")
@@ -15,14 +15,13 @@ logger = logging.getLogger(__name__)
 
 
 @router.get("/rules", response_model=list[EventRule])
-def list_rules() -> list[EventRule]:
-    return get_state().db.list_rules()
+def list_rules(st: StateDep) -> list[EventRule]:
+    return st.db.list_rules()
 
 
 
 @router.post("/rules", response_model=EventRule)
-def create_rule(payload: EventRuleBase) -> EventRule:
-    st = get_state()
+def create_rule(payload: EventRuleBase, st: StateDep) -> EventRule:
     rule = EventRule(**payload.model_dump())
     st.db.save_rule(rule)
     st.supervisor.sync()
@@ -31,8 +30,7 @@ def create_rule(payload: EventRuleBase) -> EventRule:
 
 
 @router.put("/rules/{rule_id}", response_model=EventRule)
-def update_rule(rule_id: str, payload: dict[str, Any]) -> EventRule:
-    st = get_state()
+def update_rule(rule_id: str, payload: dict[str, Any], st: StateDep) -> EventRule:
     rule = st.db.get_rule(rule_id)
     if rule is None:
         raise HTTPException(404, "规则不存在")
@@ -44,8 +42,7 @@ def update_rule(rule_id: str, payload: dict[str, Any]) -> EventRule:
 
 
 @router.delete("/rules/{rule_id}")
-def delete_rule(rule_id: str) -> dict[str, bool]:
-    st = get_state()
+def delete_rule(rule_id: str, st: StateDep) -> dict[str, bool]:
     if not st.db.delete_rule(rule_id):
         raise HTTPException(404, "规则不存在")
     st.supervisor.sync()

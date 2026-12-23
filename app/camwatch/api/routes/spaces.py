@@ -7,7 +7,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 
 from ...models import Space, SpaceBase
-from ..deps import get_state
+from ..state import StateDep
 from ._common import _merge, _touch
 
 router = APIRouter(prefix="/api")
@@ -15,14 +15,13 @@ logger = logging.getLogger(__name__)
 
 
 @router.get("/spaces", response_model=list[Space])
-def list_spaces() -> list[Space]:
-    return get_state().db.list_spaces()
+def list_spaces(st: StateDep) -> list[Space]:
+    return st.db.list_spaces()
 
 
 
 @router.post("/spaces", response_model=Space)
-def create_space(payload: SpaceBase) -> Space:
-    st = get_state()
+def create_space(payload: SpaceBase, st: StateDep) -> Space:
     space = Space(**payload.model_dump())
     st.db.save_space(space)
     st.supervisor.sync()
@@ -31,8 +30,7 @@ def create_space(payload: SpaceBase) -> Space:
 
 
 @router.put("/spaces/{space_id}", response_model=Space)
-def update_space(space_id: str, payload: dict[str, Any]) -> Space:
-    st = get_state()
+def update_space(space_id: str, payload: dict[str, Any], st: StateDep) -> Space:
     space = st.db.get_space(space_id)
     if space is None:
         raise HTTPException(404, "空间不存在")
@@ -44,8 +42,7 @@ def update_space(space_id: str, payload: dict[str, Any]) -> Space:
 
 
 @router.delete("/spaces/{space_id}")
-def delete_space(space_id: str) -> dict[str, bool]:
-    st = get_state()
+def delete_space(space_id: str, st: StateDep) -> dict[str, bool]:
     if st.db.get_space(space_id) is None:
         raise HTTPException(404, "空间不存在")
     bound = [c.name for c in st.db.list_cameras() if c.space_id == space_id]

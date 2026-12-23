@@ -1,7 +1,7 @@
 # camwatch 项目总览与部署指南
 
 > **文档定位**：本文是项目总览、功能现状与部署方式的**唯一现行口径**。
-> 适用代码基线：`2026-12-23`（`camwatch.__version__ = 0.2.0`，单一来源见 `camwatch/__init__.py`），全量测试 `311 collected / 310 passed / 1 skipped`（跳过项为需要真实 MQTT broker 的 `--live` 测试；CI 真装 `examples/camwatch-plugin-demo` 后运行），CI 另含 `ruff check .` 与 `mypy camwatch`。
+> 适用代码基线：`2026-12-23`（`camwatch.__version__ = 0.2.0`，单一来源见 `camwatch/__init__.py`），全量测试 `328 collected / 327 passed / 1 skipped`（跳过项为需要真实 MQTT broker 的 `--live` 测试；CI 真装 `examples/camwatch-plugin-demo` 后运行），CI 另含 `ruff check .` 与 `mypy camwatch`。
 >
 > 与 `README.md`、`REAL_MODE_SETUP.md`、`USER_GUIDE.md` 中旧内容冲突时，以**本文 + 当前代码**为准；功能状态、安装与部署运维以本文为准，参数/配置/界面/API 以 `USER_GUIDE.md` 为准，本机脚本与现场操作以 `USAGE.md` 为准，第三方组件扩展以 [PLUGIN_DEVELOPMENT.md](PLUGIN_DEVELOPMENT.md) 为准；`docs/` 下其余文档保留为专题资料。
 > 本文所有"状态"均按代码实际实现标注；"预置默认"与"线上库当前值"分开描述，避免把现场调过的参数当成代码默认。
@@ -97,7 +97,7 @@ OpenCV 拉流取帧 → YOLO 关联物检测 → 确定性初筛（姿态 / 人�
 | 事件 | 删除/批量删除/清空全部 | 已实现 | 同步删除证据图与片段；清空全部还会清理 `clips_dir` 下孤儿/临时片段与空目录 |
 | 录音片段 | 事件触发前后视频片段 | 已实现（需 ffmpeg） | `recording.py`；默认开，前 5s/后 15s/补尾 2s/最长 30s，640px@10fps H.264 MP4；缺 ffmpeg 自动停用不阻塞主链路 |
 | 录音片段 | 保留策略与回放 | 已实现 | 按 7 天 / 10GB 最旧优先清理；`GET /api/incidents/{id}/clip` 支持 Range 206 |
-| 通知 | MQTT 事件发布 | 已实现（默认关） | `notify.py` + `paho-mqtt`；主题 `<prefix>/<camera_id>/<incident_type>`，JSON 含 `timezone`；未启用/缺 paho 自动 Noop |
+| 通知 | MQTT 事件发布 | 已实现（默认关） | `notify.py` + `paho-mqtt`；主题 `<prefix>/<camera_id>/<incident_type>`，JSON 含 `timezone`；未启用/缺 paho 自动 Noop；策略裁决（静默/去重/摘要）在 `notify_policy.py` |
 | 通知 | 静默时段 / 去重聚合 / 窗口摘要 | 已实现 | `PolicyNotifier`：摄像头级 `quiet_windows`（跨天、按起始日、`allow_critical` 穿透）、`dedup_window_s`、`dedup_scope=rule/type/camera`、`summary_notify`；决策写回 `evidence.notify_decision`，默认不静默不去重 |
 | 通知 | 邮件 / 手机推送 / HA 原生集成 | 未实现 | 当前只内置 MQTT；Home Assistant/Node-RED 可订阅 MQTT 主题自行实现 |
 | 评估 | 漏报/负样本区间标记 | 已实现 | `miss_reports` 表；类型 `missed` / `no_event_interval`；接口增删查 |
@@ -179,21 +179,23 @@ flowchart LR
 | `camwatch/config.py` + `config_parts/` | `Settings` 聚合，按 core/media/vision/vlm/pipeline/notify/service 分片 |
 | `camwatch/models.py` | 空间/摄像头/规则/事件/标注/漏报/通知策略/状态模型与字段校验 |
 | `camwatch/rule_specs.py` | 预置规则、默认 VLM 契约/prompt、规则字段 schema 单一来源 |
-| `camwatch/db.py` | SQLite 存储（schema v2，幂等迁移）、检索、标注历史、漏报、看板、冷却 |
+| `camwatch/db.py` | 兼容入口：re-export `camwatch.storage` 的 `Database` 等（旧导入路径仍可用） |
+| `camwatch/storage/` | 分域存储协议（`protocols.py`）+ SQLite 实现（`sqlite/` 按域 mixin 组合 `Database`，schema v3，幂等迁移） |
 | `camwatch/streaming/` | `VideoStream`（TCP/低缓冲/重连/健康判定）、`SyntheticStream`（演示） |
 | `camwatch/vision/` | 检测器、姿态、人脸、ROI、VLM 客户端、全局队列、跨帧身份跟踪 |
 | `camwatch/pipeline/` | `FrameRing`、`CameraWorker`（`worker_parts/` 按门控/调度/流/证据/VLM 拆分）、`Supervisor` |
 | `camwatch/recording.py` | 事件片段编码、绑定/取消、保留清理、Range 回放 |
-| `camwatch/notify.py` | 通知策略层与 MQTT/Noop 发布 |
+| `camwatch/notify.py` | 通知编排层（`PolicyNotifier`）与 MQTT/Noop 发布 |
+| `camwatch/notify_policy.py` | 通知策略契约与默认实现（`NotifyDecision` / `NotifyPolicy` / `DefaultNotifyPolicy`） |
 | `camwatch/health.py` | 健康条件持续评估 |
 | `camwatch/evaluation.py` | 评估累加器、汇总、CSV/JSONL 导出纯函数 |
 | `camwatch/discovery.py` | ONVIF 扫描与取流地址 |
 | `camwatch/logrotate.py` | 按大小与总量轮转日志 |
-| `camwatch/api/` | `main.py` 应用入口 + `deps.py` 装配 + `routes/` 按域拆分的 REST 路由 |
+| `camwatch/api/` | `main.py` 应用入口 + `state.py`（AppState/单例/StateDep）+ `bootstrap.py`（装配）+ `routes/` 按域路由；`deps.py` 仅 re-export 兼容 |
 | `camwatch/web/` | 单页管理界面（`index.html` + `static/modules/*.js` 原生 ES Module + `vendor/hls.min.js`） |
 | `deploy/` | Dockerfile、docker-compose、入口脚本、部署环境变量模板 |
 | `scripts/` | 一键启动/停止、推流、拉流探针、规则同步、人脸阈值标定等 |
-| `tests/` | pytest 用例（35 个测试文件，全部使用 stub/临时目录） |
+| `tests/` | pytest 用例（48 个测试文件，全部使用 stub/临时目录） |
 | `docs/` | 本文 + 专题文档（使用说明、部署、MediaMTX、P1、跟踪、容量、评估等） |
 
 ### 4.1 数据库表（schema v2）
@@ -290,7 +292,7 @@ camwatch --check                       # 与 python -m camwatch.cli --check 等�
 
 #### 组件扩展点（entry_points）
 
-`camwatch/registry.py` 提供 `register / resolve / available / build_component`、`CONTRACT_VERSION` 与 `DEFAULT_IMPL`：先查内置实现，再查 `importlib.metadata.entry_points(group="camwatch.components")`，注册名约定为 `<kind>.<name>`。九类组件（六类算法 + `stream` / `tracker` / `clip_encoder` 三类结构组件，后者工厂签名带构造上下文）均可在真实模式下替换，算法组件工厂签名为 `(settings) -> 组件实例`，默认实现与配置项如下：
+`camwatch/registry.py` 提供 `register / resolve / available / build_component`、`CONTRACT_VERSION` 与 `DEFAULT_IMPL`：先查内置实现，再查 `importlib.metadata.entry_points(group="camwatch.components")`，注册名约定为 `<kind>.<name>`。十类组件（七类算法 + `stream` / `tracker` / `clip_encoder` 三类结构组件，后者工厂签名带构造上下文）均可在真实模式下替换，算法组件工厂签名为 `(settings) -> 组件实例`，默认实现与配置项如下：
 
 | 组件 kind | 配置项 | 内置默认实现 |
 |---|---|---|
@@ -300,10 +302,11 @@ camwatch --check                       # 与 python -m camwatch.cli --check 等�
 | `face` | `CAMWATCH_FACE_IMPL` | `insightface` |
 | `notifier` | `CAMWATCH_NOTIFIER_IMPL` | `mqtt` |
 | `face_gate` | `CAMWATCH_FACE_GATE_IMPL` | `three_band` |
+| `notify_policy` | `CAMWATCH_NOTIFY_POLICY_IMPL` | `default` |
 
 其中 `face_gate` 是人脸**门控判定策略**（接口 `FaceGatePolicy.decide(ctx)`，公开契约见 `camwatch.plugins`，默认实现见 `camwatch/pipeline/worker_parts/_gate_policy.py`；第三方开发指南见 [PLUGIN_DEVELOPMENT.md](PLUGIN_DEVELOPMENT.md)），与 `face`（人脸识别器）是两个独立扩展点：`CAMWATCH_FACE_IMPL` 换「怎么识别」，`CAMWATCH_FACE_GATE_IMPL` 换「怎么把相似度判成陌生人/不确定/家人」。策略随规则上下文（`FaceGateContext`，含规则级 `face_threshold` / `face_empty_as_stranger` / `face_authoritative`）计算，不持有规则状态。
 
-第三方替换示例（在自己的包中声明，无需修改 `camwatch/api/deps.py`）：
+第三方替换示例（在自己的包中声明，无需修改宿主代码；装配在 `camwatch/api/bootstrap.py`）：
 
 ```toml
 [project.entry-points."camwatch.components"]
@@ -642,7 +645,7 @@ cd app
 .venv/bin/python -m ruff check .
 .venv/bin/python -m mypy camwatch
 .venv/bin/python -m pytest -q
-# 当前基线（2026-12-23）：311 collected, 310 passed, 1 skipped（MQTT live 用例；示例插件已真装）
+# 当前基线（2026-12-23）：328 collected, 327 passed, 1 skipped（MQTT live 用例；示例插件已真装）
 ```
 
 真实模式链路验收顺序：流可达（测试流/ffprobe）→ 采样帧增长 → YOLO 命中增长 → 触发加密采样 → VLM 调用与事件落库 → 证据图/片段/标注/通知符合配置 → 健康接口无持续告警。准确率建议用「评估与漏报」页记录人工确认与漏报区间后按分层指标实测，不达标不建议作为唯一安全报警器。
@@ -670,7 +673,7 @@ cd app
 |---|---|
 | **`docs/OVERVIEW_AND_DEPLOY.md`（本文）** | **唯一现行总览 + 功能状态 + 部署/运维口径** |
 | `README.md` | 精简入口页，指向本文与专题文档 |
-| `docs/PLUGIN_DEVELOPMENT.md` | 插件开发指南：公开契约与版本、九类扩展点、生命周期、降级与许可 |
+| `docs/PLUGIN_DEVELOPMENT.md` | 插件开发指南：公开契约与版本、十类扩展点、生命周期、降级与许可 |
 | `docs/USER_GUIDE.md` | 使用手册：界面、规则参数、完整配置表、REST API、排查 |
 | `docs/TRACK_ENABLED_GUIDE.md` | 跨帧身份跟踪开关、作用域、参数与回退 |
 | `docs/MEDIAMTX_GUIDE.md` | MediaMTX 推流/拉流、认证、Docker、录像与排错 |
