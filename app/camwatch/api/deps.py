@@ -307,6 +307,11 @@ def build_state(settings: Settings | None = None) -> AppState:
     _resolve_lazy("tracker", s.tracker_impl)
     _resolve_lazy("clip_encoder", s.clip_encoder_impl)
 
+    # 1.3 通知策略扩展点：决定事件是否发布（静默/去重/摘要），与 notifier 发布通道正交
+    notify_policy_engine = _resolve(
+        "notify_policy", s.notify_policy_impl, fallback_to_default=True
+    )
+
     # C3：用全局调度器包装 VLM（默认透传，行为不变）。所有 worker 共享这一个实例，
     # 由它统一做优先级排队 + 并发限流 + 有界队列，避免多路并发压垮 Ollama。
     vlm_executor = GlobalVlmExecutor(
@@ -337,7 +342,8 @@ def build_state(settings: Settings | None = None) -> AppState:
         return cam.notify_policy if cam is not None else None
 
     policy_notifier = PolicyNotifier(
-        base_notifier, _get_policy, db=db, default_policy=default_policy
+        base_notifier, _get_policy, db=db, default_policy=default_policy,
+        engine=notify_policy_engine,
     )
     notifier: Notifier = policy_notifier
     on_incident = notifier.publish

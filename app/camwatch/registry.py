@@ -38,14 +38,17 @@ import importlib.metadata
 from typing import Any, Callable
 
 # 公开契约版本单一定义源（camwatch.plugins 从此 re-export，避免循环导入）
-CONTRACT_VERSION = "1.2"
+# 1.0 初始契约；1.1 拆 FaceLibrary 能力；1.2 结构组件 stream/tracker/clip_encoder；
+# 1.3 通知策略 notify_policy（决定事件是否发布，与 notifier 发布通道正交）。
+CONTRACT_VERSION = "1.3"
 
 ENTRY_POINT_GROUP = "camwatch.components"
 Factory = Callable[..., Any]  # (settings, ...) -> 组件实例；参数随 kind 而定
 _BUILTIN: dict[str, dict[str, Factory]] = {}
 
 # 可插拔组件的默认实现名（与 .env.example 中的 *_impl 注释一致）
-# 前六类是算法组件（工厂签名 (settings) -> 实例）；后三类是结构组件（1.2 新增）：
+# 算法组件（工厂签名 (settings) -> 实例）：detector/vlm/pose/face/notifier/face_gate/notify_policy
+# 结构组件（1.2 新增，工厂签名随构造上下文变化）：
 #   stream       工厂 (settings, camera) -> 流对象（read/close/health）
 #   tracker      工厂 (settings, camera) -> 跟踪检测器（track(frame, *, persist=True)）
 #   clip_encoder 工厂 (settings, path, width, height, fps) -> 编码器（write/close）
@@ -56,6 +59,7 @@ DEFAULT_IMPL: dict[str, str] = {
     "face": "insightface",
     "notifier": "mqtt",
     "face_gate": "three_band",
+    "notify_policy": "default",
     "stream": "video",
     "tracker": "yolo",
     "clip_encoder": "ffmpeg",
@@ -303,6 +307,13 @@ def _build_three_band_gate(settings: Any) -> Any:
     return ThreeBandPolicy()
 
 
+def _build_default_notify_policy(settings: Any) -> Any:
+    """默认通知策略：静默时段 + 去重聚合 + critical 穿透（等价拆分前内联实现）。"""
+    from .notify_policy import DefaultNotifyPolicy
+
+    return DefaultNotifyPolicy()
+
+
 def _build_video_stream(settings: Any, camera: Any) -> Any:
     """默认流源：内置 VideoStream（等价于拆分前 _default_stream 的构造参数）。"""
     from .streaming.source import VideoStream, resolve_url
@@ -351,6 +362,7 @@ register("pose", "yolo", _build_yolo_pose)
 register("face", "insightface", _build_insightface)
 register("notifier", "mqtt", _build_mqtt_notifier)
 register("face_gate", "three_band", _build_three_band_gate)
+register("notify_policy", "default", _build_default_notify_policy)
 register("stream", "video", _build_video_stream)
 register("tracker", "yolo", _build_yolo_tracker)
 register("clip_encoder", "ffmpeg", _build_ffmpeg_encoder)

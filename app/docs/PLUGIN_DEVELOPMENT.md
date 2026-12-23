@@ -1,6 +1,6 @@
 # camwatch 插件开发指南
 
-> 适用基线：`camwatch 0.2.0`，公开契约版本 `CONTRACT_VERSION = "1.2"`（见 `camwatch.plugins`；1.1 新增可选管理能力 `FaceLibrary`，1.2 新增 `stream` / `tracker` / `clip_encoder` 三类结构扩展点）。
+> 适用基线：`camwatch 0.2.0`，公开契约版本 `CONTRACT_VERSION = "1.3"`（见 `camwatch.plugins`；1.1 新增可选管理能力 `FaceLibrary`，1.2 新增 `stream` / `tracker` / `clip_encoder` 三类结构扩展点，1.3 新增通知策略 `notify_policy`）。
 > 本文是第三方扩展组件与 REST 路由域的现行口径；功能与部署总览见 [OVERVIEW_AND_DEPLOY.md](OVERVIEW_AND_DEPLOY.md)。
 
 ## 1. 扩展方式
@@ -52,7 +52,7 @@ from camwatch.plugins import (
     PoseEstimator, FallAssessment,
     FaceRecognizer, FaceAssessment, FaceLibrary, supports_face_library,
     StreamSource, Tracker, ClipEncoder,
-    Notifier,
+    Notifier, NotifyPolicy, NotifyDecision,
     FaceGatePolicy, FaceGateContext, FaceGateDecision, FaceGateLog, FaceDecision,
     PluginConfig, plugin_config, plugin_env_key,
 )
@@ -73,10 +73,10 @@ class AcmeDetector:
 
 装配前由 `registry.check_contract` 校验，宿主契约为 `CONTRACT_VERSION`（单一定义源在 `camwatch.registry`，`camwatch.plugins` re-export）。兼容规则（单主版本号整数比较）：
 
-| 插件声明 | 宿主 1.2 | 结果 |
+| 插件声明 | 宿主 1.3 | 结果 |
 |---|---|---|
-| `1.0` / `1.1` / `1.2` | ✅ | 兼容，记录声明值（`/api/health` 的 `components.contracts` 可见） |
-| `1.3` | ❌ | 插件按更新的契约构建，拒绝并提示升级 camwatch |
+| `1.0` / `1.1` / `1.2` / `1.3` | ✅ | 兼容，记录声明值（`/api/health` 的 `components.contracts` 可见） |
+| `1.4` | ❌ | 插件按更新的契约构建，拒绝并提示升级 camwatch |
 | `2.0` / `0.9` | ❌ | 主版本不兼容，拒绝并提示升级 camwatch 或适配插件 |
 | 未声明 | ⚠️ | 1.x 期间按兼容处理并告警一次，`contracts` 记 `"undeclared"`；**2.0 起改为直接拒绝** |
 
@@ -102,7 +102,7 @@ debug = cfg.get_bool("debug", False)
 - `cfg.keys()` 只返回出现过的键名、不含值；宿主不解析这些键，也不把它们当作 `Settings` 字段；
 - 宿主配置（`Settings` 的固定字段）仍走 `CAMWATCH_*`，插件自有配置不得占用未约定的 `CAMWATCH_*` 键。
 
-## 3. 九类扩展点
+## 3. 十类扩展点
 
 | kind | 配置键 | 默认实现 | 契约方法 | 装配时机 |
 |---|---|---|---|---|
@@ -112,6 +112,7 @@ debug = cfg.get_bool("debug", False)
 | `face` | `CAMWATCH_FACE_IMPL` | `insightface` | `recognize(frame, boxes=None, *, threshold=None, reference_top_k=0, min_face_px=None) -> FaceAssessment`；可选管理能力 `FaceLibrary`（见下） | `CAMWATCH_FACE_ENABLED=1` 时装配 |
 | `notifier` | `CAMWATCH_NOTIFIER_IMPL` | `mqtt` | `publish(incident) -> bool`、`close()` | 经 `PolicyNotifier` 包装 |
 | `face_gate` | `CAMWATCH_FACE_GATE_IMPL` | `three_band` | `decide(ctx) -> FaceGateDecision` | 进程级单例，演示模式也生效 |
+| `notify_policy` | `CAMWATCH_NOTIFY_POLICY_IMPL` | `default` | `bind(publish)`、`decide(incident, policy) -> NotifyDecision`、`flush_due(now_mono=None) -> int`、`describe(camera_id, policy) -> dict`、`close()` | 进程级单例，经 `PolicyNotifier` 包装，演示模式也生效 |
 | `stream` | `CAMWATCH_STREAM_IMPL` | `video` | `read(*, latest=True)`、`close()`、`health() -> dict`（可选 `ensure_fresh`），见 `StreamSource` | 每路摄像头独立构造，演示模式固定合成流 |
 | `tracker` | `CAMWATCH_TRACKER_IMPL` | `yolo` | `track(frame, *, persist=True) -> list[Detection]`，见 `Tracker` | `CAMWATCH_TRACK_ENABLED=1` 且该路开启跟踪时构造 |
 | `clip_encoder` | `CAMWATCH_CLIP_ENCODER_IMPL` | `ffmpeg` | `write(frame)`、`close()`，见 `ClipEncoder` | 每个事件录像片段独立构造 |
@@ -120,7 +121,7 @@ debug = cfg.get_bool("debug", False)
 
 | 类别 | 工厂签名 |
 |---|---|
-| `detector` / `vlm` / `pose` / `face` / `notifier` / `face_gate` | `(settings) -> 组件实例` |
+| `detector` / `vlm` / `pose` / `face` / `notifier` / `face_gate` / `notify_policy` | `(settings) -> 组件实例` |
 | `stream` / `tracker` | `(settings, camera) -> 实例`（`camera` 为 `camwatch.models.Camera`） |
 | `clip_encoder` | `(settings, path, width, height, fps) -> 实例` |
 
@@ -131,13 +132,14 @@ debug = cfg.get_bool("debug", False)
 - **FaceRecognizer / FaceLibrary**：`recognize` 签名为 `(frame, boxes=None, *, threshold=None, reference_top_k=0, min_face_px=None)`；参数含义与内置 `InsightFaceRecognizer` 一致，管道会以完整关键字参数调用。**家人库管理是可选能力**：`FaceLibrary` 协议包含 `list_people()`、`add_person(name, image, save=True)`、`reload_gallery()`、`rename_person(old, new)`、`delete_person(name)` 五个方法（`supports_face_library(face)` 判定）。只实现 `FaceRecognizer` 时，`/api/faces` 返回 `library_capable: false`，写接口（录入/改名/删除/重建索引）返回 **501** 并提示缺少 `FaceLibrary`；实现了全部五个方法则管理页面与内置实现等价。
 - **StreamSource / Tracker / ClipEncoder**（1.2 结构扩展点）：`StreamSource.read(*, latest=True)` 返回 BGR 帧或 `None`，`health()` 返回含 `reconnects` / `last_frame_age_s` 等键的字典（宿主同步到 `/api/status`），`close()` 释放连接；`Tracker.track(frame, *, persist=True)` 返回带 `track_id` 的 `Detection` 列表，显式配置的 tracker 优先于 detector 自带的 `track()`；`ClipEncoder` 由 `RecordingManager` 逐片段调用 `write(frame)` / `close()`，使用第三方编码器时不检查系统 ffmpeg。三者契约不兼容或构造失败时分别退回内置 `video` / `yolo` / `ffmpeg` 并告警。
 - **FaceGatePolicy**：`decide(ctx)` 为纯计算，不写 `RuleRuntime`、不打日志，返回 `FaceGateDecision(decision, passed, reason, note, log)`；决策值与历史证据 JSON 兼容（`stranger` / `uncertain` / `known` / `skip`）。规则级阈值随 `FaceGateContext` 传入，策略对象保持无状态。
+- **NotifyPolicy**（1.3 通知策略扩展点）：与 `notifier`（往哪儿发）正交，负责「发不发」——静默时段、去重聚合、严重级别穿透等裁决。`decide(incident, policy)` 返回 `NotifyDecision(deliver, quiet, suppressed, dedup_skipped, group_count, reason)`：`deliver=False` 时不调用内层 `Notifier`，`evidence()` 写回 `incident.evidence.notify_decision`（带 `reason` 时并入）；`bind(publish)` 由宿主注入延迟投递回调（如摘要），`flush_due(now_mono)` 结算到期投递并返回条数，`describe(camera_id, policy)` 返回至少含 `quiet_now` / `suppressed_today` / `dedup_window_s` 的运行态（其余键并入 `/api/status` 的 `notify` 字段），`close()` 释放定时器。宿主已处理「摄像头未配置策略 / `enabled=False`」直接透传（不调用 `decide`、不写决策）；策略抛异常时降级为直接透传。默认 `default` 实现等价于拆分前的静默/去重/摘要逻辑（等价表见 `tests/test_notify_policy_equivalence.py`）。
 
 ## 4. 生命周期与降级
 
-- 组件可选实现 `close() -> None`：应用关闭时 `AppState.shutdown()` 会对 `detector` / `vlm` / `pose` / `face` / `face_gate` / `notifier`（经 `PolicyNotifier` 转调）统一调用，异常只记日志、不阻断其它资源释放。建议释放模型、网络连接与后台线程。
-- 工厂抛异常时会记入 `component_errors` 并可经 `/api/health` 查看；关键组件（`detector` / `vlm` / `notifier` / `face_gate`）退回内置默认，可选初筛（`pose` / `face`）置 `None` 并退回纯 VLM 判断。
-- 演示模式（`CAMWATCH_STUB=1`）固定使用 Stub 视觉组件，`*_impl` 仅对 `notifier` 与 `face_gate` 生效。
-- `/api/health` 的 `components` 字段暴露 `contract_version`、`impls`（九类实际生效实现名，未装配/关闭为 `null`，装配失败回退时显示默认实现名）、`contracts`（每类实际生效实现声明的契约版本，当前宿主为 `"1.2"`，另有 `"1.0"`/`"1.1"`/`"undeclared"`/`null`）、`available`（每类可用实现列表）、`capabilities`（组件可选能力，目前为 `{"face_library": bool}`）与 `errors`；顶层 `plugins` 字段暴露已挂载的插件路由清单与加载失败原因（`routes` / `errors`）。
+- 组件可选实现 `close() -> None`：应用关闭时 `AppState.shutdown()` 会对 `detector` / `vlm` / `pose` / `face` / `face_gate` / `notifier`（经 `PolicyNotifier` 转调）统一调用，`notify_policy` 策略由 `PolicyNotifier.close()` 转调，异常只记日志、不阻断其它资源释放。建议释放模型、网络连接与后台线程。
+- 工厂抛异常时会记入 `component_errors` 并可经 `/api/health` 查看；关键组件（`detector` / `vlm` / `notifier` / `face_gate` / `notify_policy`）退回内置默认，可选初筛（`pose` / `face`）置 `None` 并退回纯 VLM 判断。
+- 演示模式（`CAMWATCH_STUB=1`）固定使用 Stub 视觉组件，`*_impl` 仅对 `notifier`、`face_gate` 与 `notify_policy` 生效。
+- `/api/health` 的 `components` 字段暴露 `contract_version`、`impls`（十类实际生效实现名，未装配/关闭为 `null`，装配失败回退时显示默认实现名）、`contracts`（每类实际生效实现声明的契约版本，当前宿主为 `"1.3"`，另有 `"1.0"`/`"1.1"`/`"1.2"`/`"undeclared"`/`null`）、`available`（每类可用实现列表）、`capabilities`（组件可选能力，目前为 `{"face_library": bool}`）与 `errors`；顶层 `plugins` 字段暴露已挂载的插件路由清单与加载失败原因（`routes` / `errors`）。
 
 ## 5. 插件 REST 路由与前端面板
 

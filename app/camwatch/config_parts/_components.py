@@ -16,6 +16,10 @@ class ComponentSettings(BaseModel):
     face_impl: str = Field(default_factory=lambda: _env_str("CAMWATCH_FACE_IMPL", ""))
     notifier_impl: str = Field(default_factory=lambda: _env_str("CAMWATCH_NOTIFIER_IMPL", ""))
     face_gate_impl: str = Field(default_factory=lambda: _env_str("CAMWATCH_FACE_GATE_IMPL", ""))
+    # 1.3 通知策略：发不发的裁决（留空走内置 default 策略：静默/去重/摘要）
+    notify_policy_impl: str = Field(
+        default_factory=lambda: _env_str("CAMWATCH_NOTIFY_POLICY_IMPL", "")
+    )
     # 1.2 结构组件：留空走内置默认（video / yolo / ffmpeg）
     stream_impl: str = Field(default_factory=lambda: _env_str("CAMWATCH_STREAM_IMPL", ""))
     tracker_impl: str = Field(default_factory=lambda: _env_str("CAMWATCH_TRACKER_IMPL", ""))

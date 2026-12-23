@@ -7,6 +7,9 @@
     qos>0 时 paho 内部有 in-flight 队列，线程安全，可被多个 worker 线程并发调用。
   - 主题： <prefix>/<camera_id>/<incident_type>；payload 是结构化 JSON，
     供 Home Assistant / Node-RED / 自建订阅者消费。
+  - 发不发的裁决（静默/去重/摘要）由可插拔的 ``NotifyPolicy`` 承担
+    （默认实现 ``DefaultNotifyPolicy``，契约见 ``camwatch.plugins.NotifyPolicy``），
+    ``PolicyNotifier`` 只做「解析策略配置 → 调用裁决 → 放行/写决策」。
 """
 
 from __future__ import annotations
@@ -14,12 +17,16 @@ from __future__ import annotations
 import json
 import logging
 import threading
-import time
-from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
-from .models import Incident, NotificationPolicy
-from .timeutil import get_timezone_name, now_iso, now_local
+from .models import Incident
+from .notify_policy import DefaultNotifyPolicy, NotifyDecision, NotifyPolicy
+from .timeutil import get_timezone_name, now_local
+
+__all__ = [
+    "Notifier", "NoopNotifier", "MqttNotifier", "PolicyNotifier", "build_notifier",
+    "DefaultNotifyPolicy", "NotifyDecision", "NotifyPolicy",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -160,41 +167,20 @@ class MqttNotifier:
                 pass
 
 
-@dataclass
-class _DedupWindow:
-    """单个去重/聚合窗口的内存态记录。"""
-
-    started: float
-    count: int
-    camera_id: str
-    space_id: str
-    rule_id: str
-    incident_type: str
-    severity: str
-    title: str
-    first_incident_id: str
-    last_incident_id: str
-    first_ts: str
-    last_ts: str
-    window_s: float
-    summary_notify: bool
-
 
 class PolicyNotifier:
-    """通知策略外挂层：包裹真实 Notifier，在 publish 前施加静默/去重策略。
+    """通知策略外挂层：包裹真实 Notifier，把裁决交给可插拔的 NotifyPolicy 执行。
 
     设计要点：
-      - 实现同一 Notifier 协议，deps.py 里装配为 on_incident = PolicyNotifier(...).publish；
-        策略为空（未启用）时完全透传，行为与改造前一致。
-      - 决策（quiet/suppressed/dedup_skipped/group_count）写回 incident.evidence.notify_decision，
-        供评估与排障读取——这是判断"通知是否被策略吞掉"的唯一依据。
-      - 静默期不补发（已确认取舍）：窗口内事件照常落库、只记 suppressed 计数，
-        时段结束不发历史消息。
-      - 去重窗口按 (camera, scope, type) 计数；窗口内首条放行、后续累计。
-        内存态，进程重启即清零（通知是即时语义，无需跨进程持久化）。
-      - summary_notify=True 时，去重窗口结束补发一条"同类 N 条"摘要（count<=1 不补，
-        避免与首条通知重复）；后台 timer 到点触发，也可由 flush_due() 主动/测试触发。
-      - critical 事件可在静默时段穿透（allow_critical，按窗口配置）。
+      - 实现同一 Notifier 协议，装配为 on_incident = PolicyNotifier(...).publish；
+        策略为空（未启用/未配置）时完全透传，不写决策，行为与改造前一致。
+      - 裁决逻辑默认由 ``DefaultNotifyPolicy`` 承担（静默/去重/摘要/穿透）；
+        第三方可通过 ``CAMWATCH_NOTIFY_POLICY_IMPL`` 替换（契约见
+        ``camwatch.plugins.NotifyPolicy``）。
+      - 决策（quiet/suppressed/dedup_skipped/group_count[/reason]）写回
+        ``incident.evidence.notify_decision`` 并可选持久化到 DB，供评估与排障读取
+        ——这是判断"通知是否被策略吞掉"的唯一依据。
+      - 策略执行异常时降级为直接透传，避免通知策略故障影响落库主链路。
     """
 
     def __init__(
@@ -207,56 +193,24 @@ class PolicyNotifier:
         quiet_passthrough_severities: tuple[str, ...] = ("critical",),
         now_fn: Any = None,
         mono_fn: Any = None,
+        engine: Any = None,
     ) -> None:
         self._inner = inner
         self._get_policy = get_policy          # callable(camera_id) -> NotificationPolicy | None
         self._db = db                          # 用于回写决策，可为 None（测试可省）
         self._default_policy = default_policy  # 摄像头未配置时沿用；None = 透传老行为
-        self._passthrough = frozenset(quiet_passthrough_severities)
-        self._now_fn = now_fn or now_local     # 可注入，便于测试静默窗口
-        self._mono_fn = mono_fn or time.monotonic  # 可注入，便于测试去重窗口
-        # 注入自定义单调时钟时不允许后台线程真实等待（时钟可能永不走），由 flush_due 驱动；
-        # 生产路径（默认 time.monotonic）才启动 timer 按时收尾摘要。
-        self._auto_timer = mono_fn is None
-        self._lock = threading.Lock()
-        # key -> _DedupWindow；window 用单调时钟，避免系统时钟跳变。
-        self._dedup: dict[tuple[str, str, str], _DedupWindow] = {}
-        # key -> 聚合摘要 timer（仅在 summary_notify=True 且窗口开启时存在）
-        self._timers: dict[tuple[str, str, str], threading.Timer] = {}
-        # 摄像头静默状态统计：camera_id -> (本地日期 YYYY-MM-DD, 当日抑制条数)，
-        # 供 /api/status 展示。按天自动清零——旧版是进程累计值却叫"今日"，跨天会严重误导。
-        self._suppressed_today: dict[str, tuple[str, int]] = {}
-
-    # ---- 静默时段判定 ----
-    @staticmethod
-    def _window_hits(window: Any, now: Any) -> bool:
-        """判断当前时刻是否落在某个静默窗口内（支持跨天、星期过滤）。
-
-        days 语义是"窗口从哪一天开始"：跨天窗口（如周一 22:00–07:00）的
-        次日 00:00–07:00 仍属于周一起始的窗口，因此凌晨段应检查昨天是否在
-        days 内，而不是只检查 today.weekday()（旧实现在这里会失效）。
-        """
-        days = set(getattr(window, "days", None) or [])
-        try:
-            sh, sm = (int(x) for x in window.start.split(":"))
-            eh, em = (int(x) for x in window.end.split(":"))
-        except (ValueError, AttributeError):
-            return False
-        start_min, end_min = sh * 60 + sm, eh * 60 + em
-        now_min = now.hour * 60 + now.minute
-        if start_min == end_min:
-            return False  # 零长度窗口视为无效
-        today = now.weekday()
-        if start_min < end_min:
-            if not (start_min <= now_min < end_min):
-                return False
-            return not days or today in days
-        # 跨天窗口：起点日 [start, 24:00) + 次日 [00:00, end)
-        if now_min >= start_min:
-            return not days or today in days
-        if now_min < end_min:
-            return not days or ((today - 1) % 7) in days
-        return False
+        self._now_fn = now_fn or now_local
+        if engine is None:
+            engine = DefaultNotifyPolicy(
+                quiet_passthrough_severities=quiet_passthrough_severities,
+                now_fn=now_fn,
+                mono_fn=mono_fn,
+            )
+        self._engine = engine
+        # 宿主把延迟投递通道（摘要等）交给策略；策略可选用。
+        bind = getattr(engine, "bind", None)
+        if callable(bind):
+            bind(self._publish_summary)
 
     def _resolve_policy(self, camera_id: str) -> Any:
         """摄像头级策略优先，未配置回落到全局默认；两者都没有返回 None（透传）。"""
@@ -272,118 +226,44 @@ class PolicyNotifier:
         if policy is None:
             return {"configured": False, "enabled": False, "quiet_now": False,
                     "suppressed_today": 0, "dedup_window_s": 0.0}
-        quiet_now, _ = self._in_quiet(policy, self._now_fn())
+        detail: dict[str, Any] = {}
+        describe = getattr(self._engine, "describe", None)
+        if callable(describe):
+            try:
+                detail = dict(describe(camera_id, policy) or {})
+            except Exception as exc:  # noqa: BLE001 - 运行态展示失败不影响主链路
+                logger.warning("通知策略运行态读取失败: %s", exc)
         return {
             "configured": configured,
             "enabled": bool(getattr(policy, "enabled", True)),
-            "quiet_now": bool(quiet_now),
-            "suppressed_today": self.suppressed_count(camera_id),
-            "dedup_window_s": float(getattr(policy, "dedup_window_s", 0) or 0),
+            "quiet_now": bool(detail.get("quiet_now", False)),
+            "suppressed_today": int(
+                detail.get("suppressed_today", self.suppressed_count(camera_id))
+            ),
+            "dedup_window_s": float(
+                detail.get("dedup_window_s", getattr(policy, "dedup_window_s", 0) or 0)
+            ),
+            **{k: v for k, v in detail.items()
+               if k not in {"quiet_now", "suppressed_today", "dedup_window_s"}},
         }
-
-    def _in_quiet(self, policy: NotificationPolicy, now: Any) -> tuple[bool, bool]:
-        """返回 (是否静默, 命中的窗口里是否任一个允许 critical 穿透)。
-
-        必须遍历完所有命中窗口再返回：多个窗口重叠时，若第一个命中窗口不允许
-        穿透就提前 return，会吞掉另一个窗口的 allow_critical=True，导致摔倒/漏水
-        这类 critical 告警在静默时段被静默丢弃——最不能发生的静默失效。
-        """
-        allow_critical = False
-        in_quiet = False
-        for w in policy.quiet_windows:
-            if not self._window_hits(w, now):
-                continue
-            in_quiet = True
-            if bool(getattr(w, "allow_critical", True)):
-                allow_critical = True
-        return in_quiet, allow_critical
-
-    # ---- 去重判定 ----
-    def _dedup_key(self, incident: Incident, policy: NotificationPolicy) -> tuple[str, str, str] | None:
-        window_s = float(getattr(policy, "dedup_window_s", 0) or 0)
-        if window_s <= 0:
-            return None
-        scope = getattr(policy, "dedup_scope", "rule") or "rule"
-        if scope == "rule":
-            mid = incident.rule_id or ""
-        elif scope == "camera":
-            mid = ""
-        else:  # type
-            mid = incident.incident_type or ""
-        return (incident.camera_id or "", scope, mid)
 
     def publish(self, incident: Incident) -> bool:
         """施加策略后决定是否调用内层 notifier；任何异常都吞掉，绝不影响落库。"""
-        decision: dict[str, Any] = {
-            "quiet": False, "suppressed": False,
-            "dedup_skipped": False, "group_count": 0,
-        }
         try:
             policy = self._resolve_policy(incident.camera_id)
             if policy is None or not getattr(policy, "enabled", True):
                 # 无策略 = 老行为：直接透传，不写决策（保持旧事件视图干净）。
                 return bool(self._inner.publish(incident))
 
-            # 1) 静默时段
-            now = self._now_fn()
-            in_quiet, allow_critical = self._in_quiet(policy, now)
-            decision["quiet"] = in_quiet
-            severity = (incident.severity or "").lower()
-            critical_passthrough = severity in self._passthrough
-            if in_quiet and not (allow_critical and critical_passthrough):
-                decision["suppressed"] = True
-                self._bump_suppressed(incident.camera_id)
-                # 静默期不补发：只落库 + 计数，不发通知。
-                self._write_decision(incident, decision)
+            decision = self._engine.decide(incident, policy)
+            data = decision.evidence()
+            if not decision.deliver:
+                self._write_decision(incident, data)
                 return False
-
-            # 2) 去重/聚合
-            key = self._dedup_key(incident, policy)
-            window_s = float(getattr(policy, "dedup_window_s", 0) or 0)
-            if key is not None and window_s > 0:
-                mono = self._mono_fn()
-                # 先结算已到期窗口（summary_notify 时补发摘要），避免旧窗口占用 key。
-                self.flush_due(mono)
-                with self._lock:
-                    prev = self._dedup.get(key)
-                    if prev is None:
-                        entry = _DedupWindow(
-                            started=mono,
-                            count=1,
-                            camera_id=incident.camera_id or "",
-                            space_id=incident.space_id or "",
-                            rule_id=incident.rule_id or "",
-                            incident_type=incident.incident_type or "",
-                            severity=incident.severity or "info",
-                            title=incident.title or "",
-                            first_incident_id=incident.id,
-                            last_incident_id=incident.id,
-                            first_ts=incident.ts or "",
-                            last_ts=incident.ts or "",
-                            window_s=window_s,
-                            summary_notify=bool(getattr(policy, "summary_notify", False)),
-                        )
-                        self._dedup[key] = entry
-                        decision["group_count"] = 1
-                        arm = entry.summary_notify
-                        started = entry.started
-                    else:
-                        prev.count += 1
-                        prev.last_incident_id = incident.id
-                        prev.last_ts = incident.ts or prev.last_ts
-                        decision["dedup_skipped"] = True
-                        decision["group_count"] = prev.count
-                        arm = False
-                        started = 0.0
-                        self._write_decision(incident, decision)
-                if decision["dedup_skipped"]:
-                    return False
-                if arm:
-                    self._arm_timer(key, window_s, started)
 
             # 放行：调用内层通知器
             ok = bool(self._inner.publish(incident))
-            self._write_decision(incident, decision)
+            self._write_decision(incident, data)
             return ok
         except Exception as exc:  # noqa: BLE001
             logger.warning("通知策略执行失败，降级为透传: %s", exc)
@@ -392,95 +272,19 @@ class PolicyNotifier:
             except Exception:  # noqa: BLE001
                 return False
 
-    # ---- 去重窗口结束摘要（summary_notify） ----
-    def _arm_timer(
-        self, key: tuple[str, str, str], window_s: float, started: float,
-    ) -> None:
-        """为去重窗口安排一次到期 timer；同一 key 只保留最新窗口的 timer。"""
-        if window_s <= 0 or not self._auto_timer:
-            return
-        old = self._timers.pop(key, None)
-        if old is not None:
-            old.cancel()
-        timer = threading.Timer(window_s + 0.05, self._on_timer, args=(key, started))
-        timer.daemon = True
-        self._timers[key] = timer
-        timer.start()
-
-    def _on_timer(self, key: tuple[str, str, str], started: float) -> None:
-        try:
-            with self._lock:
-                entry = self._dedup.get(key)
-                if entry is None or entry.started != started:
-                    return
-                # timer 到点即窗口结束：强制结算（不依赖注入时钟是否前进）
-                self._timers.pop(key, None)
-                self._dedup.pop(key, None)
-                summary = self._summary_incident(entry)
-            if summary is not None:
-                self._publish_summary(summary)
-        except Exception as exc:  # noqa: BLE001 - 摘要失败不能影响主链路
-            logger.warning("通知摘要发送失败: %s", exc)
-
     def flush_due(self, now_mono: float | None = None) -> int:
-        """结算所有已到期的去重窗口；summary_notify=True 且累计>1 时补发摘要。
+        """结算所有已到期的延迟投递（默认策略下为摘要），返回投递条数。"""
+        flush = getattr(self._engine, "flush_due", None)
+        if not callable(flush):
+            return 0
+        return int(flush(now_mono))
 
-        返回实际提交给内层通知器的摘要条数。publish 每次会先调一次，timer 负责
-        在无后续事件时也能按时收尾；测试可注入 now_mono 精确触发。
-        """
-        now = self._mono_fn() if now_mono is None else float(now_mono)
-        summaries: list[Incident] = []
-        with self._lock:
-            for key, entry in list(self._dedup.items()):
-                if entry.window_s <= 0 or now - entry.started < entry.window_s:
-                    continue
-                self._dedup.pop(key, None)
-                timer = self._timers.pop(key, None)
-                if timer is not None:
-                    timer.cancel()
-                summary = self._summary_incident(entry)
-                if summary is not None:
-                    summaries.append(summary)
-        sent = 0
-        for summary in summaries:
-            if self._publish_summary(summary):
-                sent += 1
-        return sent
-
-    @staticmethod
-    def _summary_incident(entry: _DedupWindow) -> Incident | None:
-        """构造"同类 N 条"摘要事件；未开启摘要或窗口内只有首条时返回 None。"""
-        if not entry.summary_notify or entry.count <= 1:
-            return None
-        now = now_iso()
-        return Incident(
-            camera_id=entry.camera_id,
-            space_id=entry.space_id,
-            rule_id=entry.rule_id,
-            incident_type="notify_summary",
-            severity="info",
-            title=f"[聚合摘要] {entry.title or entry.incident_type} 同类事件 {entry.count} 条",
-            detail=(
-                f"去重窗口 {entry.window_s:g}s 内累计 {entry.count} 条同类事件已合并为一条摘要；"
-                f"首条 {entry.first_ts}，末条 {entry.last_ts}"
-            ),
-            ts=now,
-            event_ts=entry.first_ts,
-            created_ts=now,
-            evidence={
-                "notify_summary": {
-                    "count": entry.count,
-                    "window_s": entry.window_s,
-                    "camera_id": entry.camera_id,
-                    "rule_id": entry.rule_id,
-                    "incident_type": entry.incident_type,
-                    "first_incident_id": entry.first_incident_id,
-                    "last_incident_id": entry.last_incident_id,
-                    "first_ts": entry.first_ts,
-                    "last_ts": entry.last_ts,
-                }
-            },
-        )
+    def suppressed_count(self, camera_id: str) -> int:
+        """该路今日被静默抑制的条数（策略未提供统计时返回 0）。"""
+        count = getattr(self._engine, "suppressed_count", None)
+        if not callable(count):
+            return 0
+        return int(count(camera_id))
 
     def _publish_summary(self, summary: Incident) -> bool:
         try:
@@ -500,36 +304,13 @@ class PolicyNotifier:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("通知决策回写失败: %s", exc)
 
-    def _today_key(self) -> str:
-        """当前本地日期，作为"今日抑制"的清零边界（now_fn 可注入以便测试跨天）。"""
-        now = self._now_fn()
-        try:
-            return now.date().isoformat()
-        except AttributeError:  # 注入的 now_fn 返回不带 date() 的对象时降级
-            return str(now)[:10]
-
-    def _bump_suppressed(self, camera_id: str) -> None:
-        """记一条当日抑制；跨天则从 1 重新计。"""
-        day = self._today_key()
-        with self._lock:
-            cur = self._suppressed_today.get(camera_id)
-            self._suppressed_today[camera_id] = (
-                (day, 1) if cur is None or cur[0] != day else (day, cur[1] + 1)
-            )
-
-    def suppressed_count(self, camera_id: str) -> int:
-        day = self._today_key()
-        with self._lock:
-            cur = self._suppressed_today.get(camera_id)
-            return cur[1] if cur is not None and cur[0] == day else 0
-
     def close(self) -> None:
-        with self._lock:
-            timers = list(self._timers.values())
-            self._timers.clear()
-            self._dedup.clear()
-        for timer in timers:
-            timer.cancel()
+        close = getattr(self._engine, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("通知策略关闭失败: %s", exc)
         self._inner.close()
 
 
