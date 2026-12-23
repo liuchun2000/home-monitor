@@ -360,7 +360,7 @@ face_gate.acme = "acme_camwatch:build_face_gate"
 
 ## 5. 管理界面使用
 
-界面左侧共 9 个页面（运行状态、综合监控看板、空间管理、摄像头、事件规则、事件记录、评估与漏报、家人库、宠物），本节重点说明配置与日常操作相关的页面；右上角显示运行模式标签（"真实模式" / "演示模式 (stub)"）与"刷新"按钮。运行状态每 2 秒自动刷新，事件记录每 5 秒自动刷新。
+界面左侧共 10 个页面（运行状态、综合监控看板、空间管理、摄像头、宠物、区域、事件规则、事件记录、评估与漏报、家人库），本节重点说明配置与日常操作相关的页面；右上角显示运行模式标签（"真实模式" / "演示模式 (stub)"）与"刷新"按钮。运行状态每 2 秒自动刷新，事件记录每 5 秒自动刷新。
 
 ### 5.1 运行状态
 
@@ -384,7 +384,7 @@ face_gate.acme = "acme_camwatch:build_face_gate"
 
 ### 5.2 空间管理
 
-按家庭物理区域划分，摄像头绑定到空间。新增时填"名称"（如客厅大门、楼梯、走廊、卧室1、卧室2、卫生间）和可选"说明"。列表显示名称、说明、绑定的摄像头数、创建时间，可删除；空间下仍有关联摄像头或宠物档案时删除会返回 400，需先移除或改绑。
+按家庭物理区域划分，摄像头绑定到空间。新增时填"名称"（如客厅大门、楼梯、走廊、卧室1、卧室2、卫生间）和可选"说明"。列表显示名称、说明、绑定的摄像头数、创建时间，可删除；空间下仍有关联摄像头、宠物档案或区域时删除会返回 400，需先移除或改绑。
 
 ### 5.3 摄像头
 
@@ -427,6 +427,16 @@ face_gate.acme = "acme_camwatch:build_face_gate"
 - **表格列**：名称、空间、物种、状态标签、最后见到（摄像头 + 时间 + 已过时长）、生效阈值、`reid_key`、说明、操作（"重置状态"清空该宠物状态但保留事件；"删除"同时清理状态与事件）。
 - **事件记录**：下方列出最近 `pet_lost` / `pet_returned` 事件（时间、宠物、空间、摄像头、最后见到）。第三方插件也可订阅 `pet_lost.<name>` / `pet_returned.<name>`（见插件开发指南）。
 - 存储后端未实现可选 `PetRepository` 能力时，页面与接口返回 503、`/api/health` 的 `pets.available=false`；内置 SQLite 已实现。`CAMWATCH_PET_MONITOR_ENABLED=0` 时不自动订阅事件/不起后台评估线程，但页面手动评估仍可用。
+
+### 5.8 区域
+
+给窗户/漏水这类固定机位规则圈定空间级 ROI（`WatchZone`），并按「摄像头 + 规则」绑定（`ZoneBinding`）：
+
+- **新增区域**：填名称、所属空间、类型（`window` 窗户 / `water_leak` 漏水/地面 / `region` 通用）、说明与归一化多边形坐标（`x,y; x,y; …`，0~1 按画面宽高比例，至少 3 点且面积不为 0）。同一空间内区域名称不可重复。
+- **区域列表**：显示名称、空间、类型、点数、启用状态与说明，可删除（删除会级联清理绑定与状态）。
+- **区域绑定**：选区域、摄像头与规则（须同一空间；一条规则在一路摄像头上最多绑定一个区域）。绑定后该摄像头运行该 schedule 规则时，先按区域外接矩形（外扩比例 `CAMWATCH_ZONE_ROI_PAD`，默认 0.1）裁剪帧，再做「画面无变化门控」并送 VLM；证据 `evidence.gates.zone` 记录区域与裁剪框。关闭 `CAMWATCH_ZONE_ROI_ENABLED=0` 退回全幅（绑定保留不生效）。改绑/停用/删除区域会在下次巡检热生效并重置该规则状态基线。
+- **规则状态**：schedule 规则每次判定把 `last_verdict` 持久化到 `zone_states`（`CAMWATCH_RULE_STATE_PERSIST=1` 默认开），worker 重建或进程重启后延续翻转基线：已开窗不会重复告警、关窗/恢复不会漏报。表格显示摄像头、规则、区域、最近判定与时间；点「清除状态」会同时清库与运行中 worker 的内存状态（下一次判定视为首次，已开窗会重新告警一次）。
+- 存储后端未实现可选 `ZoneRepository` 能力时，区域接口返回 503、`/api/health` 的 `zones.available=false`，worker 退回全幅与内存状态；内置 SQLite 已实现（schema v5）。
 
 ---
 
@@ -806,6 +816,9 @@ curl -s localhost:8080/api/faces | python3 -m json.tool
 | `CAMWATCH_PET_LOST_AFTER_S` | `1800` | 宠物丢失默认阈值（秒，0~604800）；宠物档案 `lost_after_s` 可单独覆盖 |
 | `CAMWATCH_PET_EVAL_INTERVAL_S` | `30` | 宠物状态机后台评估周期（秒，0.05~3600） |
 | `CAMWATCH_PET_REID_IMPL` | 空 | 宠物个体 re-ID 解析器入口名（`camwatch.pet_reid` entry_points，如 `acme`，受插件白名单约束）；留空=内置物种级 `SpeciesOnlyResolver` |
+| `CAMWATCH_ZONE_ROI_ENABLED` | `1` | 空间级区域 ROI 裁剪开关（M5）：开启且规则绑定启用区域时按外接矩形裁剪送 VLM/做无变化门控；`0` 退回全幅 |
+| `CAMWATCH_ZONE_ROI_PAD` | `0.1` | 区域外接矩形外扩比例（相对区域宽高，0~1） |
+| `CAMWATCH_RULE_STATE_PERSIST` | `1` | schedule 规则最近判定（`last_verdict`）持久化到 `zone_states`，跨重建/重启延续；`0` 仅内存 |
 
 回滚 P1 增强无需改代码：
 
@@ -832,7 +845,7 @@ CAMWATCH_VLM_KEEPALIVE_INTERVAL=0  # P5：VLM 期间不再续帧
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/` | 单页管理界面 |
-| GET | `/api/health` | 运行模式 / 健康与组件状态（`components` 含 `contract_version`、实际生效 `impls`、`contracts`、`available`、`capabilities`、`errors`；`plugins` 含第三方路由 `routes`/`errors` 与事件订阅 `event_subscribers`/`event_errors`；`pets` 含 `available`/`enabled`/`resolver`/`observations`/`emitted`/`resolver_errors`/`last_error`）/ 预览与存储录制状态 / VLM 队列 / 版本 |
+| GET | `/api/health` | 运行模式 / 健康与组件状态（`components` 含 `contract_version`、实际生效 `impls`、`contracts`、`available`、`capabilities`、`errors`；`plugins` 含第三方路由 `routes`/`errors` 与事件订阅 `event_subscribers`/`event_errors`；`pets` 含 `available`/`enabled`/`resolver`/`observations`/`emitted`/`resolver_errors`/`last_error`；`zones` 含 `available`/`zones`/`bindings`/`states`/`error`/`roi_enabled`/`rule_state_persist`）/ 预览与存储录制状态 / VLM 队列 / 版本 |
 | GET | `/api/health/alerts` | 健康告警（摄像头离线/画面卡死/VLM 不可达/磁盘水位） |
 | GET | `/api/plugins` | 已挂载的第三方插件路由与前端面板清单（`camwatch.routes` entry_points，挂载前缀 `/api/plugins/<name>`） |
 | GET | `/api/status` | 各摄像头运行状态（含 per-rule、VLM 队列、通知策略态） |
@@ -884,6 +897,12 @@ CAMWATCH_VLM_KEEPALIVE_INTERVAL=0  # P5：VLM 期间不再续帧
 | GET | `/api/pets/events` | 宠物状态事件（`pet_lost`/`pet_returned`，支持 `pet_id`/`space_id`/`limit` 1~500，默认 100） |
 | POST | `/api/pets/observe` | 手动/外部观测（`space_id` 或 `camera_id` 至少一个，二者同时给出须一致；返回触发的事件列表） |
 | POST | `/api/pets/evaluate` | 立即结算所有宠物超时（返回触发的事件列表与评估时间） |
+| GET / POST | `/api/zones` | 区域列表（可选 `?space_id=`）/ 新建（空间须存在、同空间名称唯一） |
+| PUT / DELETE | `/api/zones/{zone_id}` | 局部更新（已绑定时不可改所属空间）/ 删除（级联清理绑定与状态） |
+| GET / POST | `/api/zone-bindings` | 区域绑定列表（可选 `zone_id`/`camera_id`/`rule_id`）/ 新建（区域、摄像头、规则须存在且同空间，一路一规则仅一个） |
+| PUT / DELETE | `/api/zone-bindings/{binding_id}` | 局部更新（改绑清理旧状态）/ 删除（清理对应规则状态） |
+| GET | `/api/zone-states` | schedule 规则持久化状态列表（可选 `?camera_id=`） |
+| DELETE | `/api/zone-states/{camera_id}/{rule_id}` | 清除规则持久化状态并同步清空运行中 worker 的内存 `last_verdict` |
 
 `PUT` 为局部更新：只覆盖请求中出现的字段，`id`、`created_at` 不可修改。
 
@@ -898,12 +917,12 @@ cd app
 .venv/bin/python -m pytest -q
 .venv/bin/python -m ruff check .
 .venv/bin/python -m mypy camwatch
-.venv/bin/python -m pytest -q --cov --cov-report=term-missing   # 覆盖率基线 90.4%，CI 门禁 --cov-fail-under=89
-# 当前基线（2026-12-24）：556 collected, 555 passed, 1 skipped（需要真实 MQTT broker 的 --live 用例；examples 示例插件已真装；本机无 node 时前端语法用例会额外跳过）
+.venv/bin/python -m pytest -q --cov --cov-report=term-missing   # 覆盖率基线 90.5%，CI 门禁 --cov-fail-under=89
+# 当前基线（2026-12-24）：565 collected, 564 passed, 1 skipped（需要真实 MQTT broker 的 --live 用例；examples 示例插件已真装；本机无 node 时前端语法用例会额外跳过）
 # 或指定文件：
 .venv/bin/python -m pytest -q tests/test_pipeline.py tests/test_pose_face.py \
   tests/test_prefetch_roi.py tests/test_recording.py tests/test_notify_policy.py \
-  tests/test_search_eval.py tests/test_api.py tests/test_p0_p1_fixes.py tests/test_pets.py
+  tests/test_search_eval.py tests/test_api.py tests/test_p0_p1_fixes.py tests/test_pets.py tests/test_zones.py
 ```
 
 **链路验证顺序**（真实模式）：

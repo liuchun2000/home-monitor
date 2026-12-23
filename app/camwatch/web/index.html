@@ -19,6 +19,7 @@
       <button data-view="spaces">空间管理</button>
       <button data-view="cameras">摄像头</button>
       <button data-view="pets">宠物</button>
+      <button data-view="zones">区域</button>
       <button data-view="rules">事件规则</button>
       <button data-view="incidents">事件记录</button>
       <button data-view="evaluation">评估与漏报</button>
@@ -139,6 +140,41 @@
       <div class="card">
         <h3>状态事件记录 <span class="muted" style="font-weight:400">（pet_lost / pet_returned，最近 100 条）</span></h3>
         <div id="petEventBody" class="empty">加载中…</div>
+      </div>
+    </section>
+
+    <section id="view-zones" hidden>
+      <div class="card">
+        <h3>新增区域 <span class="muted" style="font-weight:400">（空间级 ROI：归一化多边形坐标 0~1，按画面宽高比例填写）</span></h3>
+        <div class="row">
+          <div class="field"><label>名称</label><input id="zoneName" placeholder="如：客厅窗户 / 卫生间地面" maxlength="64" /></div>
+          <div class="field"><label>所属空间</label><select id="zoneSpace"></select></div>
+          <div class="field"><label>类型</label><select id="zoneKind"><option value="window">窗户</option><option value="water_leak">漏水/地面</option><option value="region">通用区域</option></select></div>
+          <div class="field"><label>说明（可留空）</label><input id="zoneDesc" placeholder="如：左侧推拉窗" maxlength="200" /></div>
+        </div>
+        <div class="row" style="align-items:flex-end">
+          <div class="field" style="flex:1;min-width:260px"><label>多边形坐标（x,y; x,y; … 至少 3 点）</label><textarea id="zonePoints" rows="2" placeholder="0.10,0.15; 0.55,0.15; 0.55,0.80; 0.10,0.80"></textarea></div>
+          <button class="btn primary" id="btnCreateZone" onclick="createZone()">新增区域</button>
+        </div>
+      </div>
+      <div class="card">
+        <h3>区域列表 <span class="muted" style="font-weight:400">（保存即生效；对应规则在下次巡检按区域裁剪）</span></h3>
+        <div id="zoneBody" class="empty">加载中…</div>
+      </div>
+      <div class="card">
+        <h3>区域绑定 <span class="muted" style="font-weight:400">（按「区域 + 摄像头 + 规则」绑定；一条规则一路最多一个区域，须同空间）</span></h3>
+        <div class="row" style="margin-bottom:10px">
+          <div class="field"><label>区域</label><select id="bindingZone"></select></div>
+          <div class="field"><label>摄像头</label><select id="bindingCamera"></select></div>
+          <div class="field"><label>规则</label><select id="bindingRule"></select></div>
+          <button class="btn primary" id="btnCreateBinding" onclick="createZoneBinding()">绑定</button>
+        </div>
+        <div class="hint muted" style="margin-bottom:10px">绑定后该摄像头运行该 schedule 规则（窗户未关/漏水）时：先裁剪到区域外接矩形（含外扩 <code>CAMWATCH_ZONE_ROI_PAD</code>）再做无变化门控与送 VLM；关闭 <code>CAMWATCH_ZONE_ROI_ENABLED=0</code> 回退全幅。</div>
+        <div id="bindingBody" class="empty">加载中…</div>
+      </div>
+      <div class="card">
+        <h3>规则状态 <span class="muted" style="font-weight:400">（schedule 规则最近判定持久化，重启/重建后延续翻转基线；可单独清除）</span></h3>
+        <div id="zoneStateBody" class="empty">加载中…</div>
       </div>
     </section>
 

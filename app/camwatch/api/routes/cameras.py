@@ -141,6 +141,10 @@ def delete_camera(camera_id: str, st: StateDep) -> dict[str, bool]:
     st.db.delete_camera(camera_id)
     # 清掉该路遗留的冷却记录，避免重建同 id 摄像头/重启进程后恢复出幽灵冷却。
     st.db.delete_camera_cooldowns(camera_id)
+    # M5：清掉该路的区域绑定与持久化规则状态（无 ZoneRepository 能力时自动跳过）。
+    from ...zones import cleanup_camera_zones
+
+    cleanup_camera_zones(st.db, camera_id)
     _cleanup_evidence_files(removed, st.settings.clips_dir)
     # 目录里可能还有未绑定事件的临时片段 capture_*.mp4 与残留证据图，整目录清理。
     _remove_camera_tree(st.settings.clips_dir, camera_id)

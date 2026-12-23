@@ -26,6 +26,7 @@ from ..storage import Storage
 from ..vision.detector import Detector
 from ..vision.identity import IdentityTracker
 from ..vision.vlm import VlmAnalyzer
+from ..zones import load_camera_zones, restore_rule_verdicts
 from .ring import FrameItem, FrameRing
 
 logger = logging.getLogger(__name__)
@@ -104,6 +105,12 @@ class CameraWorker(StreamMixin, ScheduleMixin, GateMixin, VlmMixin, EvidenceMixi
     def _init_buffers(self, rules: list[EventRule], settings: Settings) -> None:
         """初始化规则运行时、帧缓冲与预取配置。"""
         self.runtimes: dict[str, RuleRuntime] = {r.id: RuleRuntime(r) for r in rules}
+        # M5：按摄像头+规则加载空间级区域（启用绑定+启用区域），并恢复 schedule 规则状态。
+        self.rule_zones: dict[str, Any] = load_camera_zones(self.db, self.camera.id, [r.id for r in rules])
+        for rid, rt in self.runtimes.items():
+            zone = self.rule_zones.get(rid)
+            rt.zone_id_applied = zone.id if zone is not None else ""
+        restore_rule_verdicts(self.db, settings, self.camera.id, self.runtimes)
         # C1：仅当存在 motion 模式规则且全局开关开启时才算帧差，零多余开销。
         motion_rules = [r for r in rules if r.trigger_mode == TriggerMode.MOTION]
         self.motion_rules = motion_rules

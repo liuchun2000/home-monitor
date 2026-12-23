@@ -12,6 +12,7 @@ from .pets import PetsMixin
 from .rules import RulesMixin
 from .spaces import SpacesMixin
 from .users import SessionsMixin, UsersMixin
+from .zones import ZonesMixin
 
 
 class Database(
@@ -26,6 +27,7 @@ class Database(
     SessionsMixin,
     CooldownsMixin,
     PetsMixin,
+    ZonesMixin,
 ):
     """SQLite 持久层门面：接口与拆分前单文件 ``Database`` 完全一致。"""
 

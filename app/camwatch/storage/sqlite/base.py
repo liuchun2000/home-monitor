@@ -20,7 +20,8 @@ from ...timeutil import iso_to_epoch
 # SQLite schema 版本（PRAGMA user_version）：用于增量列/索引迁移，避免手工 ALTER。
 # v3：新增 users / sessions 表（登录鉴权）。
 # v4：新增 pets / pet_states / pet_events 表（M4 宠物丢失跨摄像头状态机，可选仓储能力）。
-SCHEMA_VERSION = 4
+# v5：新增 watch_zones / zone_bindings / zone_states 表（M5 空间级区域 ROI 与规则状态持久化）。
+SCHEMA_VERSION = 5
 
 
 def _dump(obj: Any) -> str:
@@ -73,6 +74,45 @@ CREATE INDEX IF NOT EXISTS idx_pet_events_pet
     ON pet_events(pet_id, ts_epoch DESC);
 CREATE INDEX IF NOT EXISTS idx_pet_events_space
     ON pet_events(space_id, ts_epoch DESC);
+"""
+
+
+# M5（schema v5）：空间级区域 ROI 与规则状态持久化新增表。
+_ZONES_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS watch_zones (
+    id TEXT PRIMARY KEY,
+    space_id TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'region',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    data TEXT NOT NULL,
+    updated_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_watch_zones_space
+    ON watch_zones(space_id);
+CREATE TABLE IF NOT EXISTS zone_bindings (
+    id TEXT PRIMARY KEY,
+    zone_id TEXT NOT NULL,
+    camera_id TEXT NOT NULL,
+    rule_id TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    data TEXT NOT NULL,
+    updated_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_zone_bindings_camera_rule
+    ON zone_bindings(camera_id, rule_id);
+CREATE INDEX IF NOT EXISTS idx_zone_bindings_zone
+    ON zone_bindings(zone_id);
+CREATE TABLE IF NOT EXISTS zone_states (
+    camera_id TEXT NOT NULL,
+    rule_id TEXT NOT NULL,
+    zone_id TEXT NOT NULL DEFAULT '',
+    last_verdict INTEGER,
+    data TEXT NOT NULL,
+    updated_at TEXT,
+    PRIMARY KEY (camera_id, rule_id)
+);
+CREATE INDEX IF NOT EXISTS idx_zone_states_camera
+    ON zone_states(camera_id);
 """
 
 
@@ -200,6 +240,7 @@ class DatabaseBase(SqliteStore):
                 """
             )
             self._conn.executescript(_PETS_SCHEMA_SQL)
+            self._conn.executescript(_ZONES_SCHEMA_SQL)
             self._migrate()
 
     def _migrate(self) -> None:
@@ -207,9 +248,10 @@ class DatabaseBase(SqliteStore):
 
         旧库所有事件塞在 data JSON 里，检索依赖 julianday(ts) 无法走索引；v2 把
         时间/空间/标注/复核状态等查询字段落到普通列 + 数值 epoch 索引，JSON 保留
-        完整载荷供模型反序列化。全新库同样走这里（版本 0 → 4，无行可回填）。
-        v3 users/sessions 与 v4 pets/pet_states/pet_events 均为新增表：由 _init_schema
-        的 CREATE TABLE IF NOT EXISTS 幂等建好，迁移只需刷新 user_version。
+        完整载荷供模型反序列化。全新库同样走这里（版本 0 → 5，无行可回填）。
+        v3 users/sessions、v4 pets/pet_states/pet_events 与 v5 watch_zones/zone_bindings/
+        zone_states 均为新增表：由 _init_schema 的 CREATE TABLE IF NOT EXISTS 幂等建好，
+        迁移只需刷新 user_version（版本 0 → 5）。
         """
         version = int(self._conn.execute("PRAGMA user_version").fetchone()[0] or 0)
         if version >= SCHEMA_VERSION:

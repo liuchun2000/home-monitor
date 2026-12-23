@@ -17,6 +17,7 @@ from ...rule_specs import (
     rule_schema_payload,
 )
 from ...timeutil import get_timezone_name
+from ...zones import zone_health
 from ..plugin_routes import snapshot as plugin_snapshot
 from ..state import AppState, StateDep
 from ._common import _merge  # noqa: F401 - 兼容旧 import（tests/test_per_camera_track.py）
@@ -113,6 +114,12 @@ def _health_payload(st: AppState) -> dict[str, Any]:
         "recording": st.recorder.stats() if st.recorder is not None else None,
         # M4：宠物丢失跨摄像头状态机（可用性/解析器/订阅与后台线程/事件计数）
         "pets": st.pets.stats() if st.pets is not None else {"available": False},
+        # M5：空间级区域 ROI 与规则状态持久化（可选仓储能力 + 开关 + 计数）
+        "zones": {
+            **zone_health(st.db),
+            "roi_enabled": bool(getattr(st.settings, "zone_roi_enabled", True)),
+            "rule_state_persist": bool(getattr(st.settings, "rule_state_persist", True)),
+        },
     }
 
 

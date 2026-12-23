@@ -28,6 +28,7 @@ from .config_parts._pipeline import PipelineSettings
 from .config_parts._service import ServiceSettings
 from .config_parts._vision import VisionSettings
 from .config_parts._vlm import VlmSettings
+from .config_parts._zones import ZonesSettings
 from .timeutil import configure_timezone
 
 if TYPE_CHECKING:
@@ -44,6 +45,7 @@ class Settings(
     ServiceSettings,
     ComponentSettings,
     PetsSettings,
+    ZonesSettings,
 ):
     """聚合全部配置域；字段定义见 config_parts/ 对应 mixin。"""
 

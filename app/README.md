@@ -14,7 +14,7 @@ OpenCV 拉流取帧 → YOLO 关联物检测 → 确定性初筛（姿态 / 人�
 - **确定性初筛**：摔倒先用 `yolov8n-pose` 姿态几何确认倒地并持续确认；陌生人先与家人库人脸比对（需可选安装 insightface/onnxruntime），避免"有人就调 VLM"。
 - **本地优先**：VLM 走 OpenAI 兼容接口（推荐本地 Ollama `qwen2.5vl:7b`）；可启用预触发小图、ROI 裁剪、跨帧身份跟踪（默认关）、C1 运动触发（默认开）、C2 候选先行（默认关）、C3 全局 VLM 队列（默认开）。
 - **事件闭环**：事件检索/分页/CSV 导出、人工标注与批量标注、证据图、事件片段录像（ffmpeg，默认开）、通知策略（静默时段/去重/摘要）与 MQTT 发布、评估与漏报汇总、系统健康告警接口。
-- **9 个管理页面**：运行状态、综合监控看板（最多 9 路）、空间管理、摄像头（含 ONVIF 发现与实时预览）、事件规则、事件记录、评估与漏报、家人库、宠物（跨摄像头丢失/回家状态机）。
+- **10 个管理页面**：运行状态、综合监控看板（最多 9 路）、空间管理、摄像头（含 ONVIF 发现与实时预览）、宠物（跨摄像头丢失/回家状态机）、区域（空间级 ROI 与规则状态持久化）、事件规则、事件记录、评估与漏报、家人库。
 
 ## 当前功能边界（速览）
 
@@ -26,7 +26,8 @@ OpenCV 拉流取帧 → YOLO 关联物检测 → 确定性初筛（姿态 / 人�
 | MQTT 通知、静默/去重/摘要 | 已实现（默认关，需 broker） |
 | 跨帧身份跟踪 | 已实现（默认关，可逐路覆盖） |
 | 宠物丢失跨摄像头状态机（按空间+物种，`pet_lost`/`pet_returned`） | 已实现（可选 `PetRepository` 仓储能力；个体 re-ID 为 `camwatch.pet_reid` 插件扩展点，内置物种级） |
-| 窗户/漏水专用 ROI 与传感器融合 | 部分实现（仅定时快照 + VLM + 静帧门控） |
+| 窗户/漏水空间级 ROI、规则状态持久化 | 已实现（区域多边形按摄像头+规则绑定裁剪、schedule 状态跨重启延续） |
+| 水浸传感器/MQTT 外部输入融合 | 未实现（schedule + VLM + 静帧门控仍为主链路） |
 | 7×24 连续录像、多用户/角色/HTTPS/CSRF、凭据加密、人脸活体 | 未内置 / 未实现（连续录像可另开 MediaMTX 录像） |
 
 完整状态表见 [docs/OVERVIEW_AND_DEPLOY.md §2](docs/OVERVIEW_AND_DEPLOY.md)。
@@ -119,7 +120,7 @@ app/
 └── camwatch/
     ├── config.py + config_parts/   配置聚合与分片
     ├── models.py / db.py / rule_specs.py   领域模型、db.py 兼容入口（re-export）、规则单一来源
-    ├── storage/               分域存储协议（protocols.py，含可选能力协议 PetRepository）+ SQLite 实现（sqlite/ 按域 mixin）
+    ├── storage/               分域存储协议（protocols.py，含可选能力协议 PetRepository / ZoneRepository）+ SQLite 实现（sqlite/ 按域 mixin）
     ├── streaming/ vision/ pipeline/        拉流、检测/姿态/人脸/ROI/VLM 队列/跟踪、采样管道
     │                                          （vision/vlm/ 与 vision/face/ 为按职责拆分的子包，旧导入路径 re-export 不变）
     ├── recording/             事件录像子包（manager.py 生命周期与清理 / encoder.py ffmpeg / handle.py 句柄与路径）
@@ -130,6 +131,7 @@ app/
     ├── reload.py / overrides.py                   组件热重载与按摄像头覆盖校验
     ├── events.py              进程内事件总线（D2，sync/queue、统计）与事件订阅扩展点（camwatch.events，1.4）
     ├── pets.py                宠物跨摄像头状态机（空间+物种、pet_lost/pet_returned、可选仓储降级）与 re-ID 扩展点（camwatch.pet_reid）
+    ├── zones.py               空间级区域 ROI（多边形裁剪/绑定刷新）与 schedule 规则状态持久化
     ├── api/                    FastAPI 入口（main.py）、状态（state.py）、装配（bootstrap.py）、路由（routes/）与插件路由
     ├── web/                    单页界面（index.html + static/modules/*.js + hls.min.js）
     └── cli.py                  启动器与 --check
@@ -144,9 +146,9 @@ cd app
 .venv/bin/python -m ruff check .
 .venv/bin/python -m mypy camwatch
 bash scripts/check_js.sh   # 前端 ES module 语法校验（需要 node；vendor 跳过）
-.venv/bin/python -m pytest -q --cov --cov-report=term-missing   # 覆盖率：当前基线 90.4%（线程时序小幅抖动），CI 门禁 --cov-fail-under=89
-# 当前基线（2026-12-24）：556 collected, 555 passed, 1 skipped（需要真实 MQTT broker 的 --live 用例；examples 示例插件已真装；本机无 node 时前端语法用例会额外跳过）
-# mypy 覆盖全部 113 个生产文件（pipeline/vision/streaming/api/routes 均纳入，仅排除 tests）
+.venv/bin/python -m pytest -q --cov --cov-report=term-missing   # 覆盖率：当前基线 90.5%（线程时序小幅抖动），CI 门禁 --cov-fail-under=89
+# 当前基线（2026-12-24）：565 collected, 564 passed, 1 skipped（需要真实 MQTT broker 的 --live 用例；examples 示例插件已真装；本机无 node 时前端语法用例会额外跳过）
+# mypy 覆盖全部 117 个生产文件（pipeline/vision/streaming/api/routes 均纳入，仅排除 tests）
 
 # 有本机 MQTT broker 时手动补跑 --live 回环（默认 127.0.0.1:60102，可用 CAMWATCH_MQTT_HOST/PORT 覆盖）
 .venv/bin/python tests/test_mqtt_notify.py --live

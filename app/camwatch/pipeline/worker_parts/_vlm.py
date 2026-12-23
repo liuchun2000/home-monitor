@@ -556,6 +556,17 @@ class VlmMixin(VlmFallbackMixin):
         return hit
 
 
+    def _persist_verdict(self, rt: RuleRuntime, verdict: bool) -> None:
+        """M5：schedule 判定落库，worker 重建/进程重启后延续状态翻转基线。"""
+        from ...zones import persist_rule_verdict
+
+        zone_id = str(
+            (rt.gate_notes.get("zone") or {}).get("zone_id", "") or rt.zone_id_applied
+        )
+        persist_rule_verdict(
+            self.db, self.settings, self.camera.id, rt.rule.id, zone_id, verdict
+        )
+
     def _handle_verdict(self, rt: RuleRuntime, verdict: VlmVerdict) -> bool:
         """返回是否产生了事件（供 _finish_vlm 决定冷却）。"""
         rule = rt.rule
@@ -563,6 +574,7 @@ class VlmMixin(VlmFallbackMixin):
         if rule.trigger_mode == TriggerMode.SCHEDULE:
             prev = rt.last_verdict
             rt.last_verdict = verdict.is_event
+            self._persist_verdict(rt, bool(verdict.is_event))
             if prev is None:
                 if verdict.is_event:
                     self._ensure_recording(rt)

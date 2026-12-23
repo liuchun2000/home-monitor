@@ -427,7 +427,7 @@ def test_v1_database_migrates_to_numeric_epoch_indexes() -> None:
     db = Database(str(path))
     try:
         version = db._conn.execute("PRAGMA user_version").fetchone()[0]
-        assert int(version) == 4  # v2 数值索引 + v3 users/sessions + v4 pets/pet_states/pet_events
+        assert int(version) == 5  # v2 数值索引 + v3 users/sessions + v4 pets + v5 watch_zones/zone_bindings/zone_states
         names = {r["name"] for r in db._conn.execute("PRAGMA table_info(incidents)").fetchall()}
         assert {"ts_epoch", "space_id", "annotation_label", "review_status", "is_candidate"} <= names
         cols = {r["name"] for r in db._conn.execute("PRAGMA table_info(miss_reports)").fetchall()}

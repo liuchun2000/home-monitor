@@ -142,6 +142,8 @@ class RuleRuntime:
         # schedule 无变化门控：上一轮送检帧的缩略灰度 + 上次真正送检时刻
         self.last_schedule_thumb: Any = None
         self.last_schedule_check_ts = 0.0
+        # M5：当前生效区域 id（绑定/区域变更时重置 last_verdict，避免沿用旧区域状态）
+        self.zone_id_applied: str = ""
         self.vlm_errors = 0           # 连续 VLM 失败次数（失败升级用）
         self.vlm_skip_logged = False  # 调试跳过提示只打印一次，避免持续采样刷屏
         self.yolo_hits = 0
@@ -193,6 +195,7 @@ class WorkerBase:
     recorder: Any
     runtimes: dict[str, RuleRuntime]
     motion_rules: list[EventRule]
+    rule_zones: dict[str, Any]
     ring: FrameRing
     thumb_ring: FrameRing
     prefetch_enabled: bool

@@ -495,6 +495,129 @@ class Incident(IncidentBase):
     id: str = Field(default_factory=new_id)
 
 
+# --------------------------------------------------------------------------- watch zone (M5)
+ZONE_KINDS = ("region", "window", "water_leak")
+ZONE_POINTS_MIN = 3
+ZONE_POINTS_MAX = 32
+
+
+def zone_bbox(points: list[list[float]]) -> tuple[float, float, float, float]:
+    """归一化多边形点集 → 外接矩形 (x1, y1, x2, y2)，坐标均夹在 0~1。"""
+    xs = [float(p[0]) for p in points]
+    ys = [float(p[1]) for p in points]
+    return max(0.0, min(xs)), max(0.0, min(ys)), min(1.0, max(xs)), min(1.0, max(ys))
+
+
+def _polygon_area(points: list[list[float]]) -> float:
+    area = 0.0
+    n = len(points)
+    for i in range(n):
+        x1, y1 = float(points[i][0]), float(points[i][1])
+        x2, y2 = float(points[(i + 1) % n][0]), float(points[(i + 1) % n][1])
+        area += x1 * y2 - x2 * y1
+    return abs(area) / 2.0
+
+
+class WatchZoneBase(_TimeLocalized):
+    """空间级关注区域（M5）：归一化多边形，供该空间内摄像头按绑定裁剪后送 VLM。"""
+    space_id: str
+    name: str
+    description: str = ""
+    kind: str = "region"
+    points: list[list[float]] = Field(default_factory=list)
+    enabled: bool = True
+
+    @field_validator("space_id")
+    @classmethod
+    def _check_zone_space(cls, value: str) -> str:
+        value = (value or "").strip()
+        if not value:
+            raise ValueError("space_id 不能为空")
+        return value
+
+    @field_validator("name")
+    @classmethod
+    def _check_zone_name(cls, value: str) -> str:
+        value = (value or "").strip()
+        if not value or len(value) > 64:
+            raise ValueError("区域名称需为 1~64 个字符")
+        return value
+
+    @field_validator("kind")
+    @classmethod
+    def _check_zone_kind(cls, value: str) -> str:
+        value = (value or "region").strip().lower()
+        if value not in ZONE_KINDS:
+            raise ValueError(f"区域类型必须是 {' / '.join(ZONE_KINDS)}")
+        return value
+
+    @field_validator("points")
+    @classmethod
+    def _check_zone_points(cls, value: Any) -> list[list[float]]:
+        if not isinstance(value, list) or not (ZONE_POINTS_MIN <= len(value) <= ZONE_POINTS_MAX):
+            raise ValueError(f"区域多边形需 {ZONE_POINTS_MIN}~{ZONE_POINTS_MAX} 个点")
+        out: list[list[float]] = []
+        for item in value:
+            if not isinstance(item, (list, tuple)) or len(item) != 2:
+                raise ValueError("区域每个点须为 [x, y]（归一化 0~1）")
+            try:
+                x, y = float(item[0]), float(item[1])
+            except (TypeError, ValueError) as exc:
+                raise ValueError("区域坐标必须是数字") from exc
+            if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
+                raise ValueError("区域坐标须归一化到 0~1")
+            out.append([round(x, 5), round(y, 5)])
+        if _polygon_area(out) <= 1e-6:
+            raise ValueError("区域多边形面积不能为 0")
+        return out
+
+
+class WatchZone(WatchZoneBase):
+    id: str = Field(default_factory=new_id)
+    created_at: str = Field(default_factory=now_iso)
+    updated_at: str = Field(default_factory=now_iso)
+
+
+class ZoneBindingBase(_TimeLocalized):
+    """绑定：把某个空间区域应用到指定摄像头的指定规则（一条规则一路最多绑定一个区域）。"""
+    zone_id: str
+    camera_id: str
+    rule_id: str
+    enabled: bool = True
+
+    @field_validator("zone_id", "camera_id", "rule_id")
+    @classmethod
+    def _check_zone_ref(cls, value: str) -> str:
+        value = (value or "").strip()
+        if not value:
+            raise ValueError("zone_id / camera_id / rule_id 不能为空")
+        return value
+
+
+class ZoneBinding(ZoneBindingBase):
+    id: str = Field(default_factory=new_id)
+    created_at: str = Field(default_factory=now_iso)
+    updated_at: str = Field(default_factory=now_iso)
+
+
+class ZoneState(_TimeLocalized):
+    """规则状态持久化（M5）：schedule 规则最近一次判定结果，跨 worker 重建/进程重启保留。"""
+    camera_id: str
+    rule_id: str
+    zone_id: str = ""
+    last_verdict: bool | None = None
+    last_ts: str = ""
+    updated_at: str = Field(default_factory=now_iso)
+
+    @field_validator("camera_id", "rule_id")
+    @classmethod
+    def _check_state_ref(cls, value: str) -> str:
+        value = (value or "").strip()
+        if not value:
+            raise ValueError("camera_id / rule_id 不能为空")
+        return value
+
+
 # --------------------------------------------------------------------------- pet presence (M4)
 # 宠物丢失跨摄像头状态机：按「空间 + 物种」归组（边界约定），个体区分通过 reid_key +
 # 可选 re-ID 插件返回的 identity；状态机未知→在家→丢失→在家（回到）。

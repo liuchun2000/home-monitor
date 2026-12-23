@@ -1,6 +1,6 @@
 """M4 宠物丢失跨摄像头状态机验收。
 
-覆盖：模型校验、SQLite schema v4 迁移（幂等 + 旧数据保留）、可选仓储协议
+覆盖：模型校验、SQLite schema（v4 表）迁移（幂等 + 旧数据保留）、可选仓储协议
 PetRepository（不并入 Storage 必选）、服务状态机（unknown→home→lost→home、
 跨摄像头同空间聚合、空间/物种隔离、个体 re-ID 匹配、迟到观测、阈值覆盖）、
 incident 事件派生观测、事件总线派发 pet_lost/pet_returned、re-ID 插件加载与
@@ -124,20 +124,20 @@ def test_pet_models_validation_and_normalization() -> None:
     assert obs.ts.startswith("2026-01-01T08:00:00")
 
 
-def test_schema_v4_migration_preserves_data_and_is_idempotent() -> None:
+def test_schema_v4_tables_migration_preserves_data_and_is_idempotent() -> None:
     tmp = Path(tempfile.mkdtemp(prefix="camwatch-pets-mig-"))
     path = str(tmp / "mig.db")
     db = Database(path)
     try:
         db.save_space(Space(name="旧空间"))
-        # 模拟 v3 老库：v4 新增表不存在且 user_version=3
+        # 模拟 v3 老库：v4/v5 新增表不存在且 user_version=3
         with db._lock, db._conn:
             for table in ("pet_events", "pet_states", "pets"):
                 db._conn.execute(f"DROP TABLE {table}")
             db._conn.execute("PRAGMA user_version = 3")
         db.close()
         db = Database(path)
-        assert SCHEMA_VERSION == 4 and db.schema_version == 4
+        assert SCHEMA_VERSION == 5 and db.schema_version == 5
         tables = {
             str(r["name"]) for r in db._conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'"
@@ -148,7 +148,7 @@ def test_schema_v4_migration_preserves_data_and_is_idempotent() -> None:
         # 迁移与建表幂等
         db._migrate()
         db._init_schema()
-        assert db.schema_version == 4
+        assert db.schema_version == 5
     finally:
         db.close()
         shutil.rmtree(tmp, ignore_errors=True)

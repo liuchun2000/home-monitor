@@ -29,12 +29,15 @@ from ..models import (
     PetProfile,
     PetState,
     Space,
+    WatchZone,
+    ZoneBinding,
+    ZoneState,
 )
 
 __all__ = [
     "SpaceRepository", "CameraRepository", "DashboardRepository", "RuleRepository",
     "IncidentRepository", "EvaluationRepository", "UserRepository", "SessionRepository",
-    "CooldownRepository", "PetRepository", "Storage",
+    "CooldownRepository", "PetRepository", "ZoneRepository", "Storage",
 ]
 
 
@@ -216,6 +219,36 @@ class PetRepository(Protocol):
     ) -> list[PetEvent]: ...
     def delete_pet_events(self, pet_id: str) -> int: ...
 
+
+
+@runtime_checkable
+class ZoneRepository(Protocol):
+    """可选仓储能力（M5 空间级区域 ROI 与规则状态持久化）：区域、绑定与 schedule 规则状态。
+
+    刻意**不并入** ``Storage`` 必选协议：第三方存储实现不提供区域能力时，宿主照常启动，
+    区域接口降级为 503（``/api/health`` 的 ``zones.available=false``），schedule 规则
+    退回全幅与内存状态；内置 SQLite 实现提供全部方法。
+    """
+
+    def list_zones(self, space_id: str | None = None) -> list[WatchZone]: ...
+    def get_zone(self, zone_id: str) -> WatchZone | None: ...
+    def save_zone(self, zone: WatchZone) -> WatchZone: ...
+    def delete_zone(self, zone_id: str) -> bool: ...
+    def list_zone_bindings(
+        self,
+        *,
+        zone_id: str | None = None,
+        camera_id: str | None = None,
+        rule_id: str | None = None,
+    ) -> list[ZoneBinding]: ...
+    def get_zone_binding(self, binding_id: str) -> ZoneBinding | None: ...
+    def save_zone_binding(self, binding: ZoneBinding) -> ZoneBinding: ...
+    def delete_zone_binding(self, binding_id: str) -> bool: ...
+    def get_zone_state(self, camera_id: str, rule_id: str) -> ZoneState | None: ...
+    def list_zone_states(self, *, camera_id: str | None = None) -> list[ZoneState]: ...
+    def save_zone_state(self, state: ZoneState) -> ZoneState: ...
+    def delete_zone_state(self, camera_id: str, rule_id: str) -> bool: ...
+    def delete_zone_states_for_camera(self, camera_id: str) -> int: ...
 
 @runtime_checkable
 class Storage(

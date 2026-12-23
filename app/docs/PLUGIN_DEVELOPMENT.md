@@ -1,6 +1,6 @@
 # camwatch 插件开发指南
 
-> 适用基线：`camwatch 0.2.0`，公开契约版本 `CONTRACT_VERSION = "1.5"`（见 `camwatch.plugins`；1.1 新增可选管理能力 `FaceLibrary`，1.2 新增 `stream` / `tracker` / `clip_encoder` 三类结构扩展点，1.3 新增通知策略 `notify_policy`，1.4 新增事件订阅扩展点 `camwatch.events`，1.5 新增结构化校验报告、运行期返回值校验/熔断守卫、插件白名单、多实现 failover、按摄像头覆盖与组件热重载；同属 1.5 基线的 M4 新增宠物 re-ID 扩展点 `camwatch.pet_reid` 与公开视图 `PetObservationView` / `PetIdentityResolver`，见 §6.1）。
+> 适用基线：`camwatch 0.2.0`，公开契约版本 `CONTRACT_VERSION = "1.5"`（见 `camwatch.plugins`；1.1 新增可选管理能力 `FaceLibrary`，1.2 新增 `stream` / `tracker` / `clip_encoder` 三类结构扩展点，1.3 新增通知策略 `notify_policy`，1.4 新增事件订阅扩展点 `camwatch.events`，1.5 新增结构化校验报告、运行期返回值校验/熔断守卫、插件白名单、多实现 failover、按摄像头覆盖与组件热重载；同属 1.5 基线的 M4 新增宠物 re-ID 扩展点 `camwatch.pet_reid` 与公开视图 `PetObservationView` / `PetIdentityResolver`，见 §6.1；M5 新增可选仓储能力 `ZoneRepository`（不并入 `Storage`，见 §3.1 可选能力说明））。
 > 本文是第三方扩展组件、REST 路由与事件订阅的现行口径；功能与部署总览见 [OVERVIEW_AND_DEPLOY.md](OVERVIEW_AND_DEPLOY.md)。
 
 ## 1. 扩展方式
@@ -52,6 +52,8 @@ REST 路由与事件订阅同样走 entry_points，不改主仓代码：
 **依赖约束**：宿主 `pyproject.toml` 以兼容范围（`>=x,<y`）声明依赖而不精确钉版，部署/CI 的确定性由带 hash 的锁文件（`requirements-*.lock`）固定；插件应在自己的 `pyproject.toml` 中声明所需依赖，尽量只设 `>=` 下限、避免把宿主同样声明的包（`fastapi`/`pydantic`/`numpy` 等）锁死到单一版本，以免与宿主或其它插件冲突；插件与宿主共享同一解释器环境，重依赖（`torch`/`ultralytics`/`insightface`）按需声明为 extras 而非硬依赖。
 
 公开契约的**单一定义源**是 `camwatch.contracts`：十类组件的 Protocol 与数据模型均定义于此，内部实现模块反向导入并 re-export，因此 0.x 重构内部包路径不会改变公开符号的身份与签名。`camwatch.plugins` 是面向插件作者的稳定门面（re-export `camwatch.contracts` 与插件配置工具），两者导出的契约对象为同一对象（`is` 相同）。装配期结构校验的成员清单也由 `contracts.CONTRACT_PROTOCOLS` + `contracts.contract_methods(kind)` 从 Protocol 自动派生（`registry.COMPONENT_METHODS` 即该派生结果），给 Protocol 新增方法后校验清单自动同步，不存在两份手工清单漂移。
+
+**可选仓储能力**：`camwatch.storage.protocols.PetRepository`（M4 宠物状态机）与 `ZoneRepository`（M5 空间级区域 ROI 与规则状态持久化）都是 `@runtime_checkable` 的可选能力协议，**不并入** `Storage` 必选协议；第三方自定义存储只要满足 `Storage` 即可通过装配校验，未实现可选能力时对应功能降级（`/api/pets*` 或 `/api/zones*` 返回 503，`/api/health` 对应段落 `available=false`），不影响其余链路。
 
 工厂参数类型注解请使用只读视图协议 `SettingsView` / `CameraView` / `IncidentView` / `NotificationPolicyView`（宿主实际传入的内部对象结构化满足这些视图），不要直接导入 `camwatch.config.Settings` / `camwatch.models.Camera` / `Incident` / `NotificationPolicy`。宠物 re-ID 解析器的入参使用只读视图 `PetObservationView`，协议为 `PetIdentityResolver`（均从 `camwatch.plugins` / `camwatch.contracts` 导入，见 §6.1）。
 
@@ -159,6 +161,17 @@ debug = cfg.get_bool("debug", False)
 - **多实现 failover（detector / vlm）**：`CAMWATCH_DETECTOR_IMPLS` / `CAMWATCH_VLM_IMPLS`（逗号分隔有序列表）与对应 `*_IMPL` 互斥（冲突/空项/重复项启动与 `--check` 显式报错）。每个成员独立版本协商、深校验与守卫包装，成员失败记入 `component_errors["<kind>:<name>"]` 并跳过，全部失败回退默认单实现；运行时 `FailoverChain` 在主实现异常/返回值违约/熔断打开时自动切到下一个实现，全部失败抛 `ComponentGuardError(code="failover_exhausted")` 走宿主降级。`/api/health` 的 `components.guards[kind]` 显示 `mode="failover"`、当前 `active`、`failovers` 与 `members` 守卫明细（`notifier` 多通道仍为 `mode="fanout"` 的 `CompositeNotifier`）。
 - **按摄像头覆盖**：`Camera.component_overrides` 为 `{kind: impl}` 字典，可覆盖 `stream` / `tracker` / `clip_encoder` / `pose` / `face` / `face_gate`；保存摄像头（POST/PUT `/api/cameras`）时校验（未知 kind/空值/未安装实现返回 400），未配置项回退全局 `CAMWATCH_<KIND>_IMPL`。覆盖随摄像头 JSON 持久化并进入 `Supervisor` 装配签名，保存后自动重建对应 worker；worker/recorder 实际构造按路实现（失败告警并回退全局，不拖垮其它摄像头）。
 - **组件热重载**：`POST /api/admin/components/reload`（鉴权保护，请求体 `{"impls": {"detector": "acme"}, "kinds": [...]}`，`impls` 值可为字符串或字符串列表；仅传 `kinds` 时按当前配置重新构造）支持 `detector` / `vlm` / `pose` / `face` / `face_gate` / `notify_policy` / `notifier`。流程为「全部目标预解析+深校验+构造 → 原子替换引用 → 更新 settings 与健康元数据 → 视觉/门控变化时 `Supervisor.rebuild_all()` 重建 worker（保留未到期冷却）→ 关闭旧实例」；任一目标失败返回 400 且旧组件与 worker 完全不变。`notifier` 列表为 `CompositeNotifier` fan-out，`detector`/`vlm` 列表为 `FailoverChain`；`pose`/`face` 未启用且未显式给实现时跳过（`skipped[kind]="disabled"`）。`stream` / `tracker` / `clip_encoder` 走上述按路覆盖或重启生效；升级已加载的第三方包代码仍需重启进程。
+
+### 3.2 可选仓储能力（存储扩展）
+
+`Storage` 必选协议只包含核心域；宠物状态机与区域 ROI 使用单独的可选能力协议，第三方存储实现无需为不使用的能力补方法：
+
+| 能力协议 | 方法数 | 用途 | 缺失时降级 |
+|---|---:|---|---|
+| `PetRepository` | 11 | 宠物档案/状态/状态事件（`pets`/`pet_states`/`pet_events`） | `/api/pets*` 503、`/api/health` `pets.available=false`、不派发宠物事件 |
+| `ZoneRepository` | 13 | 空间级区域/绑定/规则状态（`watch_zones`/`zone_bindings`/`zone_states`） | `/api/zones*` 等 503、`/api/health` `zones.available=false`、schedule 规则退回全幅与内存 `last_verdict` |
+
+探测方式为按方法可调用性检查（`camwatch.zones.has_zone_repository` 等），不要求继承；内置 SQLite `Database` 两个能力均实现（schema v5）。区域 ROI 裁剪与规则状态持久化本身不含第三方扩展点：需要自定义裁剪/状态逻辑时，通过 `CameraWorker` 注入或自定义存储实现即可。
 
 ## 4. 生命周期与降级
 
