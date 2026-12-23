@@ -187,6 +187,95 @@ class RecordingManager:
         return handle
 
     # ---------------------------------------------------------------- recording loop
+    def _resolve_first_frame(
+        self,
+        handle: RecordingHandle,
+        pre_frames: list[Any],
+        latest_frame: Callable[[], Any] | None,
+    ) -> tuple[list[Any], Any | None]:
+        """选出触发前帧列表（按时间排序）与编码起始帧（无预取帧时等待最新帧）。"""
+        # 触发前帧：优先主环全尺寸帧，缺省才用预取小图；按时间排序。
+        main_pre = [it for it in pre_frames if getattr(it, "source", "main") != "prefetch"]
+        pre_items = sorted(
+            (main_pre or pre_frames), key=lambda it: float(getattr(it, "ts", 0.0) or 0.0)
+        )
+        first = None
+        for it in reversed(pre_items):
+            frame = getattr(it, "frame", None)
+            if frame is not None:
+                first = frame
+                break
+        if first is None and latest_frame is not None:
+            deadline = self._mono_fn() + 1.5
+            while first is None and self._mono_fn() < deadline and not handle.stop_event.is_set():
+                frame = latest_frame()
+                if frame is not None:
+                    first = frame
+                    break
+                time.sleep(0.03)
+        return pre_items, first
+
+    def _write_pre_frames(
+        self,
+        handle: RecordingHandle,
+        pre_items: list[Any],
+        write: Callable[[Any], None],
+        pre_s: float,
+        fps: int,
+        trigger_ts: float,
+    ) -> None:
+        """把 pre_s 秒均摊为 pre_s*fps 帧，按时间戳取「当时最新一帧」写入编码器。"""
+        pre_ticks = int(round(pre_s * fps))
+        timeline_start = trigger_ts - pre_s
+        for i in range(1, pre_ticks + 1):
+            if handle.stop_event.is_set():
+                break
+            t = timeline_start + i / float(fps)
+            chosen = None
+            for it in pre_items:
+                if float(getattr(it, "ts", 0.0) or 0.0) <= t:
+                    chosen = getattr(it, "frame", None)
+                else:
+                    break
+            write(chosen)
+
+    def _write_post_frames(
+        self,
+        handle: RecordingHandle,
+        capture: Callable[[Any], None],
+        latest_frame: Callable[[], Any] | None,
+        trigger_ts: float,
+        post_s: float,
+        tail_s: float,
+        max_s: float,
+        fps: int,
+    ) -> None:
+        """触发后按 fps 取共享帧源最新帧，直到达到 post_s / 绑定后 tail_s / max_s。"""
+        next_ts = float(trigger_ts)
+        while True:
+            now = self._mono_fn()
+            if handle.stop_event.is_set():
+                break
+            if now >= trigger_ts + max_s:
+                break
+            bound = bool(handle.incident_id) and handle.bind_ts > 0
+            if now >= trigger_ts + post_s:
+                if bound and now >= handle.bind_ts + tail_s:
+                    break
+                if not bound and now >= trigger_ts + max_s:
+                    break
+            frame = None
+            if latest_frame is not None:
+                try:
+                    frame = latest_frame()
+                except Exception:  # noqa: BLE001 - 帧源异常按重复上一帧处理
+                    frame = None
+            capture(frame)
+            next_ts += 1.0 / float(fps)
+            sleep = next_ts - self._mono_fn()
+            if sleep > 0:
+                handle.stop_event.wait(min(sleep, 0.5))
+
     def _run(
         self,
         handle: RecordingHandle,
@@ -204,25 +293,7 @@ class RecordingManager:
         encoder: Any = None
         frames_written = 0
         try:
-            # 触发前帧：优先主环全尺寸帧，缺省才用预取小图；按时间排序。
-            main_pre = [it for it in pre_frames if getattr(it, "source", "main") != "prefetch"]
-            pre_items = sorted(
-                (main_pre or pre_frames), key=lambda it: float(getattr(it, "ts", 0.0) or 0.0)
-            )
-            first = None
-            for it in reversed(pre_items):
-                frame = getattr(it, "frame", None)
-                if frame is not None:
-                    first = frame
-                    break
-            if first is None and latest_frame is not None:
-                deadline = self._mono_fn() + 1.5
-                while first is None and self._mono_fn() < deadline and not handle.stop_event.is_set():
-                    frame = latest_frame()
-                    if frame is not None:
-                        first = frame
-                        break
-                    time.sleep(0.03)
+            pre_items, first = self._resolve_first_frame(handle, pre_frames, latest_frame)
             if first is None:
                 handle.error = "no frame available"
                 return
@@ -246,52 +317,17 @@ class RecordingManager:
                 frames_written += 1
                 last_frame = resized
 
-            # 触发前：把 pre_s 秒均摊为 pre_s*fps 帧，按时间戳取「当时最新一帧」。
-            pre_ticks = int(round(pre_s * fps))
-            timeline_start = trigger_ts - pre_s
-            for i in range(1, pre_ticks + 1):
-                if handle.stop_event.is_set():
-                    break
-                t = timeline_start + i / float(fps)
-                chosen = None
-                for it in pre_items:
-                    if float(getattr(it, "ts", 0.0) or 0.0) <= t:
-                        chosen = getattr(it, "frame", None)
-                    else:
-                        break
-                write(chosen if chosen is not None else last_frame)
-
-            # 触发后：按 fps 取共享帧源最新帧，直到达到 post_s / 绑定后 tail_s / max_s。
-            next_ts = float(trigger_ts)
-            while True:
-                now = self._mono_fn()
-                if handle.stop_event.is_set():
-                    break
-                if now >= trigger_ts + max_s:
-                    break
-                bound = bool(handle.incident_id) and handle.bind_ts > 0
-                if now >= trigger_ts + post_s:
-                    if bound and now >= handle.bind_ts + tail_s:
-                        break
-                    if not bound and now >= trigger_ts + max_s:
-                        break
-                frame = None
-                if latest_frame is not None:
-                    try:
-                        frame = latest_frame()
-                    except Exception:  # noqa: BLE001 - 帧源异常按重复上一帧处理
-                        frame = None
+            def capture(frame: Any) -> None:
+                nonlocal frames_written, last_frame
                 if frame is not None:
                     last_frame = self._resize(frame, target_w, target_h)
-                    encoder.write(last_frame)
-                    frames_written += 1
-                else:
-                    encoder.write(last_frame)
-                    frames_written += 1
-                next_ts += 1.0 / float(fps)
-                sleep = next_ts - self._mono_fn()
-                if sleep > 0:
-                    handle.stop_event.wait(min(sleep, 0.5))
+                encoder.write(last_frame)
+                frames_written += 1
+
+            self._write_pre_frames(handle, pre_items, write, pre_s, fps, trigger_ts)
+            self._write_post_frames(
+                handle, capture, latest_frame, trigger_ts, post_s, tail_s, max_s, fps
+            )
         except Exception as exc:  # noqa: BLE001 - 录制失败不能影响主链路
             handle.error = str(exc)
             logger.warning("事件录像失败 camera=%s rule=%s: %s", handle.camera_id, handle.rule_id, exc)
