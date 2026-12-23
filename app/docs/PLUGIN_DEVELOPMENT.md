@@ -82,6 +82,8 @@ class AcmeDetector:
 
 不兼容的插件**不会被构造实例**（工厂体不执行），记入 `component_errors` 并走既有降级路径：关键组件退回内置默认，可选组件置 `None`。若工厂未声明而组件类声明了不兼容契约，则先调用可选 `close()` 再拒绝。
 
+**装配期结构契约校验**：版本声明只表示「声明兼容」，挡不住工厂返回错误形状的对象。构造完成后 `registry.build_component_info` 会按 kind 检查必需成员（`check_shape` / `COMPONENT_METHODS`，与下表「契约方法」一致）：缺失任何方法（或返回 `None`）时先调用可选 `close()`，再抛 `PluginContractError` 并走上述降级路径，错误写入 `component_errors`，`/api/health` 的 `impls` 不会显示未生效的第三方实现名。其中 `stream` 的 `health` 同时兼容方法 `health()` 与 `@property health`（内置 `VideoStream` 为属性形式）。校验只查成员是否存在且可调用，不校验签名与返回值；未登记的自定义 kind 不做校验。
+
 启动前可用 `camwatch --check` 预检（`registry.preflight`，不构造实例），输出每类实现的契约与 `[可用]` / `[不兼容]`，任一不兼容即返回退出码 1。
 
 ### 2.2 插件配置命名空间

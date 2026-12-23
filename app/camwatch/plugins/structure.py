@@ -27,7 +27,8 @@ class StreamSource(Protocol):
 
     约定：
       - ``read(*, latest=True) -> frame | None``：返回 BGR 帧，无新帧/失败返回 None；
-      - ``health() -> dict``：至少含 ``reconnects`` / ``last_frame_age_s`` 等键（缺失按 0）；
+      - ``health() -> dict``（也兼容 ``@property health``，内置 ``VideoStream`` 即属性形式）：
+        至少含 ``reconnects`` / ``last_frame_age_s`` 等键（缺失按 0）；
         宿主会把它同步到 ``/api/status``，并读取 ``buffer_s``/延迟队列等可选键；
       - ``close() -> None``：停止取帧并释放连接；
       - 可选 ``ensure_fresh(max_age_s)``：宿主在需要时调用（缺失则跳过）。

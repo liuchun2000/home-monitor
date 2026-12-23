@@ -105,13 +105,8 @@ class RecordingManager:
             return comp
 
         try:
-            # 预检一次（不构造实例）：确认实现存在且契约兼容，失败尽早告警
-            probe = registry.resolve("clip_encoder", impl, default="ffmpeg")
-            ok, reason = registry.check_contract(registry.contract_of(probe))
-            if not ok:
-                raise registry.PluginContractError(
-                    f"clip_encoder 实现 {impl!r} 契约不兼容: {reason}"
-                )
+            # 统一走 resolve_checked（与 bootstrap / preflight 同一契约解析入口）
+            registry.resolve_checked("clip_encoder", impl, default="ffmpeg")
         except Exception as exc:  # noqa: BLE001 - 退回默认编码器
             logger.warning("clip_encoder 实现 %r 不可用，退回内置 ffmpeg: %s", impl, exc)
             return None

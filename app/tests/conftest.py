@@ -58,26 +58,35 @@ def pytest_collection_modifyitems(items: list[Any]) -> None:
 # pytest 同进程收集会让这个全局状态 leaking 到别的测试（典型症状：test_d11_token_auth
 # 期望 stub=False 却读到 True；单独逐脚本跑则通过）。逐脚本运行时每个进程独立不受影响。
 # autouse fixture 在每个测试前后快照/恢复这些变量，保证测试间隔离，且不改动任何旧脚本。
-_LEAKY_ENV_KEYS = ("CAMWATCH_STUB",)
 # 测试默认关闭登录鉴权（CAMWATCH_AUTH_ENABLED=0），既有业务用例不受 401 影响；
 # 鉴权专项用例（tests/test_auth.py）在 Settings(...) 中显式传 auth_enabled=True 覆盖。
 _AUTH_ENV_KEY = "CAMWATCH_AUTH_ENABLED"
+_ENV_PREFIX = "CAMWATCH_"
+
+# 本文件在测试模块收集前导入，此时工作目录 .env 尚未被加载。收集阶段某些测试模块
+# 会 import camwatch.api.main → 模块级 app = create_app() → Settings.load() →
+# _load_dotenv(cwd/.env) 把几十个 CAMWATCH_* 一次性写进 os.environ 并永久泄漏
+# （典型症状：CAMWATCH_VLM_MISS_BACKOFF_S=20 让后续「未命中不冷却」用例失败；
+# CAMWATCH_STREAM_BUFFER_S=2.0 打开预取队列改变门控节拍）。因此快照全集基线，
+# 每个用例前后完整重置，而不是只隔离个别键。
+_BASE_CAMWATCH_ENV = {k: v for k, v in os.environ.items() if k.startswith(_ENV_PREFIX)}
+
+
+def _reset_camwatch_env() -> None:
+    for k in list(os.environ):
+        if k.startswith(_ENV_PREFIX):
+            os.environ.pop(k, None)
+    os.environ.update(_BASE_CAMWATCH_ENV)
+    os.environ[_AUTH_ENV_KEY] = "0"
 
 
 @pytest.fixture(autouse=True)
 def _isolate_global_env() -> Iterator[None]:
-    saved = {k: os.environ.get(k) for k in (*_LEAKY_ENV_KEYS, _AUTH_ENV_KEY)}
-    for k in _LEAKY_ENV_KEYS:
-        os.environ.pop(k, None)
-    os.environ[_AUTH_ENV_KEY] = "0"
+    _reset_camwatch_env()
     try:
         yield
     finally:
-        for k, v in saved.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
+        _reset_camwatch_env()
 
 
 @pytest.fixture

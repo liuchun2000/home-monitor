@@ -170,3 +170,59 @@ assert getattr(SimilarityTransform.estimate, '_camwatch_patched', False)
         [sys.executable, "-c", code], capture_output=True, text=True, env=env, check=False
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_check_shape_contract_members() -> None:
+    """装配期结构契约：缺方法/None 被拒；stream 兼容 health 属性形式。"""
+    assert registry.check_shape("detector", PlainDetector())[0] is True
+    assert registry.check_shape("detector", None)[0] is False
+    ok, reason = registry.check_shape("pose", object())
+    assert ok is False and "estimate" in reason
+    assert registry.check_shape("unit_test_kind", "anything")[0] is True
+
+    class PropHealthStream:
+        def read(self, *, latest: bool = True) -> Any:
+            return None
+
+        @property
+        def health(self) -> dict[str, Any]:
+            return {"reconnects": 0}
+
+        def close(self) -> None:
+            pass
+
+    assert registry.check_shape("stream", PropHealthStream())[0] is True
+    assert registry.check_shape("stream", object())[0] is False
+
+
+def test_bad_shape_plugin_rejected_and_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """返回错误形状对象的插件在装配期被拒并调用 close()，bootstrap 走降级。"""
+    closed: list[int] = []
+
+    class BadDetector:
+        def close(self) -> None:
+            closed.append(1)
+
+    def build(settings: Any) -> Any:
+        return BadDetector()
+
+    registry.register("detector", "__bad_shape__", build)
+    monkeypatch.setenv("CAMWATCH_DETECTOR_IMPL", "__bad_shape__")
+    monkeypatch.delenv("CAMWATCH_STUB", raising=False)
+    tmp = Path(tempfile.mkdtemp(prefix="camwatch-bad-shape-"))
+    state: Any = None
+    try:
+        s = _settings(tmp)
+        with pytest.raises(registry.PluginContractError, match="契约结构不兼容"):
+            registry.build_component_info("detector", "__bad_shape__", s)
+        assert closed == [1], "拒绝前应调用可选 close()"
+
+        state = build_state(s)
+        assert type(state.detector).__name__ == "YoloDetector"
+        assert "缺少契约方法 detect" in state.component_errors["detector"]
+        assert state.component_status()["impls"]["detector"] == "yolo"
+    finally:
+        registry._BUILTIN["detector"].pop("__bad_shape__", None)
+        if state is not None:
+            state.shutdown()
+        shutil.rmtree(tmp, ignore_errors=True)
