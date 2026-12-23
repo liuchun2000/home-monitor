@@ -8,12 +8,20 @@ from ...models import PipelineState
 from ...vision.identity import IdentityDecision
 from ...vision.vlm import VlmVerdict
 from .._worker_common import (
-    RuleRuntime, WorkerBase, _strip_local_paths, logger,
+    RuleRuntime,
+    WorkerBase,
+    _strip_local_paths,
+    logger,
 )
+
 # `_classify_per_face` 仅在此 re-export，保持既有测试/调用方的 import 路径不变
 from ._gate_policy import (
-    FaceDecision, FaceGateContext, ThreeBandPolicy, _classify_per_face,  # noqa: F401
-    _face_detail_lines, decision_from_rt,
+    FaceDecision,  # noqa: F401
+    FaceGateContext,
+    ThreeBandPolicy,
+    _classify_per_face,  # noqa: F401 - 兼容既有测试 import 路径
+    _face_detail_lines,  # noqa: F401 - 兼容既有测试 import 路径
+    decision_from_rt,
 )
 
 

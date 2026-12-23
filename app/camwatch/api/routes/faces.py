@@ -88,7 +88,6 @@ def list_face_photos(face_dir: str) -> dict[str, list[dict[str, str]]]:
     供界面查看已录照片、避免重复上传。时间取文件 mtime（cv2.imwrite 上传时写入），
     按本地时区格式化；读取失败留空串不影响展示。
     """
-    from datetime import datetime
 
     root = Path(face_dir)
     out: dict[str, list[dict[str, str]]] = {}

@@ -334,7 +334,7 @@ camwatch --check                       # 与 python -m camwatch.cli --check 等�
 
 `requirements.txt` 是全量运行时依赖锁定，`requirements-dev.txt` 是轻量测试依赖（供 CI 使用），两者的版本与 `pyproject.toml` 分组保持一致；版本号统一取自 `camwatch/__init__.py` 的 `__version__`。
 
-替换组件无需修改 `camwatch/api/deps.py`：`camwatch/registry.py` 先查内置实现，再查 `importlib.metadata.entry_points(group="camwatch.components")`，注册名约定为 `<kind>.<name>`。支持 `detector` / `vlm` / `pose` / `face` / `notifier` / `face_gate` 六类，工厂签名统一为 `(settings) -> 组件实例`。其中 `face_gate` 是人脸门控判定策略（`decide(ctx)`，默认 `three_band`），与 `face` 识别器相互独立；策略随 `FaceGateContext` 读取规则级阈值，契约见 `camwatch/pipeline/worker_parts/_gate_policy.py`。第三方包声明：
+替换组件无需修改 `camwatch/api/deps.py`：`camwatch/registry.py` 先查内置实现，再查 `importlib.metadata.entry_points(group="camwatch.components")`，注册名约定为 `<kind>.<name>`。支持 `detector` / `vlm` / `pose` / `face` / `notifier` / `face_gate` 六类，工厂签名统一为 `(settings) -> 组件实例`。其中 `face_gate` 是人脸门控判定策略（`decide(ctx)`，默认 `three_band`），与 `face` 识别器相互独立；策略随 `FaceGateContext` 读取规则级阈值，公开契约见 `camwatch.plugins`（开发指南见 [PLUGIN_DEVELOPMENT.md](PLUGIN_DEVELOPMENT.md)）。第三方包声明：
 
 ```toml
 [project.entry-points."camwatch.components"]

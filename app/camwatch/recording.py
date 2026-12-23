@@ -86,7 +86,7 @@ class FfmpegClipEncoder:
             return
         data = frame
         try:
-            import numpy as np  # type: ignore
+            import numpy as np
 
             data = np.ascontiguousarray(frame)
         except Exception:  # noqa: BLE001 - 缺 numpy 时直接尝试写 bytes
@@ -225,7 +225,7 @@ class RecordingManager:
         except Exception:  # noqa: BLE001
             return frame
         try:
-            import cv2  # type: ignore
+            import cv2
 
             return cv2.resize(frame, (width, height), interpolation=cv2.INTER_AREA)
         except Exception:  # noqa: BLE001

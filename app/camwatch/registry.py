@@ -19,8 +19,12 @@
 entry_points 名称约定为 `<kind>.<name>`，如 `detector.acme`。
 resolve() 先查内置注册表，再查 entry_points；名称为空时使用 DEFAULT_IMPL 中的默认实现。
 所有内置工厂都延迟导入重依赖，导入本模块不会加载 ultralytics / insightface / paho。
-`face_gate` 为门控判定策略（契约见 pipeline.worker_parts._gate_policy.FaceGatePolicy），
+`face_gate` 为门控判定策略（契约见 camwatch.plugins.FaceGatePolicy），
 与 `face`（人脸识别器）是两个独立扩展点。
+
+公开插件契约统一从 `camwatch.plugins` 导入（CONTRACT_VERSION 标明契约版本），
+第三方不要依赖 camwatch.pipeline.* / camwatch.vision.* 等内部实现路径。
+组件可选实现 `close() -> None`，由 AppState.shutdown() 统一触发资源释放。
 """
 
 from __future__ import annotations
@@ -129,6 +133,7 @@ def _build_insightface(settings: Any) -> Any:
     """默认人脸比对：先确认可选依赖已安装，再延迟构造识别器。"""
     import insightface  # noqa: F401
     import onnxruntime  # noqa: F401
+
     from .vision.face import InsightFaceRecognizer
 
     return InsightFaceRecognizer(

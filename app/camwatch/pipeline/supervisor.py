@@ -65,9 +65,10 @@ class Supervisor:
         vlm: VlmAnalyzer,
         *,
         stream_factory: Callable[[], Any] | None = None,
+        track_factory: Callable[[], Any] | None = None,
         pose: Any = None,
         face: Any = None,
-        on_incident: Callable[[Incident], None] | None = None,
+        on_incident: Callable[[Incident], Any] | None = None,
         recorder: Any = None,
         face_gate_policy: Any = None,
     ) -> None:
@@ -79,6 +80,7 @@ class Supervisor:
         self.face = face
         self.face_gate_policy = face_gate_policy
         self.stream_factory = stream_factory
+        self.track_factory = track_factory
         self.on_incident = on_incident
         # D1：事件触发录像管理器（与 worker 共享；None=不录制）
         self.recorder = recorder
@@ -120,6 +122,7 @@ class Supervisor:
                     self.detector,
                     self.vlm,
                     stream_factory=self.stream_factory,
+                    track_factory=self.track_factory,
                     pose=self.pose,
                     face=self.face,
                     on_incident=self.on_incident,
@@ -205,6 +208,7 @@ class Supervisor:
                     self.detector,
                     self.vlm,
                     stream_factory=self.stream_factory,
+                    track_factory=self.track_factory,
                     pose=self.pose,
                     face=self.face,
                     on_incident=self.on_incident,

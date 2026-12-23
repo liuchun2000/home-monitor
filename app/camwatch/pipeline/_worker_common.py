@@ -188,7 +188,7 @@ class WorkerBase:
     vlm: VlmAnalyzer
     pose: Any
     face: Any
-    on_incident: Callable[[Incident], None] | None
+    on_incident: Callable[[Incident], Any] | None
     recorder: Any
     runtimes: dict[str, RuleRuntime]
     motion_rules: list[EventRule]

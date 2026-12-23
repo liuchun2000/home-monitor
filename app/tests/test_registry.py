@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -51,9 +52,12 @@ def test_entry_point_detector_in_build_state(monkeypatch: pytest.MonkeyPatch) ->
     plugin = tmp / "fake_camwatch_plugin.py"
     plugin.write_text(
         "from camwatch.vision.detector import Detection\n"
+        "CLOSED = []\n"
         "class FakePluginDetector:\n"
         "    def detect(self, frame):\n"
         "        return [Detection('person', 0.9)]\n"
+        "    def close(self):\n"
+        "        CLOSED.append(1)\n"
         "def build_detector(settings):\n"
         "    return FakePluginDetector()\n",
         encoding="utf-8",
@@ -89,9 +93,16 @@ def test_entry_point_detector_in_build_state(monkeypatch: pytest.MonkeyPatch) ->
         assert "detector" not in state.component_errors, state.component_errors
         assert type(state.detector).__name__ == "FakePluginDetector"
         assert state.detector.detect(None) == [Detection("person", 0.9)]
+        # 第三方 detector 不会被隐式替换成内置 YOLO 跟踪检测器
+        assert state.supervisor.track_factory is None
+        comp = state.component_status()
+        assert comp["impls"]["detector"] == "acme"
+        assert "acme" in comp["available"]["detector"]
     finally:
         state.shutdown()
-    passed.append("外部 entry_points 检测器被 build_state 装配")
+    import fake_camwatch_plugin  # type: ignore[import-not-found]  # noqa: PLC0415
+    assert fake_camwatch_plugin.CLOSED == [1], "第三方组件的 close() 应在 shutdown 时被调用"
+    passed.append("外部 entry_points 检测器被 build_state 装配并释放")
 
 
 def test_builtin_defaults_registered() -> None:
@@ -234,6 +245,103 @@ def test_unknown_impl_records_error_and_falls_back(monkeypatch: pytest.MonkeyPat
     finally:
         state.shutdown()
     passed.append("未知实现记录错误并退回默认/关闭")
+
+
+def test_track_factory_prevents_yolo_bypass() -> None:
+    """第三方 detector 无 track() 时关闭跟踪，绝不静默回退到内置 YoloDetector。"""
+    import shutil
+    from camwatch.db import Database
+    from camwatch.models import Camera, EventRule
+    from camwatch.pipeline.sampler import CameraWorker
+    from camwatch.streaming.synthetic import SyntheticStream
+    from camwatch.vision.vlm import StubVlm
+
+    class PlainDetector:
+        def detect(self, frame: Any) -> list[Detection]:
+            return []
+
+    class TrackDetector(PlainDetector):
+        def track(self, frame: Any, *, persist: bool = True) -> list[Detection]:
+            return []
+
+    tmp = Path(tempfile.mkdtemp(prefix="camwatch-track-"))
+    db = Database(str(tmp / "t.db"))
+    s = Settings(
+        db_path=str(tmp / "t.db"), evidence_dir=str(tmp / "ev"),
+        clips_dir=str(tmp / "clips"), track_enabled=True, auto_start=False,
+    )
+    cam = Camera(space_id="s1", name="客厅", pull_url="synthetic://", track_enabled=True)
+    rule = EventRule(id="r1", name="测试")
+    try:
+        w = CameraWorker(
+            cam, [rule], s, db, PlainDetector(), StubVlm([]),
+            stream_factory=lambda: SyntheticStream(fps=60),
+        )
+        assert w.track_enabled is False, "无 track() 且无 track_factory 时应关闭跟踪"
+        assert w._track_detector is None
+        w.stop()
+
+        w2 = CameraWorker(
+            cam, [rule], s, db, PlainDetector(), StubVlm([]),
+            stream_factory=lambda: SyntheticStream(fps=60),
+            track_factory=lambda: TrackDetector(),
+        )
+        assert w2.track_enabled is True, "显式注入 track_factory 时应启用跟踪"
+        assert isinstance(w2._track_detector, TrackDetector)
+        w2.stop()
+    finally:
+        db.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_public_plugin_contracts() -> None:
+    """公开契约包导出全部六类协议与版本，内部私有模块保持兼容 re-export。"""
+    import camwatch.plugins as plugins
+    from camwatch.pipeline.worker_parts import _gate_policy
+
+    assert plugins.CONTRACT_VERSION == "1.0"
+    assert set(plugins.COMPONENT_KINDS) == set(registry.DEFAULT_IMPL)
+    for name in (
+        "Detector", "Detection", "TrackableDetector", "VlmAnalyzer", "VlmVerdict",
+        "PoseEstimator", "FallAssessment", "FaceRecognizer", "FaceAssessment",
+        "Notifier", "FaceGatePolicy", "FaceGateContext", "FaceGateDecision",
+        "FaceGateLog", "FaceDecision",
+    ):
+        assert hasattr(plugins, name), f"camwatch.plugins 缺少公开契约 {name}"
+    assert plugins.FaceGatePolicy is _gate_policy.FaceGatePolicy
+    assert plugins.FaceGateContext is _gate_policy.FaceGateContext
+
+
+def test_health_exposes_component_impls() -> None:
+    """/api/health 暴露契约版本、当前生效实现名与每类可用实现列表。"""
+    import shutil
+    from fastapi.testclient import TestClient
+
+    from camwatch.api.deps import build_state, set_state
+    from camwatch.api.main import create_app
+
+    tmp = Path(tempfile.mkdtemp(prefix="camwatch-health-comp-"))
+    s = Settings(
+        db_path=str(tmp / "t.db"), evidence_dir=str(tmp / "ev"),
+        face_dir=str(tmp / "faces"), clips_dir=str(tmp / "clips"),
+        clips_enabled=False, auto_start=False,
+    )
+    state = build_state(s)
+    set_state(state)
+    try:
+        client = TestClient(create_app(s))
+        resp = client.get("/api/health")
+        assert resp.status_code == 200, resp.text
+        comp = resp.json()["components"]
+        assert comp["contract_version"] == "1.0"
+        assert set(comp["impls"]) == set(registry.DEFAULT_IMPL)
+        assert set(comp["available"]) == set(registry.DEFAULT_IMPL)
+        for kind, impl in comp["impls"].items():
+            assert impl in comp["available"][kind], f"{kind}={impl} 未在可用列表中"
+    finally:
+        state.shutdown()
+        set_state(None)
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def main() -> None:

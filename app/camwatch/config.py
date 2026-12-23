@@ -8,11 +8,11 @@ from __future__ import annotations
 
 import os
 import socket  # noqa: F401  # 兼容 test_onvif 等对 camwatch.config.socket 的 patch
-
 from pathlib import Path
 from typing import Any
 
-from .timeutil import configure_timezone
+from .config_parts._components import ComponentSettings
+from .config_parts._core import CoreSettings
 from .config_parts._env import (  # noqa: F401  # 历史导出保持一致
     _env_bool,
     _env_float,
@@ -21,14 +21,13 @@ from .config_parts._env import (  # noqa: F401  # 历史导出保持一致
     _load_dotenv,
     detect_local_network,
 )
-from .config_parts._core import CoreSettings
 from .config_parts._media import MediaSettings
+from .config_parts._notify import NotifySettings
+from .config_parts._pipeline import PipelineSettings
+from .config_parts._service import ServiceSettings
 from .config_parts._vision import VisionSettings
 from .config_parts._vlm import VlmSettings
-from .config_parts._pipeline import PipelineSettings
-from .config_parts._notify import NotifySettings
-from .config_parts._service import ServiceSettings
-from .config_parts._components import ComponentSettings
+from .timeutil import configure_timezone
 
 
 class Settings(

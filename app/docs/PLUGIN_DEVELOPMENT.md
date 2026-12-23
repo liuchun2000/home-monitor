@@ -1,0 +1,89 @@
+# camwatch 插件开发指南
+
+> 适用基线：`camwatch 0.2.0`，公开契约版本 `CONTRACT_VERSION = "1.0"`（见 `camwatch.plugins`）。
+> 本文是第三方扩展组件与 REST 路由域的现行口径；功能与部署总览见 [OVERVIEW_AND_DEPLOY.md](OVERVIEW_AND_DEPLOY.md)。
+
+## 1. 扩展方式
+
+camwatch 通过 Python 标准 `importlib.metadata.entry_points` 发现第三方组件，无需修改主仓代码：
+
+```toml
+# 第三方包 pyproject.toml
+[project.entry-points."camwatch.components"]
+detector.acme = "acme_camwatch:build_detector"
+vlm.acme = "acme_camwatch:build_vlm"
+face_gate.acme = "acme_camwatch:build_face_gate"
+```
+
+```python
+# acme_camwatch/__init__.py
+from camwatch.plugins import Detector, Detection
+
+class AcmeDetector:
+    def detect(self, frame):
+        return [Detection("person", 0.92, (10, 20, 100, 200))]
+
+    def close(self):  # 可选生命周期钩子
+        pass
+
+def build_detector(settings):
+    return AcmeDetector()
+```
+
+安装第三方包后，在 camwatch 的 `.env` 中设置 `CAMWATCH_DETECTOR_IMPL=acme` 并重启。`importlib.metadata` 依赖包元数据，因此第三方包须以 `pip install` 安装（含 `pip install -e .`），仅在 `PYTHONPATH` 中放源码目录不会被发现。
+
+REST 路由域另有自动发现机制：在 `camwatch/api/routes/` 下新增 `<domain>.py` 并定义 `router = APIRouter(prefix="/api")` 即被聚合；这属于主仓内二次开发，不走 entry_points。
+
+## 2. 公开契约与版本
+
+**所有插件只应导入 `camwatch.plugins` 与 `camwatch.registry`**，不要依赖 `camwatch.vision.*`、`camwatch.pipeline.*`、`camwatch.api.*` 等内部实现路径（它们是 0.x 阶段可重构的内部结构）。
+
+```python
+from camwatch.plugins import (
+    CONTRACT_VERSION, COMPONENT_KINDS, Factory,
+    Detector, Detection, TrackableDetector,
+    VlmAnalyzer, VlmVerdict,
+    PoseEstimator, FallAssessment,
+    FaceRecognizer, FaceAssessment,
+    Notifier,
+    FaceGatePolicy, FaceGateContext, FaceGateDecision, FaceGateLog, FaceDecision,
+)
+```
+
+契约版本遵循「主版本变化 = 不兼容调整，次版本变化 = 向后兼容新增」。升级 camwatch 时若 `CONTRACT_VERSION` 主版本变化，插件需同步适配。
+
+## 3. 六类扩展点
+
+| kind | 配置键 | 默认实现 | 契约方法 | 装配时机 |
+|---|---|---|---|---|
+| `detector` | `CAMWATCH_DETECTOR_IMPL` | `yolo` | `detect(frame) -> list[Detection]` | 进程级单例，多路共享 |
+| `vlm` | `CAMWATCH_VLM_IMPL` | `openai_compatible` | `analyze(frames, prompt, schema, *, ...) -> VlmVerdict` | 进程级单例，经 `GlobalVlmExecutor` 包装 |
+| `pose` | `CAMWATCH_POSE_IMPL` | `yolo` | `estimate(frame, boxes=None) -> FallAssessment \| None` | `CAMWATCH_POSE_ENABLED=1` 时装配 |
+| `face` | `CAMWATCH_FACE_IMPL` | `insightface` | `recognize(frame, boxes=None, *, ...) -> FaceAssessment` | `CAMWATCH_FACE_ENABLED=1` 时装配 |
+| `notifier` | `CAMWATCH_NOTIFIER_IMPL` | `mqtt` | `publish(incident) -> bool`、`close()` | 经 `PolicyNotifier` 包装 |
+| `face_gate` | `CAMWATCH_FACE_GATE_IMPL` | `three_band` | `decide(ctx) -> FaceGateDecision` | 进程级单例，演示模式也生效 |
+
+工厂签名统一为 `(settings) -> 组件实例`，`settings` 是 `camwatch.config.Settings`（Pydantic 模型，包含全部 `CAMWATCH_*` 配置项）。
+
+关键契约约定：
+
+- **Detector / TrackableDetector**：帧为 OpenCV BGR `numpy.ndarray`；`Detection(class_name, confidence, bbox=(x1,y1,x2,y2), track_id=-1)`。若要支持跨帧身份跟踪（`CAMWATCH_TRACK_ENABLED=1`），组件需额外实现 `track(frame, *, persist=True) -> list[Detection]` 并填充 `track_id`；否则 camwatch 会**关闭该路跟踪并告警，绝不会静默回退到内置 YOLO 检测器**。
+- **VlmAnalyzer**：`frames` 为 BGR 帧列表，`schema` 为规则声明的 JSON Schema；需返回 `VlmVerdict(is_event, confidence, reason, raw, ...)`。失败时务必按语义填写 `error`、`error_class`（`http_transient` / `http_permanent` / `network` / `parse` / `config` / `contract_mismatch` / `queue_*`）与 `retryable`，否则会影响重试、降级与状态统计。
+- **FaceGatePolicy**：`decide(ctx)` 为纯计算，不写 `RuleRuntime`、不打日志，返回 `FaceGateDecision(decision, passed, reason, note, log)`；决策值与历史证据 JSON 兼容（`stranger` / `uncertain` / `known` / `skip`）。规则级阈值随 `FaceGateContext` 传入，策略对象保持无状态。
+
+## 4. 生命周期与降级
+
+- 组件可选实现 `close() -> None`：应用关闭时 `AppState.shutdown()` 会对 `detector` / `vlm` / `pose` / `face` / `face_gate` / `notifier`（经 `PolicyNotifier` 转调）统一调用，异常只记日志、不阻断其它资源释放。建议释放模型、网络连接与后台线程。
+- 工厂抛异常时会记入 `component_errors` 并可经 `/api/health` 查看；关键组件（`detector` / `vlm` / `notifier` / `face_gate`）退回内置默认，可选初筛（`pose` / `face`）置 `None` 并退回纯 VLM 判断。
+- 演示模式（`CAMWATCH_STUB=1`）固定使用 Stub 视觉组件，`*_impl` 仅对 `notifier` 与 `face_gate` 生效。
+- `/api/health` 的 `components` 字段暴露 `contract_version`、`impls`（每类当前生效实现名）、`available`（每类可用实现列表）与 `errors`，可用于确认插件是否真正装配成功。
+
+## 5. 安全与许可
+
+- `entry_points` 是**进程内代码执行**，第三方插件等同被信任的代码，只应安装来源可靠的包。
+- 主仓采用 AGPL-3.0-only；以网络服务形式提供 camwatch 时须遵守第 13 节向交互用户提供源码。第三方插件若与 camwatch 形成结合作品，其许可兼容性需自行评估（见根目录 [NOTICE](../../NOTICE)）。
+- 默认人脸实现依赖的 `insightface buffalo_l` 预训练模型仅限非商业学术研究，商用需自行取得模型授权或关闭人脸比对；替换为人脸组件时请同样核对模型许可。
+
+## 6. 本地验证
+
+参考 `tests/test_registry.py` 的 `test_entry_point_detector_in_build_state`：用临时 `dist-info/entry_points.txt` + `sys.path` 注入模拟第三方包，再调用 `build_state(Settings(...))` 验证装配、`component_status()` 与 `shutdown()` 的 `close()`。提交插件前建议至少覆盖：工厂成功装配、异常降级、`close()` 释放与管道端到端运行。

@@ -335,7 +335,7 @@ def main() -> None:
     passed.append("综合监控看板：空初始/去重/上限9/删除与幽灵清理")
 
     # --- 更新与删除
-    r = client.put(f"/api/rules/fall", json={"confidence_threshold": 0.75})
+    r = client.put("/api/rules/fall", json={"confidence_threshold": 0.75})
     assert r.status_code == 200 and r.json()["confidence_threshold"] == 0.75, "规则应可局部更新"
     r = client.delete(f"/api/cameras/{cam['id']}")
     assert r.status_code == 200

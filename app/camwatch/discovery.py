@@ -31,10 +31,10 @@ import secrets
 import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from urllib.parse import quote, unquote, urlsplit, urlunsplit
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Iterable
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 import httpx
 

@@ -27,12 +27,13 @@ import argparse
 import itertools
 import sys
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from camwatch.vision.face import InsightFaceRecognizer, _IMG_EXT  # noqa: E402
+from camwatch.vision.face import _IMG_EXT, InsightFaceRecognizer  # noqa: E402
 
 
 def _face_px(face: Any) -> float:

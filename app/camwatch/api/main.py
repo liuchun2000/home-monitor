@@ -23,7 +23,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from .. import __version__
 from ..config import Settings
 from ..logrotate import SizeTotalRotatingFileHandler
-from .deps import get_state, set_state
+from .deps import set_state
 from .routes import router as api_router
 
 logger = logging.getLogger(__name__)
@@ -71,6 +71,7 @@ def configure_logging(settings: Settings) -> None:
     try:
         Path(log_file).parent.mkdir(parents=True, exist_ok=True)
         max_bytes = max(0, int(getattr(settings, "log_max_bytes", 0)))
+        file_handler: logging.FileHandler
         if max_bytes > 0:
             file_handler = SizeTotalRotatingFileHandler(
                 log_file,
@@ -121,7 +122,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     api_token = (settings or Settings.load()).api_token
     if api_token:
         @app.middleware("http")
-        async def token_guard(request: Request, call_next):  # type: ignore[no-untyped-def]
+        async def token_guard(request: Request, call_next):
             path = request.url.path
             protected = (
                 path.startswith("/api")
