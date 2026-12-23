@@ -1,7 +1,7 @@
 # camwatch 项目总览与部署指南
 
 > **文档定位**：本文是项目总览、功能现状与部署方式的**唯一现行口径**。
-> 适用代码基线：`2026-12-23`（`camwatch.__version__ = 0.2.0`，单一来源见 `camwatch/__init__.py`），全量测试 `342 collected / 341 passed / 1 skipped`（跳过项为需要真实 MQTT broker 的 `--live` 测试；CI 真装 `examples/camwatch-plugin-demo` 后运行），CI 另含 `ruff check .`、`mypy camwatch`（覆盖 101 个文件：全部 camwatch 生产代码，仅排除 tests）与前端 `node --check` 语法检查（`scripts/check_js.sh`）；覆盖率门禁 `--cov-fail-under=79`（当前基线 79.5%，见 §13.3）。
+> 适用代码基线：`2026-12-23`（`camwatch.__version__ = 0.2.0`，单一来源见 `camwatch/__init__.py`），全量测试 `374 collected / 373 passed / 1 skipped`（跳过项为需要真实 MQTT broker 的 `--live` 测试；CI 真装 `examples/camwatch-plugin-demo` 后运行），CI 另含 `ruff check .`、`mypy camwatch`（覆盖 102 个文件：全部 camwatch 生产代码，仅排除 tests）与前端 `node --check` 语法检查（`scripts/check_js.sh`）；覆盖率门禁 `--cov-fail-under=79`（当前基线 79.7%，见 §13.3）。
 >
 > 与 `README.md`、`REAL_MODE_SETUP.md`、`USER_GUIDE.md` 中旧内容冲突时，以**本文 + 当前代码**为准；功能状态、安装与部署运维以本文为准，参数/配置/界面/API 以 `USER_GUIDE.md` 为准，本机脚本与现场操作以 `USAGE.md` 为准，第三方组件扩展以 [PLUGIN_DEVELOPMENT.md](PLUGIN_DEVELOPMENT.md) 为准；`docs/` 下其余文档保留为专题资料。
 > 本文所有"状态"均按代码实际实现标注；"预置默认"与"线上库当前值"分开描述，避免把现场调过的参数当成代码默认。
@@ -318,7 +318,7 @@ vlm.acme = "acme_camwatch:build_vlm"
 face_gate.acme = "acme_camwatch:build_face_gate"
 ```
 
-然后在 `.env` 设置对应的 `CAMWATCH_<KIND>_IMPL=acme`。装配异常会记录到 `component_errors`：关键组件（detector/vlm/notifier/face_gate/notify_policy）退回默认实现，默认实现亦不可用时关闭该组件而不阻断启动；可选初筛（pose/face）置 None 退回 P0 行为。演示模式（`CAMWATCH_STUB=1`）固定使用 Stub 视觉组件与合成流（健康接口 `impls.stream=synthetic`），`*_impl` 仅对 `notifier` / `face_gate` / `notify_policy` / `tracker` / `clip_encoder` 生效。验收用例见 `tests/test_registry.py`、`tests/test_gate_policy.py`。
+公开契约的单一定义源为 `camwatch.contracts`（`camwatch.plugins` re-export，内部实现反向依赖），工厂参数注解使用只读视图 `SettingsView` / `CameraView`，第三方无需导入内部模型；详见 [PLUGIN_DEVELOPMENT.md](PLUGIN_DEVELOPMENT.md)。然后在 `.env` 设置对应的 `CAMWATCH_<KIND>_IMPL=acme`。装配期先校验 `camwatch_contract` 版本协商，构造后再按 kind 校验必需契约方法（`registry.check_shape`；`stream.health` 兼容方法或 `@property`），形状不兼容时调用可选 `close()` 后拒绝；异常均记录到 `component_errors`：关键组件（detector/vlm/notifier/face_gate/notify_policy）退回默认实现，默认实现亦不可用时关闭该组件而不阻断启动；可选初筛（pose/face）置 None 退回 P0 行为。演示模式（`CAMWATCH_STUB=1`）固定使用 Stub 视觉组件与合成流（健康接口 `impls.stream=synthetic`），`*_impl` 仅对 `notifier` / `face_gate` / `notify_policy` / `tracker` / `clip_encoder` 生效。验收用例见 `tests/test_registry.py`、`tests/test_gate_policy.py`、`tests/test_review_fixes.py`。
 
 #### REST 路由扩展（自动发现）
 
@@ -650,7 +650,7 @@ cd app
 bash scripts/check_js.sh   # 前端 ES module 语法校验（需要 node；vendor 跳过）
 .venv/bin/python -m pytest -q
 .venv/bin/python -m pytest -q --cov --cov-report=term-missing   # 覆盖率（CI 门禁 --cov-fail-under=79）
-# 当前基线（2026-12-23）：342 collected, 341 passed, 1 skipped（MQTT live 用例；示例插件已真装）
+# 当前基线（2026-12-23）：374 collected, 373 passed, 1 skipped（MQTT live 用例；示例插件已真装）
 ```
 
 真实模式链路验收顺序：流可达（测试流/ffprobe）→ 采样帧增长 → YOLO 命中增长 → 触发加密采样 → VLM 调用与事件落库 → 证据图/片段/标注/通知符合配置 → 健康接口无持续告警。准确率建议用「评估与漏报」页记录人工确认与漏报区间后按分层指标实测，不达标不建议作为唯一安全报警器。
@@ -658,7 +658,7 @@ bash scripts/check_js.sh   # 前端 ES module 语法校验（需要 node；vendo
 ### 13.3 覆盖率基线与门禁
 
 - 配置：`pyproject.toml` 的 `[tool.coverage.run]`（`source=["camwatch"]`、`branch=true`，`omit` 排除 `camwatch/web/*` 与 `__main__.py`）；本地默认 `pytest` 不加载覆盖率，只有显式 `--cov` 或 CI 才统计。
-- 测量方式（2026-12-23 裸基线）：`cd app && .venv/bin/python -m pytest -q --cov --cov-report=term-missing`，结果 **总覆盖率 79.5%**（约 8870 语句；分支覆盖有少量随线程时序波动的部分覆盖，明细见 `term-missing`）。
+- 测量方式（2026-12-23 裸基线）：`cd app && .venv/bin/python -m pytest -q --cov --cov-report=term-missing`，结果 **总覆盖率 79.7%**（约 8893 语句；分支覆盖有少量随线程时序波动的部分覆盖，明细见 `term-missing`）。
 - CI 门禁：`--cov --cov-report=term-missing --cov-fail-under=79`（阈值比基线低 1 个百分点作缓冲，只拦回退，不强制新代码追高）。依赖 `pytest-cov==7.1.0` / `coverage==7.18.0` 已锁定在 `requirements-dev.txt` 与 `pyproject.toml` dev extras，不进入运行时依赖。
 - 低覆盖模块清单（2026-12-23 快照，< 70%；仅供后续补测排序，本轮不补测业务逻辑）：`recording/encoder.py` 18.6%、`cli.py` 24.6%、`vision/detector.py` 40.7%、`api/routes/rules.py` 48.6%、`vision/pose.py` 55.3%、`discovery.py` 55.7%、`vision/face/recognizer.py` 55.7%、`api/routes/cameras.py` 58.6%、`api/routes/system.py` 64.9%、`vision/roi.py` 65.2%、`api/routes/spaces.py` 69.6%（`recording/manager.py` 70.5%）。共性原因是真实模式重依赖分支（YOLO/InsightFace/FFmpeg 编码器、ONVIF 探测）与 CLI 启动参数路径未被 stub 测试覆盖。
 - 一致性由 `tests/test_coverage_gate.py` 守护（配置 / 依赖锁定 / CI 阈值 / 文档基线）。

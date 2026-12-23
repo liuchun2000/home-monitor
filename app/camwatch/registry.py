@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import importlib.metadata
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -51,6 +52,7 @@ Factory = Callable[..., Any]  # (settings, ...) -> 组件实例；参数随 kind
 _BUILTIN: dict[str, dict[str, Factory]] = {}
 
 # 可插拔组件的默认实现名（与 .env.example 中的 *_impl 注释一致）
+# 工厂参数的公开只读注解见 camwatch.contracts.SettingsView / CameraView。
 # 算法组件（工厂签名 (settings) -> 实例）：detector/vlm/pose/face/notifier/face_gate/notify_policy
 # 结构组件（1.2 新增，工厂签名随构造上下文变化）：
 #   stream       工厂 (settings, camera) -> 流对象（read/close/health）
@@ -183,6 +185,68 @@ def check_contract(
     return True, f"契约 {declared} 兼容宿主 {host}"
 
 
+# 装配期结构契约：每类组件必须提供的可调用方法（与 camwatch.plugins 中的 Protocol 对齐）。
+# camwatch_contract 只是字符串声明协商，挡不住「工厂返回错误形状对象」的插件：
+# 这类插件过去会被装配成功、/api/health 也显示第三方实现名，直到 worker 运行期才
+# 被 try/except 吞成空结果（静默失效）。这里在构造后做一次轻量鸭子类型校验，
+# 让坏插件在装配期就被拒绝并走既有降级路径。
+COMPONENT_METHODS: dict[str, tuple[str, ...]] = {
+    "detector": ("detect",),
+    "vlm": ("analyze",),
+    "pose": ("estimate",),
+    "face": ("recognize",),
+    "notifier": ("publish", "close"),
+    "face_gate": ("decide",),
+    "notify_policy": ("bind", "decide", "flush_due", "describe", "close"),
+    "stream": ("read", "health", "close"),
+    "tracker": ("track",),
+    "clip_encoder": ("write", "close"),
+}
+
+# 内置 VideoStream.health 是 @property（dict），宿主 SharedFrameSource._stream_health
+# 同时兼容属性与方法两种形式；契约校验须与宿主的实际调用方式保持一致。
+COMPONENT_ATTR_OR_METHOD: dict[str, tuple[str, ...]] = {"stream": ("health",)}
+
+
+def check_shape(kind: str, comp: Any, *, name: str | None = None) -> tuple[bool, str]:
+    """校验组件实例是否具备该 kind 要求的契约成员，返回 ``(ok, reason)``。
+
+    默认要求成员存在且可调用；``COMPONENT_ATTR_OR_METHOD`` 中的成员额外允许
+    dict 属性形式（如 ``VideoStream.health``）。不校验签名与返回值（运行时仍按
+    鸭子类型调用）；未登记的 kind 不做校验，便于 ``register()`` 自定义类型继续可用。
+    """
+    required = COMPONENT_METHODS.get(kind.lower())
+    if not required:
+        return True, ""
+    if comp is None:
+        return False, f"{kind} 工厂返回 None，不能作为组件使用"
+    attr_or_method = set(COMPONENT_ATTR_OR_METHOD.get(kind.lower(), ()))
+    missing = [
+        m for m in required
+        if not (
+            callable(getattr(comp, m, None))
+            or (m in attr_or_method and isinstance(getattr(comp, m, None), Mapping))
+        )
+    ]
+    if missing:
+        label = name or kind
+        return False, (
+            f"{kind} 实现 {label!r} 返回 {type(comp).__name__}，缺少契约方法 "
+            f"{', '.join(missing)}；请实现 camwatch.plugins 中对应的 Protocol"
+        )
+    return True, ""
+
+
+def _close_rejected(comp: Any) -> None:
+    """装配期拒绝组件时调用可选 close()，失败不覆盖真正的拒绝原因。"""
+    close = getattr(comp, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:  # noqa: BLE001 - 拒绝阶段关闭失败不覆盖契约错误
+            pass
+
+
 @dataclass(frozen=True)
 class ResolvedComponent:
     """解析与契约校验的结果（不构造实例）。"""
@@ -237,8 +301,10 @@ def build_component_info(
     工厂签名按 kind 约定（前七类 ``(settings)``；``stream``/``tracker`` 为
     ``(settings, camera)``；``clip_encoder`` 为 ``(settings, path, width, height, fps)``）。
     契约不兼容抛 ``PluginContractError`` 且**不构造实例**；若工厂未声明而组件实例声明了
-    不兼容契约，则先调用可选 ``close()`` 再拒绝。未声明契约时返回 ``None`` 并告警一次
-    （1.x 期间按兼容处理，2.0 起改为拒绝）。
+    不兼容契约，则先调用可选 ``close()`` 再拒绝。构造后还会按 ``check_shape`` 校验该
+    kind 必需的方法，形状不兼容同样先 ``close()`` 再抛 ``PluginContractError``
+    （由 ``api.bootstrap`` 记入 component_errors 并走既有降级）。未声明契约时返回
+    ``None`` 并告警一次（1.x 期间按兼容处理，2.0 起改为拒绝）。
     """
     info = resolve_checked(kind, name, default=default)
     comp = info.factory(*args)
@@ -247,12 +313,7 @@ def build_component_info(
     if instance_contract is not None and instance_contract != info.contract:
         ok, reason = check_contract(instance_contract)
         if not ok:
-            close = getattr(comp, "close", None)
-            if callable(close):
-                try:
-                    close()
-                except Exception:  # noqa: BLE001 - 拒绝阶段关闭失败不覆盖契约错误
-                    pass
+            _close_rejected(comp)
             raise PluginContractError(
                 f"{kind} 实现 {info.name!r} 契约不兼容: {reason}",
                 declared=instance_contract,
@@ -260,6 +321,15 @@ def build_component_info(
         declared = instance_contract
     else:
         declared = info.contract
+    # 结构契约校验：版本协商只保证「声明兼容」，形状不兼容的组件必须在装配期拒绝，
+    # 否则会静默生效到运行期才被 worker 的兜底吞掉（errors 为空、impls 却是第三方名）。
+    shape_ok, shape_reason = check_shape(info.kind, comp, name=info.name)
+    if not shape_ok:
+        _close_rejected(comp)
+        raise PluginContractError(
+            f"{kind} 实现 {info.name!r} 契约结构不兼容: {shape_reason}",
+            declared=declared,
+        )
     if declared is None:
         logger.warning(
             "%s 实现 %r 未声明 camwatch_contract（1.x 期间按兼容处理，2.0 起拒绝）",

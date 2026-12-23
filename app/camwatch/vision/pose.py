@@ -23,8 +23,11 @@ from __future__ import annotations
 
 import math
 import threading
-from dataclasses import dataclass
-from typing import Any, Protocol, runtime_checkable
+from typing import Any
+
+# 公开契约的单一定义源在 camwatch.contracts；此处 re-export 保持内部历史导入兼容。
+from ..contracts import FallAssessment
+from ..contracts import PoseEstimator as PoseEstimator
 
 try:  # 纯几何计算不需要 numpy，但关键点通常以 ndarray 传入
     import numpy as np
@@ -42,35 +45,6 @@ L_ANKLE, R_ANKLE = 15, 16
 
 def _clamp(x: float, lo: float = 0.0, hi: float = 1.0) -> float:
     return max(lo, min(hi, x))
-
-
-@dataclass
-class FallAssessment:
-    """单帧姿态判断结果。"""
-
-    score: float = 0.0                 # 0~1，越大越像倒地
-    is_fall: bool = False
-    angle_deg: float | None = None     # 躯干与竖直方向夹角，None 表示关键点不足以计算
-    aspect: float = 0.0                # person 框 宽/高
-    hip_rel: float = 0.0               # 髋部 y / 画面高度
-    keypoints_ok: int = 0              # 有效关键点数量（置信度达标）
-    reason: str = ""
-    bbox: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
-    roi: dict[str, Any] | None = None  # P1-4：是否做了 ROI 裁剪及其参数
-
-    def as_dict(self) -> dict[str, Any]:
-        out: dict[str, Any] = {
-            "score": round(self.score, 3),
-            "is_fall": self.is_fall,
-            "angle_deg": None if self.angle_deg is None else round(self.angle_deg, 1),
-            "aspect": round(self.aspect, 2),
-            "hip_rel": round(self.hip_rel, 2),
-            "keypoints_ok": self.keypoints_ok,
-            "reason": self.reason,
-        }
-        if self.roi is not None:
-            out["roi"] = self.roi
-        return out
 
 
 def _to_pairs(keypoints: Any) -> list[tuple[float, float, float]]:
@@ -166,12 +140,6 @@ def assess_pose(
         reason="，".join(bits),
         bbox=(x1, y1, x2, y2),
     )
-
-
-@runtime_checkable
-class PoseEstimator(Protocol):
-    def estimate(self, frame: Any, boxes: Any = None) -> FallAssessment | None:
-        ...
 
 
 class YoloPoseEstimator:

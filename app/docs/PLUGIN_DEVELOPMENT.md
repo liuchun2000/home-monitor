@@ -42,11 +42,16 @@ REST 路由有两种接入方式：
 
 ## 2. 公开契约与版本
 
-**所有插件只应导入 `camwatch.plugins` 与 `camwatch.registry`**，不要依赖 `camwatch.vision.*`、`camwatch.pipeline.*`、`camwatch.api.*` 等内部实现路径（它们是 0.x 阶段可重构的内部结构）。
+**所有插件只应导入 `camwatch.plugins`（或 `camwatch.contracts`）与 `camwatch.registry`**，不要依赖 `camwatch.vision.*`、`camwatch.pipeline.*`、`camwatch.api.*`、`camwatch.notify*` 等内部实现路径（它们是 0.x 阶段可重构的内部结构）。
+
+公开契约的**单一定义源**是 `camwatch.contracts`：十类组件的 Protocol 与数据模型均定义于此，内部实现模块反向导入并 re-export，因此 0.x 重构内部包路径不会改变公开符号的身份与签名。`camwatch.plugins` 是面向插件作者的稳定门面（re-export `camwatch.contracts` 与插件配置工具），两者导出的契约对象为同一对象（`is` 相同）。
+
+工厂参数类型注解请使用只读视图协议 `SettingsView` / `CameraView` / `IncidentView` / `NotificationPolicyView`（宿主实际传入的内部对象结构化满足这些视图），不要直接导入 `camwatch.config.Settings` / `camwatch.models.Camera` / `Incident` / `NotificationPolicy`。
 
 ```python
 from camwatch.plugins import (
     CONTRACT_VERSION, COMPONENT_KINDS, Factory,
+    SettingsView, CameraView, IncidentView, NotificationPolicyView,
     Detector, Detection, TrackableDetector,
     VlmAnalyzer, VlmVerdict,
     PoseEstimator, FallAssessment,
@@ -81,6 +86,8 @@ class AcmeDetector:
 | 未声明 | ⚠️ | 1.x 期间按兼容处理并告警一次，`contracts` 记 `"undeclared"`；**2.0 起改为直接拒绝** |
 
 不兼容的插件**不会被构造实例**（工厂体不执行），记入 `component_errors` 并走既有降级路径：关键组件退回内置默认，可选组件置 `None`。若工厂未声明而组件类声明了不兼容契约，则先调用可选 `close()` 再拒绝。
+
+**装配期结构契约校验**：版本声明只表示「声明兼容」，挡不住工厂返回错误形状的对象。构造完成后 `registry.build_component_info` 会按 kind 检查必需成员（`check_shape` / `COMPONENT_METHODS`，与下表「契约方法」一致）：缺失任何方法（或返回 `None`）时先调用可选 `close()`，再抛 `PluginContractError` 并走上述降级路径，错误写入 `component_errors`，`/api/health` 的 `impls` 不会显示未生效的第三方实现名。其中 `stream` 的 `health` 同时兼容方法 `health()` 与 `@property health`（内置 `VideoStream` 为属性形式）。校验只查成员是否存在且可调用，不校验签名与返回值；未登记的自定义 kind 不做校验。
 
 启动前可用 `camwatch --check` 预检（`registry.preflight`，不构造实例），输出每类实现的契约与 `[可用]` / `[不兼容]`，任一不兼容即返回退出码 1。
 
@@ -117,13 +124,13 @@ debug = cfg.get_bool("debug", False)
 | `tracker` | `CAMWATCH_TRACKER_IMPL` | `yolo` | `track(frame, *, persist=True) -> list[Detection]`，见 `Tracker` | `CAMWATCH_TRACK_ENABLED=1` 且该路开启跟踪时构造 |
 | `clip_encoder` | `CAMWATCH_CLIP_ENCODER_IMPL` | `ffmpeg` | `write(frame)`、`close()`，见 `ClipEncoder` | 每个事件录像片段独立构造 |
 
-工厂签名（`settings` 是 `camwatch.config.Settings`，Pydantic 模型，包含全部 `CAMWATCH_*` 配置项）：
+工厂签名（`settings` 的公开只读类型见 `SettingsView`；宿主实际传入 `Settings` 对象，包含全部 `CAMWATCH_*` 配置项，插件也可通过 `plugin_config()` 读取自有配置命名空间）：
 
 | 类别 | 工厂签名 |
 |---|---|
-| `detector` / `vlm` / `pose` / `face` / `notifier` / `face_gate` / `notify_policy` | `(settings) -> 组件实例` |
-| `stream` / `tracker` | `(settings, camera) -> 实例`（`camera` 为 `camwatch.models.Camera`） |
-| `clip_encoder` | `(settings, path, width, height, fps) -> 实例` |
+| `detector` / `vlm` / `pose` / `face` / `notifier` / `face_gate` / `notify_policy` | `(settings: SettingsView) -> 组件实例` |
+| `stream` / `tracker` | `(settings: SettingsView, camera: CameraView) -> 实例` |
+| `clip_encoder` | `(settings: SettingsView, path, width, height, fps) -> 实例` |
 
 关键契约约定：
 
