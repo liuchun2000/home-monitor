@@ -242,6 +242,18 @@ def test_f5_global_probe_throttle():
     passed.append("F5 全局节流：一个间隔内只放行一次探测")
 
 
+def test_f5_global_probe_throttle_short_uptime():
+    """短 uptime（monotonic 绝对值小于探测间隔）下首条探测仍应放行。"""
+    s, db, space = make_env(vlm_fallback_to_pose=True, vlm_probe_interval_s=60.0)
+    w = make_worker([_fall_rule()], db, space, s)
+    now = 12.5  # 模拟刚启动的 CI runner / 容器，不代表真实时钟
+    assert w._probe_due(now, 60.0)[0] is True, "首次探测不应依赖系统 uptime"
+    assert w._probe_due(now, 60.0)[0] is False, "同刻第二条仍应被节流"
+    assert w._probe_due(now + 61.0, 60.0)[0] is True, "间隔过后应重新放行"
+    w.stop(); db.close()
+    passed.append("F5 短 uptime 首次探测放行（不依赖 0.0 哨兵）")
+
+
 # --------------------------------------------------------------------------- F6
 def test_f6_candidate_scenarios_dedupe():
     """candidate_first 三场景：pending 不重复告警、coarse_only 与无候选补发。"""
@@ -312,6 +324,7 @@ def main():
     test_f3_probe_success_recovers()
     test_f4_probe_failure_stays_degraded()
     test_f5_global_probe_throttle()
+    test_f5_global_probe_throttle_short_uptime()
     test_f6_candidate_scenarios_dedupe()
     test_f7_switch_off_or_no_pose_keeps_old_behavior()
     print(f"\n全部通过（{len(passed)} 项）:")
