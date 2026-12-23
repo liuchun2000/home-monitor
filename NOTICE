@@ -84,7 +84,7 @@ pillow                   13.0.0       MIT-CMU
 pillow-heif              1.9.0        BSD-3-Clause
 pytest                   9.2.0        MIT
 
-版本以 app/pyproject.toml、app/requirements.txt 与 app/requirements-dev.txt 为准；
+版本以 app/pyproject.toml、app/requirements.txt 与锁文件（requirements-dev.lock / requirements-runtime.lock）为准；
 依赖的传递许可由各自上游许可证文件规定。
 
 

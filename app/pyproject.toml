@@ -47,7 +47,7 @@ vision = ["ultralytics==8.3.70", "lapx==0.13.1"]
 face = ["insightface==0.7.3", "onnxruntime==1.20.1"]
 # 可选 MQTT 告警发布
 notify = ["paho-mqtt==2.1.0"]
-# 开发与测试（与 requirements-dev.txt 保持一致；核心依赖已随主包安装）
+# 开发与测试（与 requirements-dev.lock 对应；锁文件由 scripts/update_locks.sh 从本文件生成）
 dev = [
     "pytest==9.2.0",
     "pytest-cov==7.1.0",

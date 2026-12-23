@@ -29,15 +29,58 @@ def test_coverage_config_is_branch_aware() -> None:
     assert "pragma: no cover" in report["exclude_also"]
 
 
+def _lock_pins(name: str) -> dict[str, str]:
+    """解析 uv 生成的带 hash 锁文件，返回 {规范化包名: 版本}。"""
+    pins: dict[str, str] = {}
+    for line in (APP_ROOT / name).read_text(encoding="utf-8").splitlines():
+        if "==" not in line or line.startswith(("#", " ", "-")):
+            continue
+        pkg, rest = line.split("==", 1)
+        pins[pkg.strip().lower()] = rest.split()[0]
+    return pins
+
+
 def test_coverage_dependencies_are_pinned_everywhere() -> None:
     dev_deps = _pyproject()["project"]["optional-dependencies"]["dev"]
-    req_dev = (APP_ROOT / "requirements-dev.txt").read_text(encoding="utf-8")
+    req_dev = (APP_ROOT / "requirements-dev.lock").read_text(encoding="utf-8")
     for name in ("pytest-cov", "coverage"):
         assert any(dep.startswith(f"{name}==") for dep in dev_deps), name
         assert any(line.startswith(f"{name}==") for line in req_dev.splitlines()), name
     # 运行时依赖不应混入测试工具
     runtime = _pyproject()["project"]["dependencies"]
     assert not any(dep.startswith(("pytest-cov", "coverage")) for dep in runtime)
+
+
+def test_locks_cover_pyproject_with_hashes() -> None:
+    """锁文件由 pyproject.toml 派生：核心依赖与 dev 依赖逐个带版本与 hash，运行时锁不含开发/重依赖工具。"""
+    project = _pyproject()["project"]
+    dev_pins = _lock_pins("requirements-dev.lock")
+    runtime_pins = _lock_pins("requirements-runtime.lock")
+
+    for dep in project["dependencies"] + project["optional-dependencies"]["dev"]:
+        name, version = dep.split("==", 1)
+        name = name.split("[", 1)[0].lower()
+        assert dev_pins.get(name) == version, f"requirements-dev.lock 缺 {dep}"
+    for dep in project["dependencies"]:
+        name, version = dep.split("==", 1)
+        name = name.split("[", 1)[0].lower()
+        assert runtime_pins.get(name) == version, f"requirements-runtime.lock 缺 {dep}"
+
+    for tool in ("pytest", "pytest-cov", "coverage", "ruff", "mypy", "ultralytics", "torch"):
+        assert tool not in runtime_pins, f"requirements-runtime.lock 不应包含 {tool}"
+
+    for lock in ("requirements-dev.lock", "requirements-runtime.lock"):
+        text = (APP_ROOT / lock).read_text(encoding="utf-8")
+        assert "--hash=sha256:" in text, f"{lock} 缺少 hash"
+        assert "bash scripts/update_locks.sh" in text, f"{lock} 缺少生成命令头"
+    assert (APP_ROOT / "scripts" / "update_locks.sh").is_file()
+
+
+def test_ci_uses_hash_locked_dev_requirements() -> None:
+    ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert "pip install --require-hashes -r app/requirements-dev.lock" in ci
+    assert "scripts/update_locks.sh --check" in ci
+    assert "requirements-dev.txt" not in ci
 
 
 def test_ci_gate_and_docs_baseline_match() -> None:

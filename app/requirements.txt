@@ -1,6 +1,10 @@
-# camwatch 全量运行时依赖清单（版本固定，便于复现）
+# camwatch 真实模式全量运行时依赖清单（版本固定，便于复现；Docker 镜像使用）
 # 安装：cd app && python3 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt
-# 仅跑测试/CI：pip install -r requirements-dev.txt（不含 torch/ultralytics 等重依赖）
+# 带 hash 的锁文件（唯一声明源为 pyproject.toml，由 scripts/update_locks.sh 生成，CI 校验漂移）：
+#   - requirements-runtime.lock：核心运行时依赖（不含 torch/ultralytics/insightface），
+#     安装：pip install --require-hashes -r requirements-runtime.lock
+#   - requirements-dev.lock：核心依赖 + pytest/ruff/mypy，仅跑测试/CI 用
+# 本文件保留为含 ultralytics/torch 的全量清单：torch 需按平台/CUDA 选择 wheel，不纳入 hash 锁。
 
 # --- Web / API ---
 fastapi==0.115.6             # 管理 REST API 与静态页面托管
