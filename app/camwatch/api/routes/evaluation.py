@@ -20,7 +20,7 @@ from ...evaluation import (
 )
 from ...models import MissReport, MissReportKind
 from ...timeutil import now_local
-from ..deps import get_state
+from ..state import StateDep
 from ._common import _check_time_range, _time_bound
 
 router = APIRouter(prefix="/api")
@@ -44,9 +44,8 @@ def _miss_report_kinds() -> set[str]:
 
 
 @router.post("/evaluation/miss-reports", response_model=MissReport)
-def create_miss_report(payload: MissReportIn) -> MissReport:
+def create_miss_report(payload: MissReportIn, st: StateDep) -> MissReport:
     """标记漏报 / 负样本区间：框选"这段时间发生了 X 但系统没报"。"""
-    st = get_state()
     if st.db.get_camera(payload.camera_id) is None:
         raise HTTPException(404, "摄像头不存在")
     if payload.kind not in _miss_report_kinds():
@@ -80,6 +79,7 @@ def create_miss_report(payload: MissReportIn) -> MissReport:
 
 @router.get("/evaluation/miss-reports", response_model=list[MissReport])
 def list_miss_reports(
+    st: StateDep,
     camera_id: str | None = None,
     from_: str | None = Query(default=None, alias="from"),
     to: str | None = None,
@@ -87,15 +87,15 @@ def list_miss_reports(
     from_ts = _time_bound(from_)
     to_ts = _time_bound(to, end_of_day=True)
     _check_time_range(from_ts, to_ts)
-    return get_state().db.list_miss_reports(
+    return st.db.list_miss_reports(
         from_ts=from_ts or None, to_ts=to_ts or None, camera_id=camera_id or None
     )
 
 
 
 @router.delete("/evaluation/miss-reports/{report_id}")
-def delete_miss_report(report_id: str) -> dict[str, bool]:
-    if not get_state().db.delete_miss_report(report_id):
+def delete_miss_report(report_id: str, st: StateDep) -> dict[str, bool]:
+    if not st.db.delete_miss_report(report_id):
         raise HTTPException(404, "漏报记录不存在")
     return {"ok": True}
 
@@ -103,6 +103,7 @@ def delete_miss_report(report_id: str) -> dict[str, bool]:
 
 @router.get("/evaluation/summary")
 def evaluation_summary(
+    st: StateDep,
     from_: str | None = Query(default=None, alias="from"),
     to: str | None = None,
     group_by: str = Query(default="camera"),
@@ -113,7 +114,6 @@ def evaluation_summary(
     from_ts = _time_bound(from_)
     to_ts = _time_bound(to, end_of_day=True)
     _check_time_range(from_ts, to_ts)
-    st = get_state()
     acc = EvaluationAccumulator(
         group_by=group_by, from_ts=from_ts or "", to_ts=to_ts or ""
     )
@@ -133,6 +133,7 @@ def evaluation_summary(
 
 @router.get("/evaluation/export")
 def evaluation_export(
+    st: StateDep,
     from_: str | None = Query(default=None, alias="from"),
     to: str | None = None,
     format: str = Query(default="csv"),
@@ -144,7 +145,6 @@ def evaluation_export(
     from_ts = _time_bound(from_)
     to_ts = _time_bound(to, end_of_day=True)
     _check_time_range(from_ts, to_ts)
-    st = get_state()
     limit = 5000
     incidents, total = st.db.search_incidents(
         from_ts=from_ts or None,

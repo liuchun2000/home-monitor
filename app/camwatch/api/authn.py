@@ -109,7 +109,7 @@ def make_auth_guard(settings: Settings) -> Callable[..., Any]:
     """构造 FastAPI HTTP 中间件函数（闭包绑定 create_app 时的 settings）。"""
 
     def _db() -> Any:
-        from .deps import get_state
+        from .state import get_state
 
         return get_state().db
 

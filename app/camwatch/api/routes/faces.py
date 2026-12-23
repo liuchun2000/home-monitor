@@ -11,7 +11,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from ...plugins import supports_face_library
-from ..deps import get_state
+from ..state import StateDep
 from ._common import _decode_upload_image
 
 router = APIRouter(prefix="/api")
@@ -83,8 +83,7 @@ class FaceAddIn(BaseModel):
 
 
 @router.get("/faces")
-def list_faces() -> dict[str, Any]:
-    st = get_state()
+def list_faces(st: StateDep) -> dict[str, Any]:
     lib = _face_library(st)
     people: dict[str, int] = {}
     if lib is not None:
@@ -180,8 +179,7 @@ def _face_photo_path(face_dir: str, name: str, filename: str) -> Path:
 
 
 @router.get("/faces/photo/{name}/{filename}")
-def face_photo(name: str, filename: str) -> FileResponse:
-    st = get_state()
+def face_photo(name: str, filename: str, st: StateDep) -> FileResponse:
     path = _face_photo_path(st.settings.face_dir, name, filename)
     media = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".bmp": "image/bmp", ".webp": "image/webp"}
     return FileResponse(path, media_type=media.get(path.suffix.lower(), "image/jpeg"))
@@ -189,8 +187,7 @@ def face_photo(name: str, filename: str) -> FileResponse:
 
 
 @router.delete("/faces/photo/{name}/{filename}")
-def delete_face_photo(name: str, filename: str) -> dict[str, Any]:
-    st = get_state()
+def delete_face_photo(name: str, filename: str, st: StateDep) -> dict[str, Any]:
     path = _face_photo_path(st.settings.face_dir, name, filename)
     path.unlink()
     # 删除后重建索引，让内存里的向量库立刻反映磁盘变化
@@ -210,8 +207,7 @@ def delete_face_photo(name: str, filename: str) -> dict[str, Any]:
 
 
 @router.post("/faces")
-def add_face(payload: FaceAddIn) -> dict[str, Any]:
-    st = get_state()
+def add_face(payload: FaceAddIn, st: StateDep) -> dict[str, Any]:
     face = _require_face_library(st, stub_message="演示模式不支持录入家人，请切换到真实模式后重试")
 
     images = payload.all_images()
@@ -277,8 +273,7 @@ def add_face(payload: FaceAddIn) -> dict[str, Any]:
 
 
 @router.post("/faces/reload")
-def reload_faces() -> dict[str, Any]:
-    st = get_state()
+def reload_faces(st: StateDep) -> dict[str, Any]:
     face = _require_face_library(
         st, stub_message="演示模式不支持修改家人库，请切换到真实模式后重试"
     )
@@ -294,9 +289,8 @@ class FaceRenameIn(BaseModel):
 
 
 @router.put("/faces/rename")
-def rename_face(payload: FaceRenameIn) -> dict[str, Any]:
+def rename_face(payload: FaceRenameIn, st: StateDep) -> dict[str, Any]:
     """给家人改名：磁盘目录 + 内存索引一起改（向量与姓名无关，无需重算）。"""
-    st = get_state()
     face = _require_face_library(
         st, stub_message="演示模式不支持修改家人库，请切换到真实模式后重试"
     )
@@ -313,9 +307,8 @@ def rename_face(payload: FaceRenameIn) -> dict[str, Any]:
 
 
 @router.delete("/faces/person/{name}")
-def delete_face_person(name: str) -> dict[str, Any]:
+def delete_face_person(name: str, st: StateDep) -> dict[str, Any]:
     """按人删除：删掉某位家人的全部照片及其人脸索引。"""
-    st = get_state()
     face = _require_face_library(
         st, stub_message="演示模式不支持修改家人库，请切换到真实模式后重试"
     )

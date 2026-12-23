@@ -22,9 +22,9 @@ from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Resp
 from .. import __version__
 from ..config import Settings
 from ..logrotate import SizeTotalRotatingFileHandler
-from .deps import get_state, set_state
 from .plugin_routes import discover_plugin_routes
 from .routes import router as api_router
+from .state import get_state, set_state
 
 logger = logging.getLogger(__name__)
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
@@ -95,7 +95,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         s = settings or Settings.load()
         configure_logging(s)
-        from .deps import build_state
+        from .bootstrap import build_state
 
         state = build_state(s)
         set_state(state)
