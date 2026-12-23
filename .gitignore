@@ -18,3 +18,8 @@ dist/
 .DS_Store
 # 本地配置
 .env
+
+# 覆盖率报告（pytest-cov / coverage）
+.coverage
+.coverage.*
+htmlcov/

@@ -135,7 +135,8 @@ cd app
 .venv/bin/python -m ruff check .
 .venv/bin/python -m mypy camwatch
 bash scripts/check_js.sh   # 前端 ES module 语法校验（需要 node；vendor 跳过）
-# 当前基线（2026-12-23）：331 collected, 330 passed, 1 skipped（需要真实 MQTT broker 的 --live 用例；examples 示例插件已真装；本机无 node 时前端语法用例会额外跳过）
+.venv/bin/python -m pytest -q --cov --cov-report=term-missing   # 覆盖率：当前基线 80.1%，CI 门禁 --cov-fail-under=79
+# 当前基线（2026-12-23）：334 collected, 333 passed, 1 skipped（需要真实 MQTT broker 的 --live 用例；examples 示例插件已真装；本机无 node 时前端语法用例会额外跳过）
 # mypy 当前覆盖 62 个文件（配置/契约/存储/api/streaming/vision）；pipeline 与 api/routes 待下批扩面
 
 # 有本机 MQTT broker 时手动补跑 --live 回环（默认 127.0.0.1:60102，可用 CAMWATCH_MQTT_HOST/PORT 覆盖）

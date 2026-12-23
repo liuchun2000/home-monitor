@@ -27,5 +27,6 @@ jobs:
       # --no-deps 避免联网与重装 requirements-dev.txt 中已锁定的依赖
       - run: pip install --no-deps -e ./app
       - run: pip install --no-deps ./examples/camwatch-plugin-demo
-      - run: pytest -q --durations=15
+      # 覆盖率门禁：基线见 app/docs/OVERVIEW_AND_DEPLOY.md §13；阈值略低于基线，防止回退
+      - run: pytest -q --durations=15 --cov --cov-report=term-missing --cov-fail-under=79
         working-directory: app
