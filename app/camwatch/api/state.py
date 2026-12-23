@@ -34,6 +34,7 @@ from ..vision.vlm import VlmAnalyzer
 from ..vision.vlm_executor import GlobalVlmExecutor
 
 if TYPE_CHECKING:
+    from ..ha import HaDiscoveryService
     from ..pets import PetPresenceService
     from ..sensors import SensorFusionService
 
@@ -95,6 +96,8 @@ class AppState:
     pets: PetPresenceService | None = None
     # M6：外部传感器输入与 VLM 融合（可选仓储能力 SensorRepository；缺席时 available=False）
     sensors: SensorFusionService | None = None
+    # M7：Home Assistant 原生集成（MQTT Discovery 发布；未启用时 running=False）
+    ha: HaDiscoveryService | None = None
 
     def component_status(self) -> dict[str, Any]:
         """真实可用性 + 插件可观测性：impls 反映实际生效实现，失败原因写进 errors。"""
@@ -180,6 +183,9 @@ class AppState:
             ("face_gate", self.face_gate_policy),
         ):
             _close_component(name, comp)
+        # M7：先停 HA Discovery 发布（退订事件并发离线可用性），再停传感器与宠物。
+        if self.ha is not None:
+            self.ha.close()
         # M6：先停传感器 MQTT 订阅，再停宠物后台评估线程、关闭总线与数据库。
         if self.sensors is not None:
             self.sensors.close()

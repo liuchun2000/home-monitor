@@ -21,6 +21,7 @@ from .config_parts._env import (  # noqa: F401  # 历史导出保持一致
     _load_dotenv,
     detect_local_network,
 )
+from .config_parts._ha import HaSettings
 from .config_parts._media import MediaSettings
 from .config_parts._notify import NotifySettings
 from .config_parts._pets import PetsSettings
@@ -48,6 +49,7 @@ class Settings(
     PetsSettings,
     ZonesSettings,
     SensorsSettings,
+    HaSettings,
 ):
     """聚合全部配置域；字段定义见 config_parts/ 对应 mixin。"""
 

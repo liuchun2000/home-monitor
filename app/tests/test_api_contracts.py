@@ -29,7 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 
 # --------------------------------------------------------------------------- 路由清单快照
-# 82 个端点的 (method, /api/path)。拆分前后必须完全一致；新增/删改会让它失败，
+# 83 个端点的 (method, /api/path)。拆分前后必须完全一致；新增/删改会让它失败，
 # 需人工确认后更新基线——这正是契约的意义。
 EXPECTED_ROUTES: set[tuple[str, str]] = {
     ("GET", "/api/health"),
@@ -78,6 +78,8 @@ EXPECTED_ROUTES: set[tuple[str, str]] = {
     ("POST", "/api/sensors/events"),
     ("GET", "/api/sensors/states"),
     ("DELETE", "/api/sensors/states/{space_id}/{sensor_id}"),
+    # M7：Home Assistant 原生集成（MQTT Discovery 手动刷新）
+    ("POST", "/api/ha/discovery/refresh"),
     ("GET", "/api/dashboard"),
     ("PUT", "/api/dashboard"),
     ("GET", "/api/meta/defaults"),
@@ -135,13 +137,13 @@ def _route_snapshot() -> set[tuple[str, str]]:
 
 
 def test_contract_route_registry() -> None:
-    """路由清单：82 个端点的 (method, path) 完整且不变。"""
+    """路由清单：83 个端点的 (method, path) 完整且不变。"""
     snap = _route_snapshot()
     missing = EXPECTED_ROUTES - snap
     extra = snap - EXPECTED_ROUTES
     assert not missing, f"拆分/改动中丢失的路由: {sorted(missing)}"
     assert not extra, f"出现未登记的新路由（确认后更新基线）: {sorted(extra)}"
-    assert len(snap) == 82, f"端点总数应为 82，实际 {len(snap)}"
+    assert len(snap) == 83, f"端点总数应为 83，实际 {len(snap)}"
 
 
 # --------------------------------------------------------------------------- 响应结构快照

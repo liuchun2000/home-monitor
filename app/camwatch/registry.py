@@ -711,6 +711,13 @@ def _build_mqtt_notifier(settings: Any) -> Any:
     return build_notifier(settings)
 
 
+def _build_ha_notifier(settings: Any) -> Any:
+    """M7 Home Assistant 服务通知通道：URL/TOKEN 未配置时返回 NoopNotifier。"""
+    from .ha import build_ha_notifier
+
+    return build_ha_notifier(settings)
+
+
 def _build_three_band_gate(settings: Any) -> Any:
     """默认人脸门控策略：三档分区（不依赖重视觉库）。"""
     from .pipeline.worker_parts._gate_policy import ThreeBandPolicy
@@ -772,6 +779,7 @@ register("vlm", "openai_compatible", _build_vlm_client)
 register("pose", "yolo", _build_yolo_pose)
 register("face", "insightface", _build_insightface)
 register("notifier", "mqtt", _build_mqtt_notifier)
+register("notifier", "ha", _build_ha_notifier)
 register("face_gate", "three_band", _build_three_band_gate)
 register("notify_policy", "default", _build_default_notify_policy)
 register("stream", "video", _build_video_stream)

@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 
 from ... import __version__
 from ...db import DASHBOARD_MAX_CAMERAS
+from ...ha import ha_discovery_stats, ha_notifier_stats
 from ...rule_specs import (
     DEFAULT_PROMPT,
     DEFAULT_VLM_SCHEMA,
@@ -73,6 +74,15 @@ def _health_payload(st: AppState) -> dict[str, Any]:
             "enabled": bool(getattr(st.settings, "sensor_fusion_enabled", True)),
             "fusion_enabled": bool(getattr(st.settings, "sensor_fusion_enabled", True)),
         }
+    ha_svc = getattr(st, "ha", None)
+    ha_info: dict[str, Any]
+    if ha_svc is not None:
+        ha_info = ha_svc.stats()
+    else:
+        ha_info = {
+            "discovery": ha_discovery_stats(st.settings),
+            "notify": ha_notifier_stats(getattr(st, "notifier", None), st.settings),
+        }
     return {
         "ok": True,
         "stub": st.stub,
@@ -133,6 +143,8 @@ def _health_payload(st: AppState) -> dict[str, Any]:
         },
         # M6：外部传感器输入与融合（可选仓储能力 + 开关 + 计数 + MQTT 订阅状态）
         "sensors": sensors_info,
+        # M7：Home Assistant 原生集成（MQTT Discovery 发布状态 + HA 服务通知通道统计）
+        "home_assistant": ha_info,
     }
 
 

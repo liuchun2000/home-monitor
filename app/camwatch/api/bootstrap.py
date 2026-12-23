@@ -539,6 +539,11 @@ def build_state(settings: Settings | None = None, *, db: Storage | None = None) 
         s, db, event_bus, worker_lookup=lambda: supervisor.workers
     )
     sensors.start()
+    # M7：Home Assistant 原生集成：MQTT Discovery 发布（默认关；复用 MQTT 连接配置）+ 事件订阅推送。
+    from ..ha import HaDiscoveryService
+
+    ha = HaDiscoveryService(s, db, event_bus, notifier=notifier)
+    ha.start()
     return AppState(
         s, db, detector, vlm_for_workers, supervisor, stub, pose, face,
         face_gate_policy=face_gate_policy, notifier=notifier,
@@ -558,4 +563,5 @@ def build_state(settings: Settings | None = None, *, db: Storage | None = None) 
         component_guards=assembler.component_guards,
         pets=pets,
         sensors=sensors,
+        ha=ha,
     )

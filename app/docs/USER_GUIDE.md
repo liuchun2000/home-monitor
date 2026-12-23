@@ -348,7 +348,7 @@ face_gate.acme = "acme_camwatch:build_face_gate"
 事件订阅、通知多通道与契约 1.5 运维能力：
 
 - **事件订阅**：第三方包通过 `camwatch.events` entry_points 注册 `<event>.<name>` 处理器（入口值指向可调用对象，如 `incident.acme = "acme_camwatch.events:on_incident"`）。事件落库后经进程内 `EventBus` 派发：宿主通知策略优先级 100 先裁决，第三方默认 0 随后执行（`camwatch_priority` 可调）；`camwatch_contract` 可写在模块或 handler 上。加载失败/契约不兼容记入 `/api/health` 的 `plugins.event_errors`，已订阅清单见 `plugins.event_subscribers`；`camwatch --check` 输出「事件订阅（camwatch.events）」段落。详见 [PLUGIN_DEVELOPMENT.md](PLUGIN_DEVELOPMENT.md) §6。
-- **通知器多通道广播**：`CAMWATCH_NOTIFIER_IMPLS=mqtt,acme`（逗号分隔有序列表，与 `CAMWATCH_NOTIFIER_IMPL` 互斥）；先经通知策略裁决一次，再 fan-out 到各通道，失败通道跳过不影响其它通道。
+- **通知器多通道广播**：`CAMWATCH_NOTIFIER_IMPLS=mqtt,acme`（逗号分隔有序列表，与 `CAMWATCH_NOTIFIER_IMPL` 互斥）；先经通知策略裁决一次，再 fan-out 到各通道，失败通道跳过不影响其它通道。内置通道除 `mqtt` 外新增 `ha`（Home Assistant REST 服务通知，见 §5.10）。
 - **多实现 failover（detector / vlm）**：`CAMWATCH_DETECTOR_IMPLS` / `CAMWATCH_VLM_IMPLS`（逗号分隔有序链，与对应 `*_IMPL` 互斥）；主实现异常、返回值违约或熔断时自动切换下一个，全部失败退回默认实现；`/api/health` 的 `components.guards` 显示当前活跃与切换次数。
 - **组件守卫与白名单**：组件调用受 `ComponentGuard` 保护，连续失败熔断并按安全默认值降级（`CAMWATCH_COMPONENT_GUARD_THRESHOLD/COOLDOWN_S/CLOSE_TIMEOUT_S`）；`CAMWATCH_PLUGIN_ALLOWLIST` 可只放行指定 `camwatch.components` / `camwatch.events` 入口（逗号分隔入口名或前缀，`*` 全放行）。
 - **按摄像头覆盖**：摄像头 JSON 的 `component_overrides: {kind: impl}` 可对 `stream` / `tracker` / `clip_encoder` / `pose` / `face` / `face_gate` 按路指定实现（未知 kind 或未安装实现保存时返回 400），无需重启即随管道重建生效。
@@ -446,6 +446,23 @@ face_gate.acme = "acme_camwatch:build_face_gate"
 - **状态与历史**：页面顶部列表显示各传感器最新状态（空间、区域、类型、状态、来源、更新时间），点「清除状态」`DELETE /api/sensors/states/{space_id}/{sensor_id}` 删除最新状态（保留历史）并同步清空运行中 worker 的传感器上下文；下方「事件历史」显示最近 100 条读数（时间、空间、传感器、类型、状态、来源，迟到读数仅入历史不更新状态）。删除空间时级联清理该空间的传感器状态与历史。
 - **与规则融合**：`CAMWATCH_SENSOR_FUSION_ENABLED=1`（默认开）时，读数按「同空间 + 启用同类型区域绑定 + 启用 schedule 规则」镜像到 worker 运行态：`active`（`wet`/`open`）或状态翻转会触发强制复核（跳过画面无变化门控）；VLM 判定后若传感器 active 而 VLM 未命中则强制命中（`evidence.verdict.raw.sensor_fusion.override=true` 保留原判）；传感器关闭而 VLM 命中保留事件并标注 `conflict`；结论写入 `evidence.gates.sensor`。设 `0` 时只记录状态/历史，不参与判定。
 - 存储后端未实现可选 `SensorRepository` 能力时，传感器接口返回 503、`/api/health` 的 `sensors.available=false`，融合与状态恢复跳过；内置 SQLite 已实现（schema v6）。
+
+### 5.10 Home Assistant 集成（M7）
+
+Home Assistant 原生集成分「自动发现」与「服务通知」两部分，均默认关闭，配置在 `.env` 中并在重启后生效：
+
+- **MQTT Discovery（自动发现）**：在 HA 中启用 MQTT 集成并让本应用可连到同一 broker（复用 `CAMWATCH_MQTT_HOST/PORT/USERNAME/PASSWORD`），设置 `CAMWATCH_HA_DISCOVERY_ENABLED=1`。应用连接后会发布 retained 发现配置：
+  - 每个外部传感器一个 `binary_sensor` 实体（`device_class` 水浸为 `moisture`、门窗为 `window`，状态 `ON`/`OFF`，属性含 `space_id`/`sensor_id`/`kind`/`state` 等；实体 id 取自 `CAMWATCH_HA_NODE_ID`、空间与传感器标识）。
+  - 一个 `event` 实体（HA 2024.8+ 支持）承载事件，`event_type` 为规则 id（如 `fall`、`window_open`），`event_types` 来自数据库规则列表（缺省回退预置 5 类），出现新事件类型时自动补发。
+  - availability 主题 `camwatch/ha/<node>/availability`：连接在线 `online`，进程异常断开由遗嘱消息标为 `offline`；正常关停发布 `offline`。所有配置/状态以 QoS 1 retain 发布。
+  - 实体路径：发现配置主题 `<CAMWATCH_HA_DISCOVERY_PREFIX>/binary_sensor/<node>/<object_id>/config` 与 `<prefix>/event/<node>/<object_id>/config`，状态主题 `camwatch/ha/<node>/sensor/<space>/<sensor>/state` 与 `camwatch/ha/<node>/incident/state`。
+  - 需要强制重发或清理已删除传感器的旧 retained 主题时调用 `POST /api/ha/discovery/refresh`（未启用返回 400，未连接返回 503）。
+- **HA 服务通知（`notifier.ha`）**：设置 `CAMWATCH_HA_URL`（如 `http://homeassistant.local:8123`）与 `CAMWATCH_HA_TOKEN`（HA 长期访问令牌）后，可将 `notifier` 设为 `ha` 或加入多通道广播：
+  - 单通道：`CAMWATCH_NOTIFIER_IMPL=ha`；多通道：`CAMWATCH_NOTIFIER_IMPLS=mqtt,ha`（与单实现互斥）。
+  - 通知调用 `POST <URL>/api/services/<domain>/<service>`，默认 `CAMWATCH_HA_NOTIFY_SERVICE=persistent_notification.create`（可改为 `notify.mobile_app_xxx` 等），`CAMWATCH_HA_NOTIFY_TIMEOUT_S` 默认 5 秒；请求失败只计数并记录 `last_error`，不影响其它通知通道。
+  - `CAMWATCH_HA_URL` 或 `CAMWATCH_HA_TOKEN` 为空时该通道自动退回空操作，不报错；令牌不会出现在 `/api/health` 统计、错误或日志中。
+- **可观测**：`/api/health` 的 `home_assistant` 段含 `discovery`（enabled/running/connected/prefix/node_id/availability_topic/entities/published/errors/last_error）与 `notify`（enabled/service/url_configured/token_configured/published/failed/last_error/last_ok_ts）。
+- **边界**：不提供 HACS custom component，也不自动创建/管理 HA 令牌与账号；HA 侧需自行启用 MQTT 集成与创建长期令牌。
 
 ---
 
@@ -833,6 +850,13 @@ curl -s localhost:8080/api/faces | python3 -m json.tool
 | `CAMWATCH_SENSOR_MQTT_TOPIC_PREFIX` | `camwatch/sensor` | 传感器 MQTT 主题前缀（`<前缀>/<space_id>/<sensor_id>` 等，自动去首尾 `/`） |
 | `CAMWATCH_SENSOR_MQTT_CLIENT_ID` | `camwatch-sensor` | 传感器 MQTT 订阅客户端 ID |
 | `CAMWATCH_SENSOR_MQTT_QOS` | `1` | 传感器 MQTT 订阅 QoS（0~2） |
+| `CAMWATCH_HA_DISCOVERY_ENABLED` | `0` | M7 Home Assistant MQTT Discovery 开关（开启且 MQTT 可用时发布传感器/事件实体与 availability，默认关） |
+| `CAMWATCH_HA_DISCOVERY_PREFIX` | `homeassistant` | M7 HA Discovery 主题前缀（自动去首尾 `/`） |
+| `CAMWATCH_HA_NODE_ID` | `camwatch` | M7 节点标识（实体 `unique_id` 与 `camwatch/ha/<node>/*` 主题路径；非法字符归一化为 `_`） |
+| `CAMWATCH_HA_URL` | 空 | M7 Home Assistant 基地址（如 `http://homeassistant.local:8123`；留空则 `notifier.ha` 退回 Noop） |
+| `CAMWATCH_HA_TOKEN` | 空 | M7 HA 长期令牌（Bearer；留空则 `notifier.ha` 退回 Noop，令牌不写入统计/错误/日志） |
+| `CAMWATCH_HA_NOTIFY_SERVICE` | `persistent_notification.create` | M7 HA 通知服务（`<domain>.<service>` 或 `<domain>/<service>`，非法值启动/`--check` 报错） |
+| `CAMWATCH_HA_NOTIFY_TIMEOUT_S` | `5` | M7 HA 通知 REST 请求超时秒数（0.5~60） |
 
 回滚 P1 增强无需改代码：
 
@@ -859,7 +883,7 @@ CAMWATCH_VLM_KEEPALIVE_INTERVAL=0  # P5：VLM 期间不再续帧
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/` | 单页管理界面 |
-| GET | `/api/health` | 运行模式 / 健康与组件状态（`components` 含 `contract_version`、实际生效 `impls`、`contracts`、`available`、`capabilities`、`errors`；`plugins` 含第三方路由 `routes`/`errors` 与事件订阅 `event_subscribers`/`event_errors`；`pets` 含 `available`/`enabled`/`resolver`/`observations`/`emitted`/`resolver_errors`/`last_error`；`zones` 含 `available`/`zones`/`bindings`/`states`/`error`/`roi_enabled`/`rule_state_persist`；`sensors` 含 `available`/`enabled`/`fusion_enabled`/`repository_error`/`states`/`events`/`ingested`/`stale`/`emitted`/`fusion_forced`/`last_error`/`last_ingest_ts`/`mqtt`）/ 预览与存储录制状态 / VLM 队列 / 版本 |
+| GET | `/api/health` | 运行模式 / 健康与组件状态（`components` 含 `contract_version`、实际生效 `impls`、`contracts`、`available`、`capabilities`、`errors`；`plugins` 含第三方路由 `routes`/`errors` 与事件订阅 `event_subscribers`/`event_errors`；`pets` 含 `available`/`enabled`/`resolver`/`observations`/`emitted`/`resolver_errors`/`last_error`；`zones` 含 `available`/`zones`/`bindings`/`states`/`error`/`roi_enabled`/`rule_state_persist`；`sensors` 含 `available`/`enabled`/`fusion_enabled`/`repository_error`/`states`/`events`/`ingested`/`stale`/`emitted`/`fusion_forced`/`last_error`/`last_ingest_ts`/`mqtt`；`home_assistant` 含 `discovery` 与 `notify` 统计）/ 预览与存储录制状态 / VLM 队列 / 版本 |
 | GET | `/api/health/alerts` | 健康告警（摄像头离线/画面卡死/VLM 不可达/磁盘水位） |
 | GET | `/api/plugins` | 已挂载的第三方插件路由与前端面板清单（`camwatch.routes` entry_points，挂载前缀 `/api/plugins/<name>`） |
 | GET | `/api/status` | 各摄像头运行状态（含 per-rule、VLM 队列、通知策略态） |
@@ -920,6 +944,7 @@ CAMWATCH_VLM_KEEPALIVE_INTERVAL=0  # P5：VLM 期间不再续帧
 | GET / POST | `/api/sensors/events` | 传感器读数历史（可选 `space_id`/`zone_id`/`sensor_id`/`kind`/`limit` 1~1000，默认 100，按时间倒序）/ 上报读数（字段校验失败 422，空间/区域引用或类型不匹配 400，迟到读数 `stale=true` 仅留历史不派发） |
 | GET | `/api/sensors/states` | 传感器最新状态列表（可选 `space_id`/`zone_id`/`kind`，按更新时间倒序） |
 | DELETE | `/api/sensors/states/{space_id}/{sensor_id}` | 删除传感器最新状态（保留历史读数）并同步清空运行中 worker 的传感器上下文 |
+| POST | `/api/ha/discovery/refresh` | Home Assistant MQTT Discovery 全量重发实体/状态并清理失效 retained 主题（未启用 400；未连接或发布失败 503） |
 
 `PUT` 为局部更新：只覆盖请求中出现的字段，`id`、`created_at` 不可修改。
 
@@ -935,11 +960,11 @@ cd app
 .venv/bin/python -m ruff check .
 .venv/bin/python -m mypy camwatch
 .venv/bin/python -m pytest -q --cov --cov-report=term-missing   # 覆盖率基线 90.9%，CI 门禁 --cov-fail-under=89
-# 当前基线（2026-12-24）：576 collected, 575 passed, 1 skipped（需要真实 MQTT broker 的 --live 用例；examples 示例插件已真装；本机无 node 时前端语法用例会额外跳过）
+# 当前基线（2026-12-24）：587 collected, 586 passed, 1 skipped（需要真实 MQTT broker 的 --live 用例；examples 示例插件已真装；本机无 node 时前端语法用例会额外跳过）
 # 或指定文件：
 .venv/bin/python -m pytest -q tests/test_pipeline.py tests/test_pose_face.py \
   tests/test_prefetch_roi.py tests/test_recording.py tests/test_notify_policy.py \
-  tests/test_search_eval.py tests/test_api.py tests/test_p0_p1_fixes.py tests/test_pets.py tests/test_zones.py tests/test_sensors.py
+  tests/test_search_eval.py tests/test_api.py tests/test_p0_p1_fixes.py tests/test_pets.py tests/test_zones.py tests/test_sensors.py tests/test_ha_integration.py
 ```
 
 **链路验证顺序**（真实模式）：

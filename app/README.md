@@ -28,7 +28,8 @@ OpenCV 拉流取帧 → YOLO 关联物检测 → 确定性初筛（姿态 / 人�
 | 宠物丢失跨摄像头状态机（按空间+物种，`pet_lost`/`pet_returned`） | 已实现（可选 `PetRepository` 仓储能力；个体 re-ID 为 `camwatch.pet_reid` 插件扩展点，内置物种级） |
 | 窗户/漏水空间级 ROI、规则状态持久化 | 已实现（区域多边形按摄像头+规则绑定裁剪、schedule 状态跨重启延续） |
 | 水浸/门窗传感器 HTTP/MQTT 输入与 VLM 融合 | 已实现（可选 `SensorRepository` 仓储能力；`POST /api/sensors/events` 或 MQTT 订阅，active 强制复核/覆盖未命中、冲突标注；默认融合开、MQTT 订阅默认关） |
-| 其它传感器协议直连、Home Assistant 原生集成 | 未实现（可经 Zigbee/Z-Wave/HA 转 MQTT 发布到 `<topic_prefix>/<space_id>/<sensor_id>`） |
+| 其它传感器协议直连 | 未实现（可经 Zigbee/Z-Wave/HA 转 MQTT 发布到 `<topic_prefix>/<space_id>/<sensor_id>`） |
+| Home Assistant 原生集成 | 已实现（可选，默认关：MQTT Discovery 暴露传感器 `binary_sensor` 与事件 `event` 实体并支持 `POST /api/ha/discovery/refresh`；内置 `notifier.ha` 调用 HA REST 服务通知；不提供 HACS custom component） |
 | 7×24 连续录像、多用户/角色/HTTPS/CSRF、凭据加密、人脸活体 | 未内置 / 未实现（连续录像可另开 MediaMTX 录像） |
 
 完整状态表见 [docs/OVERVIEW_AND_DEPLOY.md §2](docs/OVERVIEW_AND_DEPLOY.md)。
@@ -80,7 +81,7 @@ camwatch --check                       # 与 python -m camwatch.cli --check 等�
 camwatch
 ```
 
-`pyproject.toml` 以兼容范围（`>=x,<y`）声明依赖而不精确钉版，便于与第三方插件共享依赖环境；可复现的精确版本由带 hash 的锁文件保证：`requirements-runtime.lock`（核心运行时，不含重依赖）与 `requirements-dev.lock`（核心 + pytest/ruff/mypy，CI 使用），二者由 `scripts/update_locks.sh` 生成并固定解析结果（`--check` 校验漂移）。`requirements.txt` 保留为真实模式全量运行时依赖清单（含 ultralytics/torch，Docker 使用，版本与当前锁一致）。十类组件（detector/vlm/pose/face/notifier/face_gate/notify_policy + 1.2 新增的 stream/tracker/clip_encoder）可按 `CAMWATCH_<KIND>_IMPL` 经 `camwatch/registry.py` 与 `camwatch.plugins` 公开契约扩展（指南见 [docs/PLUGIN_DEVELOPMENT.md](docs/PLUGIN_DEVELOPMENT.md)），其中 `face_gate` 为人脸门控判定策略（默认 `three_band`）、`notify_policy` 为通知策略（默认 `default`：静默/去重/摘要），`notifier` 另支持多通道广播 `CAMWATCH_NOTIFIER_IMPLS`；契约 1.5 新增 `CAMWATCH_DETECTOR_IMPLS`/`CAMWATCH_VLM_IMPLS` 多实现 failover、运行期 `ComponentGuard` 返回值校验与熔断、`CAMWATCH_PLUGIN_ALLOWLIST` 插件白名单、`Camera.component_overrides` 按摄像头覆盖，以及 `POST /api/admin/components/reload` 组件热重载；第三方插件路由通过 `camwatch.routes` entry_points 挂到 `/api/plugins/<name>`（可带前端面板），事件落库后可从 `camwatch.events` entry_points 订阅（`<event>.<name>`，契约 1.4，`/api/health` 的 `plugins.event_subscribers` / `event_errors` 可观测，`camwatch --check` 预检），宠物个体 re-ID 可注册 `camwatch.pet_reid` entry_points（`CAMWATCH_PET_REID_IMPL=<name>`，默认物种级），主仓内新路由域放入 `camwatch/api/routes/` 即自动发现。
+`pyproject.toml` 以兼容范围（`>=x,<y`）声明依赖而不精确钉版，便于与第三方插件共享依赖环境；可复现的精确版本由带 hash 的锁文件保证：`requirements-runtime.lock`（核心运行时，不含重依赖）与 `requirements-dev.lock`（核心 + pytest/ruff/mypy，CI 使用），二者由 `scripts/update_locks.sh` 生成并固定解析结果（`--check` 校验漂移）。`requirements.txt` 保留为真实模式全量运行时依赖清单（含 ultralytics/torch，Docker 使用，版本与当前锁一致）。十类组件（detector/vlm/pose/face/notifier/face_gate/notify_policy + 1.2 新增的 stream/tracker/clip_encoder）可按 `CAMWATCH_<KIND>_IMPL` 经 `camwatch/registry.py` 与 `camwatch.plugins` 公开契约扩展（指南见 [docs/PLUGIN_DEVELOPMENT.md](docs/PLUGIN_DEVELOPMENT.md)），其中 `face_gate` 为人脸门控判定策略（默认 `three_band`）、`notify_policy` 为通知策略（默认 `default`：静默/去重/摘要），`notifier` 另支持多通道广播 `CAMWATCH_NOTIFIER_IMPLS`（内置通道 `mqtt` 与新增 `ha`）；契约 1.5 新增 `CAMWATCH_DETECTOR_IMPLS`/`CAMWATCH_VLM_IMPLS` 多实现 failover、运行期 `ComponentGuard` 返回值校验与熔断、`CAMWATCH_PLUGIN_ALLOWLIST` 插件白名单、`Camera.component_overrides` 按摄像头覆盖，以及 `POST /api/admin/components/reload` 组件热重载；第三方插件路由通过 `camwatch.routes` entry_points 挂到 `/api/plugins/<name>`（可带前端面板），事件落库后可从 `camwatch.events` entry_points 订阅（`<event>.<name>`，契约 1.4，`/api/health` 的 `plugins.event_subscribers` / `event_errors` 可观测，`camwatch --check` 预检），宠物个体 re-ID 可注册 `camwatch.pet_reid` entry_points（`CAMWATCH_PET_REID_IMPL=<name>`，默认物种级），主仓内新路由域放入 `camwatch/api/routes/` 即自动发现。
 
 ### 一键部署（Docker Compose：应用 + MediaMTX + Ollama + 可选 MQTT）
 
@@ -135,6 +136,7 @@ app/
     ├── zones.py               空间级区域 ROI（多边形裁剪/绑定刷新）与 schedule 规则状态持久化
     ├── sensors.py             外部传感器输入与 VLM 规则融合（SensorFusionService / ZoneEvaluator / fuse_verdict）
     ├── sensor_mqtt.py         传感器 MQTT 订阅器与主题解析（默认关）
+    ├── ha.py                  Home Assistant 原生集成（MQTT Discovery 发布/清理 + HA REST 服务通知 notifier.ha）
     ├── api/                    FastAPI 入口（main.py）、状态（state.py）、装配（bootstrap.py）、路由（routes/）与插件路由
     ├── web/                    单页界面（index.html + static/modules/*.js + hls.min.js）
     └── cli.py                  启动器与 --check
@@ -150,8 +152,8 @@ cd app
 .venv/bin/python -m mypy camwatch
 bash scripts/check_js.sh   # 前端 ES module 语法校验（需要 node；vendor 跳过）
 .venv/bin/python -m pytest -q --cov --cov-report=term-missing   # 覆盖率：当前基线 90.9%（线程时序小幅抖动），CI 门禁 --cov-fail-under=89
-# 当前基线（2026-12-24）：576 collected, 575 passed, 1 skipped（需要真实 MQTT broker 的 --live 用例；examples 示例插件已真装；本机无 node 时前端语法用例会额外跳过）
-# mypy 覆盖全部 122 个生产文件（pipeline/vision/streaming/api/routes 均纳入，仅排除 tests）
+# 当前基线（2026-12-24）：587 collected, 586 passed, 1 skipped（需要真实 MQTT broker 的 --live 用例；examples 示例插件已真装；本机无 node 时前端语法用例会额外跳过）
+# mypy 覆盖全部 125 个生产文件（pipeline/vision/streaming/api/routes 均纳入，仅排除 tests）
 
 # 有本机 MQTT broker 时手动补跑 --live 回环（默认 127.0.0.1:60102，可用 CAMWATCH_MQTT_HOST/PORT 覆盖）
 .venv/bin/python tests/test_mqtt_notify.py --live
