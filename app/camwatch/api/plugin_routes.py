@@ -115,8 +115,8 @@ def _normalize_plugin_name(raw: str) -> tuple[str | None, str]:
     return name, ""
 
 
-def _validate_router(router_obj: Any, name: str) -> bool:
-    """校验插件 router 的路径安全边界与路由冲突，返回是否提供 GET /ui.js。
+def _validate_router(router_obj: Any, name: str) -> tuple[APIRouter, bool]:
+    """校验插件 router 的路径安全边界与路由冲突，返回 (router, 是否提供 GET /ui.js)。
 
     规则：
       - 必须是 APIRouter 且至少注册一条路由；
@@ -149,7 +149,7 @@ def _validate_router(router_obj: Any, name: str) -> bool:
             seen.add(key)
         if path == UI_ENTRY_SUFFIX and "GET" in methods:
             ui_ready = True
-    return ui_ready
+    return router_obj, ui_ready
 
 
 def _validate_ui(ui: Any, name: str, *, ui_route_ready: bool) -> dict[str, Any]:
@@ -211,8 +211,7 @@ def discover_plugin_routes() -> APIRouter:
         ep = eps[0]
         try:
             mod = ep.load()
-            router_obj = getattr(mod, "router", None)
-            ui_route_ready = _validate_router(router_obj, name)
+            router_obj, ui_route_ready = _validate_router(getattr(mod, "router", None), name)
             declared = registry.contract_of(mod) or registry.contract_of(router_obj)
             ok, reason = registry.check_contract(declared)
             if not ok:
