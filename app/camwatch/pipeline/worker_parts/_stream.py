@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from ...contracts import StreamHealthConfig
 from ...models import PipelineState, TriggerMode
 from .._worker_common import RuleRuntime, WorkerBase, logger
 
@@ -55,21 +56,34 @@ class StreamMixin(WorkerBase):
         return stream
 
 
+    def _stream_health_config(self) -> StreamHealthConfig:
+        """当前路生效的健康参数快照（摄像头级寿命优先于全局）。"""
+        return StreamHealthConfig(
+            max_age_s=self._stream_max_age_s(),
+            max_consecutive_failures=int(self.settings.stream_max_consecutive_failures),
+            failure_burst=int(self.settings.stream_failure_burst),
+            failure_window_s=float(self.settings.stream_failure_window_s),
+            frozen_timeout_s=float(self.settings.stream_frozen_timeout_s),
+        )
+
     def _tune_stream(self, stream: Any) -> None:
-        """把健康判定参数套到任意流实现上（含测试注入的假流，缺失属性就跳过）。"""
+        """把健康参数交给流源可选的公开能力 ``configure_health(config)``。
+
+        不再对任意流源 ``setattr`` 强灌内部字段（这层隐式依赖已收口到
+        ``ConfigurableStreamSource`` 可选协议）；未实现该能力的第三方流源保持自身默认配置。
+        """
         if stream is None:
             return
-        for attr, value in (
-            ("max_age_s", self._stream_max_age_s()),
-            ("max_consecutive_failures", self.settings.stream_max_consecutive_failures),
-            ("failure_burst", self.settings.stream_failure_burst),
-            ("failure_window_s", self.settings.stream_failure_window_s),
-            ("frozen_timeout_s", self.settings.stream_frozen_timeout_s),
-        ):
-            try:
-                setattr(stream, attr, value)
-            except Exception:  # noqa: BLE001 - 假流可能不允许赋值，忽略即可
-                pass
+        configure = getattr(stream, "configure_health", None)
+        if not callable(configure):
+            return
+        try:
+            configure(self._stream_health_config())
+        except Exception as exc:  # noqa: BLE001 - 调参失败不该阻断取帧
+            logger.warning(
+                "流源 %s 应用健康参数失败（保持其默认配置）: %s",
+                getattr(stream, "name", type(stream).__name__), exc,
+            )
 
 
     def _stream_health(self) -> dict[str, Any]:

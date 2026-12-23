@@ -55,7 +55,7 @@ REST 路由与事件订阅同样走 entry_points，不改主仓代码：
 
 **可选仓储能力**：`camwatch.storage.protocols.PetRepository`（M4 宠物状态机）、`ZoneRepository`（M5 空间级区域 ROI 与规则状态持久化）与 `SensorRepository`（M6 外部传感器读数与状态）都是 `@runtime_checkable` 的可选能力协议，**不并入** `Storage` 必选协议；第三方自定义存储只要满足 `Storage` 即可通过装配校验，未实现可选能力时对应功能降级（`/api/pets*`、`/api/zones*` 或 `/api/sensors*` 返回 503，`/api/health` 对应段落 `available=false`），不影响其余链路。
 
-工厂参数类型注解请使用只读视图协议 `SettingsView` / `CameraView` / `IncidentView` / `NotificationPolicyView`（宿主实际传入的内部对象结构化满足这些视图），不要直接导入 `camwatch.config.Settings` / `camwatch.models.Camera` / `Incident` / `NotificationPolicy`。宠物 re-ID 解析器的入参使用只读视图 `PetObservationView`，协议为 `PetIdentityResolver`（均从 `camwatch.plugins` / `camwatch.contracts` 导入，见 §6.1）。
+工厂参数类型注解请使用只读视图协议 `SettingsView` / `CameraView` / `IncidentView` / `NotificationPolicyView`（宿主实际传入的内部对象结构化满足这些视图），不要直接导入 `camwatch.config.Settings` / `camwatch.models.Camera` / `Incident` / `NotificationPolicy`。宠物 re-ID 解析器的入参使用只读视图 `PetObservationView`，协议为 `PetIdentityResolver`（均从 `camwatch.plugins` / `camwatch.contracts` 导入，见 §6.1）。`FaceGateContext` 各字段同样只暴露公开契约/只读视图：`fa: FaceAssessmentView`、`hits: list[Detection]`、`rule: FaceRuleView`、`settings: SettingsView`、`id_dec: IdentityDecisionView | None`（锚点见 `IdentityAnchorView`），第三方门控策略无需导入内部模型。
 
 ```python
 from camwatch.plugins import (
@@ -64,8 +64,8 @@ from camwatch.plugins import (
     Detector, Detection, TrackableDetector,
     VlmAnalyzer, VlmVerdict,
     PoseEstimator, FallAssessment,
-    FaceRecognizer, FaceAssessment, FaceLibrary, supports_face_library,
-    StreamSource, Tracker, ClipEncoder,
+    FaceRecognizer, FaceAssessment, FaceAssessmentView, FaceLibrary, supports_face_library,
+    StreamSource, ConfigurableStreamSource, StreamHealthConfig, Tracker, ClipEncoder,
     Notifier, NotifyPolicy, NotifyDecision,
     FaceGatePolicy, FaceGateContext, FaceGateDecision, FaceGateLog, FaceDecision,
     PluginConfig, plugin_config, plugin_env_key,
@@ -129,7 +129,7 @@ debug = cfg.get_bool("debug", False)
 | `notifier` | `CAMWATCH_NOTIFIER_IMPL` | `mqtt` | `publish(incident: IncidentView) -> bool`、`close()` | 经 `PolicyNotifier` 包装 |
 | `face_gate` | `CAMWATCH_FACE_GATE_IMPL` | `three_band` | `decide(ctx) -> FaceGateDecision` | 进程级单例，演示模式也生效 |
 | `notify_policy` | `CAMWATCH_NOTIFY_POLICY_IMPL` | `default` | `bind(publish: Callable[[IncidentView], bool])`、`decide(incident: IncidentView, policy: NotificationPolicyView) -> NotifyDecision`、`flush_due(now_mono=None) -> int`、`describe(camera_id, policy: NotificationPolicyView) -> dict`、`close()` | 进程级单例，经 `PolicyNotifier` 包装，演示模式也生效 |
-| `stream` | `CAMWATCH_STREAM_IMPL` | `video` | `read(*, latest=True)`、`close()`、`health() -> dict`（可选 `ensure_fresh`），见 `StreamSource` | 每路摄像头独立构造，演示模式固定合成流 |
+| `stream` | `CAMWATCH_STREAM_IMPL` | `video` | `read(*, latest=True)`、`close()`、`health() -> dict`（可选 `ensure_fresh` / `configure_health(StreamHealthConfig)`），见 `StreamSource` | 每路摄像头独立构造，演示模式固定合成流 |
 | `tracker` | `CAMWATCH_TRACKER_IMPL` | `yolo` | `track(frame, *, persist=True) -> list[Detection]`，见 `Tracker` | `CAMWATCH_TRACK_ENABLED=1` 且该路开启跟踪时构造 |
 | `clip_encoder` | `CAMWATCH_CLIP_ENCODER_IMPL` | `ffmpeg` | `write(frame)`、`close()`，见 `ClipEncoder` | 每个事件录像片段独立构造 |
 
@@ -146,9 +146,9 @@ debug = cfg.get_bool("debug", False)
 - **Detector / TrackableDetector**：帧为 OpenCV BGR `numpy.ndarray`；`Detection(class_name, confidence, bbox=(x1,y1,x2,y2), track_id=-1)`。若要支持跨帧身份跟踪（`CAMWATCH_TRACK_ENABLED=1`），组件需额外实现 `track(frame, *, persist=True) -> list[Detection]` 并填充 `track_id`；否则 camwatch 会**关闭该路跟踪并告警，绝不会静默回退到内置 YOLO 检测器**。
 - **VlmAnalyzer**：`frames` 为 BGR 帧列表，`schema` 为规则声明的 JSON Schema；需返回 `VlmVerdict(is_event, confidence, reason, raw, ...)`。失败时务必按语义填写 `error`、`error_class`（`http_transient` / `http_permanent` / `network` / `parse` / `config` / `contract_mismatch` / `queue_*`）与 `retryable`，否则会影响重试、降级与状态统计。
 - **FaceRecognizer / FaceLibrary**：`recognize` 签名为 `(frame, boxes=None, *, threshold=None, reference_top_k=0, min_face_px=None)`；参数含义与内置 `InsightFaceRecognizer` 一致，管道会以完整关键字参数调用。**家人库管理是可选能力**：`FaceLibrary` 协议包含 `list_people()`、`add_person(name, image, save=True)`、`reload_gallery()`、`rename_person(old, new)`、`delete_person(name)` 五个方法（`supports_face_library(face)` 判定）。只实现 `FaceRecognizer` 时，`/api/faces` 返回 `library_capable: false`，写接口（录入/改名/删除/重建索引）返回 **501** 并提示缺少 `FaceLibrary`；实现了全部五个方法则管理页面与内置实现等价。
-- **StreamSource / Tracker / ClipEncoder**（1.2 结构扩展点）：`StreamSource.read(*, latest=True)` 返回 BGR 帧或 `None`，`health()` 返回含 `reconnects` / `last_frame_age_s` 等键的字典（宿主同步到 `/api/status`），`close()` 释放连接；`Tracker.track(frame, *, persist=True)` 返回带 `track_id` 的 `Detection` 列表，显式配置的 tracker 优先于 detector 自带的 `track()`；`ClipEncoder` 由 `RecordingManager` 逐片段调用 `write(frame)` / `close()`，使用第三方编码器时不检查系统 ffmpeg。三者契约不兼容或构造失败时分别退回内置 `video` / `yolo` / `ffmpeg` 并告警。
+- **StreamSource / Tracker / ClipEncoder**（1.2 结构扩展点）：`StreamSource.read(*, latest=True)` 返回 BGR 帧或 `None`，`health()` 返回含 `reconnects` / `last_frame_age_s` 等键的字典（宿主同步到 `/api/status`），`close()` 释放连接；健康判定/重建参数（连接寿命、失败阈值、冻结超时）不再由宿主 `setattr` 写入内部字段，需要接收的流源请实现可选协议 `ConfigurableStreamSource.configure_health(config: StreamHealthConfig)`（内置 `video`/`synthetic` 已实现，未实现则保持自身默认值）；`Tracker.track(frame, *, persist=True)` 返回带 `track_id` 的 `Detection` 列表，显式配置的 tracker 优先于 detector 自带的 `track()`；`ClipEncoder` 由 `RecordingManager` 逐片段调用 `write(frame)` / `close()`，使用第三方编码器时不检查系统 ffmpeg。三者契约不兼容或构造失败时分别退回内置 `video` / `yolo` / `ffmpeg` 并告警。
 - **Notifier / NotifyPolicy**：`Notifier.publish(incident: IncidentView)` 与 `NotifyPolicy` 的 `bind` / `decide` / `describe` 签名只引用只读视图 `IncidentView` / `NotificationPolicyView`（宿主传入的完整 `Incident` / `NotificationPolicy` 结构化满足视图，另含 `IncidentView.space_id`），插件无需导入 `camwatch.models` 即可获得静态类型提示；`Callable[[IncidentView], bool]` 的延迟投递回调同样只依赖视图。需要完整事件字段（如自带序列化）时在插件侧自行向下转型，不应把内部模型写进公开签名。内置 `notifier` 实现除 `mqtt` 外新增 `ha`（M7，`camwatch.ha.HaNotifier`，调 Home Assistant REST 服务通知；`CAMWATCH_HA_URL`/`CAMWATCH_HA_TOKEN` 任一为空时退回 `NoopNotifier`），第三方通知器仍按同一契约注册，可在多通道列表 `CAMWATCH_NOTIFIER_IMPLS` 中与内置实现混排。
-- **FaceGatePolicy**：`decide(ctx)` 为纯计算，不写 `RuleRuntime`、不打日志，返回 `FaceGateDecision(decision, passed, reason, note, log)`；决策值与历史证据 JSON 兼容（`stranger` / `uncertain` / `known` / `skip`）。规则级阈值随 `FaceGateContext` 传入，策略对象保持无状态。
+- **FaceGatePolicy**：`decide(ctx)` 为纯计算，不写 `RuleRuntime`、不打日志，返回 `FaceGateDecision(decision, passed, reason, note, log)`；决策值与历史证据 JSON 兼容（`stranger` / `uncertain` / `known` / `skip`）。规则级阈值随 `FaceGateContext` 传入，策略对象保持无状态；`FaceGateContext` 的 `fa` / `hits` / `rule` / `settings` / `id_dec` 均为公开契约类型或只读视图（`FaceAssessmentView` / `Detection` / `FaceRuleView` / `SettingsView` / `IdentityDecisionView`），不要访问视图之外的内部字段。
 - **NotifyPolicy**（1.3 通知策略扩展点）：与 `notifier`（往哪儿发）正交，负责「发不发」——静默时段、去重聚合、严重级别穿透等裁决。`decide(incident, policy)` 返回 `NotifyDecision(deliver, quiet, suppressed, dedup_skipped, group_count, reason)`：`deliver=False` 时不调用内层 `Notifier`，`evidence()` 写回 `incident.evidence.notify_decision`（带 `reason` 时并入）；`bind(publish)` 由宿主注入延迟投递回调（如摘要），`flush_due(now_mono)` 结算到期投递并返回条数，`describe(camera_id, policy)` 返回至少含 `quiet_now` / `suppressed_today` / `dedup_window_s` 的运行态（其余键并入 `/api/status` 的 `notify` 字段），`close()` 释放定时器。宿主已处理「摄像头未配置策略 / `enabled=False`」直接透传（不调用 `decide`、不写决策）；策略抛异常时降级为直接透传。默认 `default` 实现等价于拆分前的静默/去重/摘要逻辑（等价表见 `tests/test_notify_policy_equivalence.py`）。
 
 ## 3.1 契约 1.5：校验报告、熔断守卫、多实现、按路覆盖与热重载
@@ -204,10 +204,10 @@ def status():
     return {"ok": True}
 ```
 
-- **固定前缀**：宿主把模块的 `router` 挂到 `/api/plugins/<name>`（`name` 取 `routes.<name>` 中的 `<name>`，小写）。若插件 router 自带 `prefix`，会叠加在固定前缀之后。固定前缀保证所有插件接口都落在 `/api` 下，由现有鉴权中间件统一保护（未登录 401，写请求校验 CSRF），插件无法绕开登录。
-- **隔离与降级**：单个插件导入失败、缺少 `router`、或 `camwatch_contract` 不兼容时，只记入 `/api/health` 的 `plugins.errors` 并在日志告警，不影响主应用与其他插件。
+- **固定前缀与命名边界**：宿主把模块的 `router` 挂到 `/api/plugins/<name>`（`name` 取 `routes.<name>` 中的 `<name>`，小写）。插件名必须匹配 `^[a-z][a-z0-9_-]{0,63}$`（小写字母开头，仅字母/数字/`_`/`-`），非法名直接拒绝并记错；若多个 entry point 声明了同名 `routes.<name>`（如多发行包重复注册），为避免路由前缀与前端面板相互覆盖，**所有同名入口全部跳过**并记入 `plugins.errors`（错误信息含「同名冲突」）。插件 router 内路径必须以 `/` 开头，禁止 `.` / `..` 段、`//`、反斜杠与控制字符，同一 router 内同一 `(method, path)` 不得重复注册；若插件 router 自带 `prefix`，会叠加在固定前缀之后。固定前缀 + 路径校验保证所有插件接口都落在自身 `/api/plugins/<name>/` 内，由现有鉴权中间件统一保护（未登录 401，写请求校验 CSRF），插件无法越界或绕开登录。
+- **隔离与降级**：单个插件导入失败、缺少/空 `router`、名字非法或同名冲突、路径越界/路由冲突、`camwatch_contract` 不兼容、或 UI 声明与路由不一致时，只记入 `/api/health` 的 `plugins.errors` 并在日志告警，跳过该插件，不影响主应用与其他插件。
 - **清单接口**：`GET /api/plugins` 返回已挂载插件清单（`name` / `label` / `hint` / `ui` / `ui_entry` / `contract`，受鉴权保护）。
-- **前端面板**：模块声明 `UI` 后，`ui_entry` 为 `/api/plugins/<name>/ui.js`，由插件自己的 router 提供（返回 `text/javascript`）。前端启动时拉取 `/api/plugins`，为每个带 UI 的插件在左侧导航追加按钮与独立视图容器，切到该视图时动态 `import(ui_entry)` 并调用：
+- **前端面板与安全边界**：模块声明 `UI` 后，`ui_entry` 固定为 `/api/plugins/<name>/ui.js`，由插件自己的 router 提供（必须注册 `GET /ui.js`，返回 `text/javascript`）。`UI` 仅允许 `label` / `hint` 两个键，声明其他键（如自定义 `entry` / `ui_entry`）直接报错并跳过；声明了 `UI` 却未注册 `GET /ui.js` 同样显式报错，避免出现打不开的导航项。前端启动时拉取 `/api/plugins`，对插件名再做一次白名单校验与去重，忽略任何非 `/api/plugins/<name>/ui.js` 的 `ui_entry`，为每个带 UI 的插件在左侧导航追加按钮与独立视图容器（同名视图不覆盖，仅告警跳过），切到该视图时动态 `import(ui_entry)` 并调用：
 
 ```js
 // 插件前端模块（/api/plugins/acme/ui.js）
@@ -218,7 +218,7 @@ export async function mount(ctx) {          // 首次进入调用
 export async function refresh(ctx) { /* 可选：再次进入时调用，未提供则重新 mount */ }
 ```
 
-`ctx = { name, root, api, S, $, esc, toast }`：`root` 是插件专属容器，`api` 自动带登录态与 CSRF 头，样式沿用宿主 `card` / `muted` / `btn` 等类即可。插件前端模块须自包含（原生 ES module，无打包步骤）。参考实现见示例插件的 `camwatch_plugin_demo.routes`。
+`ctx = { name, root, api, S, $, esc, toast }`：`root` 是插件专属容器，`api` 自动带登录态与 CSRF 头，样式沿用宿主 `card` / `muted` / `btn` 等类即可。插件前端模块须自包含（原生 ES module，无打包步骤）。**信任边界**：插件后端与插件 UI 同进程/同源运行，UI 模块在已登录的管理页上下文执行，其信任级别等同已安装的宿主插件（可访问页面 DOM 与 `ctx.api` 凭据能力）；宿主只保证入口 URL 固定、请求走鉴权、导航元数据用文本渲染（不注入 HTML），插件渲染后端数据时仍应使用 `ctx.esc` 并自行校验数据来源。参考实现见示例插件的 `camwatch_plugin_demo.routes`。
 
 ## 6. 事件订阅扩展点（camwatch.events）
 

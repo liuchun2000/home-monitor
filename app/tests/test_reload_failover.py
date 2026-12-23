@@ -659,8 +659,8 @@ def test_frontend_camera_rules_one_per_line() -> None:
     root = Path(__file__).resolve().parents[1] / "camwatch" / "web" / "static"
     js = (root / "modules" / "cameras.js").read_text(encoding="utf-8")
     css = (root / "style.css").read_text(encoding="utf-8")
-    # 绑定规则拼接不插入行内空格，每个 rule-binding 为独立块（display:flex）
+    # 绑定规则拼接不插入行内空格，每个 rule-binding 为独立块（display:flex），事件/冷却/重置同行
     assert ")).join('') || '<span class=\"muted\">无</span>'" in js
     assert ".rule-binding{display:flex;" in css
-    assert "align-items:center;flex-wrap:wrap;gap:4px" in css
+    assert "align-items:center;flex-wrap:nowrap;gap:4px" in css
     assert "data-camera-rules" in js and "vertical-align:top" in js

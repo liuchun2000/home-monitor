@@ -28,14 +28,20 @@ export const TITLES = {
   faces: ['家人库', '人脸比对是陌生人判定的确定性依据，VLM 只做辅助描述']
 };
 
-const PLUGIN_LOADERS = {};
+const PLUGIN_LOADERS = new Map();
+const PLUGIN_NAME_RE = /^[a-z][a-z0-9_-]{0,63}$/;
 
 /* 第三方插件面板：注册导航按钮 + 视图 section + 加载回调（由 modules/plugins.js 调用）。
    视图名为 plugin:<name>；切换沿用 setView/loadView 的既有显隐逻辑。 */
 export function registerPluginView(name, label, hint, loader) {
+  if (!PLUGIN_NAME_RE.test(name)) return;
   const view = 'plugin:' + name;
-  TITLES[view] = [label, hint || ''];
-  PLUGIN_LOADERS[name] = loader;
+  if (Object.prototype.hasOwnProperty.call(TITLES, view) || PLUGIN_LOADERS.has(name)) {
+    console.warn('插件面板同名冲突，已跳过:', name);
+    return;
+  }
+  TITLES[view] = [String(label || name), String(hint || '')];
+  PLUGIN_LOADERS.set(name, loader);
   const nav = document.getElementById('nav');
   if (nav && !nav.querySelector(`button[data-view="${view}"]`)) {
     const btn = document.createElement('button');
@@ -101,7 +107,7 @@ export function loadView() {
   if (S.view === 'sensors') loadSensors();
   if (S.view.startsWith('plugin:')) {
     const name = S.view.slice('plugin:'.length);
-    const loader = PLUGIN_LOADERS[name];
+    const loader = PLUGIN_LOADERS.get(name);
     if (loader) loader(name);
   }
 }

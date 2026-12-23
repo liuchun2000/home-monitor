@@ -9,16 +9,22 @@
 from __future__ import annotations
 
 from ..contracts import (
+    FaceAssessmentView,
     FaceDecision,
     FaceGateContext,
     FaceGateDecision,
     FaceGateLog,
     FaceGatePolicy,
+    FaceRuleView,
+    IdentityAnchorView,
+    IdentityDecisionView,
     decision_from_note,
     decision_from_rt,
 )
 
 __all__ = [
     "FaceDecision", "decision_from_note", "decision_from_rt",
+    "FaceAssessmentView", "FaceRuleView",
+    "IdentityAnchorView", "IdentityDecisionView",
     "FaceGateContext", "FaceGateLog", "FaceGateDecision", "FaceGatePolicy",
 ]

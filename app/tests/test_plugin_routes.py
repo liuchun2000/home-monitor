@@ -209,6 +209,109 @@ def test_missing_router_and_import_error_isolated(fake_path: Any) -> None:
     assert any(p["name"] == good for p in snap["routes"])
 
 
+def test_invalid_plugin_name_rejected_with_explicit_error(fake_path: Any) -> None:
+    add, tmp = fake_path
+    pkg = "valid_named_routes"
+    add(pkg, GOOD_PLUGIN, dist="name_check_dist")
+    ep_file = tmp / "name_check_dist.dist-info" / "entry_points.txt"
+    with ep_file.open("a", encoding="utf-8") as fp:
+        fp.write("routes._bad = valid_named_routes\n")
+    importlib.invalidate_caches()
+    router = plugin_routes.discover_plugin_routes()
+    snap = plugin_routes.snapshot()
+    assert "routes._bad" in snap["errors"]
+    assert "非法" in snap["errors"]["routes._bad"]
+    paths = {getattr(r, "path", "") for r in router.routes}
+    assert any(path.startswith(f"/api/plugins/{pkg}/") for path in paths), "非法入口不影响好插件"
+    assert not any("/api/plugins/_bad" in path for path in paths)
+
+
+def test_duplicate_plugin_names_all_rejected(fake_path: Any) -> None:
+    _add_unused, tmp = fake_path
+    (tmp / "dup_a_routes.py").write_text(GOOD_PLUGIN, encoding="utf-8")
+    (tmp / "dup_b_routes.py").write_text(GOOD_PLUGIN, encoding="utf-8")
+    for dist, mod in (("dup_dist_a", "dup_a_routes"), ("dup_dist_b", "dup_b_routes")):
+        d = tmp / f"{dist}.dist-info"
+        d.mkdir()
+        (d / "entry_points.txt").write_text(
+            f"[camwatch.routes]\nroutes.dup = {mod}\n", encoding="utf-8"
+        )
+    importlib.invalidate_caches()
+    try:
+        router = plugin_routes.discover_plugin_routes()
+        snap = plugin_routes.snapshot()
+        assert "dup" in snap["errors"]
+        assert "同名冲突" in snap["errors"]["dup"]
+        assert all(p["name"] != "dup" for p in snap["routes"])
+        assert not any("/api/plugins/dup" in getattr(r, "path", "") for r in router.routes)
+    finally:
+        sys.modules.pop("dup_a_routes", None)
+        sys.modules.pop("dup_b_routes", None)
+
+
+def test_ui_declared_without_ui_route_rejected(fake_path: Any) -> None:
+    add, _tmp = fake_path
+    pkg = "ui_missing_routes"
+    add(pkg, '''
+from fastapi import APIRouter
+UI = {"label": "无入口面板"}
+router = APIRouter()
+
+@router.get("/ping")
+def ping():
+    return {"ok": True}
+''', dist="ui_missing_dist")
+    router = plugin_routes.discover_plugin_routes()
+    snap = plugin_routes.snapshot()
+    assert pkg in snap["errors"]
+    assert "ui.js" in snap["errors"][pkg]
+    assert not any(f"/api/plugins/{pkg}" in getattr(r, "path", "") for r in router.routes)
+    assert all(p["name"] != pkg for p in snap["routes"])
+
+
+def test_ui_cannot_override_entry_and_route_paths_confined(fake_path: Any) -> None:
+    add, _tmp = fake_path
+    bad_ui = "ui_override_routes"
+    add(bad_ui, '''
+from fastapi import APIRouter
+UI = {"label": "x", "entry": "/api/cameras"}
+router = APIRouter()
+
+@router.get("/ui.js")
+def ui_js():
+    return {}
+''', dist="ui_bad_dist")
+    bad_path = "escape_routes"
+    add(bad_path, '''
+from fastapi import APIRouter
+router = APIRouter()
+
+@router.get("/../cameras")
+def escape():
+    return {}
+''', dist="escape_dist")
+    dup_route = "dup_route_routes"
+    add(dup_route, '''
+from fastapi import APIRouter
+router = APIRouter()
+
+@router.get("/same")
+def a():
+    return {}
+
+@router.get("/same")
+def b():
+    return {}
+''', dist="dup_route_dist")
+    router = plugin_routes.discover_plugin_routes()
+    snap = plugin_routes.snapshot()
+    assert "不支持的键" in snap["errors"][bad_ui]
+    assert "越界" in snap["errors"][bad_path]
+    assert "路由冲突" in snap["errors"][dup_route]
+    paths = {getattr(r, "path", "") for r in router.routes}
+    assert not any(bad_ui in p or bad_path in p or dup_route in p for p in paths)
+
+
 def test_plugin_routes_require_auth() -> None:
     pytest.importorskip("camwatch_plugin_demo")
     tmp = Path(tempfile.mkdtemp(prefix="camwatch-demo-routes-auth-"))

@@ -37,6 +37,8 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
+from ..contracts import StreamHealthConfig
+
 logger = logging.getLogger(__name__)
 
 try:
@@ -188,6 +190,14 @@ class VideoStream:
         self._opened = False
         self._opened_at = 0.0
         self._reads_since_open = 0
+
+    def configure_health(self, config: StreamHealthConfig) -> None:
+        """接收宿主健康参数（可选能力 ``ConfigurableStreamSource`` 的公开方法）。"""
+        self.max_age_s = max(0.0, float(config.max_age_s))
+        self.max_consecutive_failures = max(1, int(config.max_consecutive_failures))
+        self.failure_burst = max(1, int(config.failure_burst))
+        self.failure_window_s = max(1.0, float(config.failure_window_s))
+        self.frozen_timeout_s = max(0.0, float(config.frozen_timeout_s))
 
     @property
     def is_opened(self) -> bool:

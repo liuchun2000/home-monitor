@@ -32,6 +32,8 @@ from camwatch.pipeline.sampler import CameraWorker
 from camwatch.plugins import (
     COMPONENT_KINDS,
     ClipEncoder,
+    ConfigurableStreamSource,
+    StreamHealthConfig,
     StreamSource,
     Tracker,
 )
@@ -320,3 +322,59 @@ def test_cli_check_covers_structure_kinds(use_impl: Any) -> None:
         assert "[不兼容] stream=__cli_stream_bad__ (契约 2.0)" in "\n".join(lines_bad)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_stream_health_params_use_optional_public_protocol() -> None:
+    """_tune_stream 只调用可选 configure_health；不向第三方流 setattr 注入内部字段。"""
+    import tempfile
+
+    class LegacyStream(FakeStream):
+        pass
+
+    class TunedStream(FakeStream):
+        def __init__(self, settings: Any, camera: Any) -> None:
+            super().__init__(settings, camera)
+            self.config: StreamHealthConfig | None = None
+
+        def configure_health(self, config: StreamHealthConfig) -> None:
+            self.config = config
+
+    tmp = Path(tempfile.mkdtemp(prefix="camwatch-stream-tune-"))
+    db = Database(str(tmp / "t.db"))
+    settings = Settings(
+        db_path=str(tmp / "t.db"), evidence_dir=str(tmp / "ev"),
+        face_dir=str(tmp / "faces"), clips_dir=str(tmp / "clips"),
+        clips_enabled=False, face_enabled=False, pose_enabled=False,
+        mqtt_enabled=False, auto_start=False, stream_buffer_s=0.0,
+        prefetch_enabled=False, stream_max_age_s=123.0, stream_frozen_timeout_s=45.0,
+        stream_max_consecutive_failures=4, stream_failure_burst=7,
+        stream_failure_window_s=33.0,
+    )
+    cam = Camera(space_id="s1", name="cam", stream_max_age_s=77.0)
+    rule = EventRule(id="r1", name="t")
+
+    legacy = LegacyStream(settings, cam)
+    CameraWorker(
+        cam, [rule], settings, db, StubDetector(), StubVlm([]),
+        stream_factory=lambda: legacy,
+    )
+    for attr in (
+        "max_age_s", "max_consecutive_failures", "failure_burst",
+        "failure_window_s", "frozen_timeout_s",
+    ):
+        assert not hasattr(legacy, attr), f"宿主不得 setattr 注入 {attr}"
+    assert not isinstance(legacy, ConfigurableStreamSource)
+
+    tuned = TunedStream(settings, cam)
+    assert isinstance(tuned, ConfigurableStreamSource)
+    CameraWorker(
+        cam, [rule], settings, db, StubDetector(), StubVlm([]),
+        stream_factory=lambda: tuned,
+    )
+    cfg = tuned.config
+    assert isinstance(cfg, StreamHealthConfig)
+    assert cfg.max_age_s == 77.0, "摄像头级寿命优先于全局"
+    assert cfg.max_consecutive_failures == 4
+    assert cfg.failure_burst == 7
+    assert cfg.failure_window_s == 33.0
+    assert cfg.frozen_timeout_s == 45.0
