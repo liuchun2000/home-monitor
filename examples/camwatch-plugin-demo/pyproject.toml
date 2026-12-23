@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "camwatch-plugin-demo"
+version = "0.1.0"
+description = "camwatch 官方示例插件：演示 detector / notifier / face_gate 三个扩展点与契约版本声明"
+readme = "README.md"
+requires-python = ">=3.11"
+# 宿主已安装 camwatch，示例插件不重复声明依赖；
+# 正式发布第三方插件时可写 dependencies = ["camwatch>=0.2,<0.3"]
+dependencies = []
+
+[project.entry-points."camwatch.components"]
+"detector.demo" = "camwatch_plugin_demo:build_detector"
+"notifier.demo" = "camwatch_plugin_demo:build_notifier"
+"face_gate.demo" = "camwatch_plugin_demo:build_face_gate"
+
+[tool.setuptools.packages.find]
+where = ["src"]
