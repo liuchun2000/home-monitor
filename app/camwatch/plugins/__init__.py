@@ -18,7 +18,8 @@
 应用关闭时 ``AppState.shutdown()`` 会对所有已装配组件调用它（异常只记日志，
 不影响其它组件释放），建议释放模型、网络连接、后台线程等资源。
 
-契约版本见 ``CONTRACT_VERSION``；主版本变化表示不兼容的契约调整。
+契约版本见 ``CONTRACT_VERSION``；主版本变化表示不兼容的契约调整，次版本变化
+表示向后兼容新增（1.1 新增可选管理能力 ``FaceLibrary``）。
 """
 
 from __future__ import annotations
@@ -31,6 +32,7 @@ from ..vision.detector import Detection, Detector, TrackableDetector
 from ..vision.face import FaceAssessment, FaceRecognizer
 from ..vision.pose import FallAssessment, PoseEstimator
 from ..vision.vlm import VlmAnalyzer, VlmVerdict
+from .face import FaceLibrary, supports_face_library
 from .gate import (
     FaceDecision,
     FaceGateContext,
@@ -41,7 +43,7 @@ from .gate import (
     decision_from_rt,
 )
 
-CONTRACT_VERSION = "1.0"
+CONTRACT_VERSION = "1.1"
 
 ComponentKind: TypeAlias = Literal[
     "detector", "vlm", "pose", "face", "notifier", "face_gate"
@@ -55,7 +57,7 @@ __all__ = [
     "Detector", "Detection", "TrackableDetector",
     "VlmAnalyzer", "VlmVerdict",
     "PoseEstimator", "FallAssessment",
-    "FaceRecognizer", "FaceAssessment",
+    "FaceRecognizer", "FaceAssessment", "FaceLibrary", "supports_face_library",
     "Notifier",
     "FaceDecision", "FaceGateContext", "FaceGateDecision", "FaceGateLog",
     "FaceGatePolicy", "decision_from_note", "decision_from_rt",

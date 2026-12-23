@@ -1,6 +1,6 @@
 # camwatch 插件开发指南
 
-> 适用基线：`camwatch 0.2.0`，公开契约版本 `CONTRACT_VERSION = "1.0"`（见 `camwatch.plugins`）。
+> 适用基线：`camwatch 0.2.0`，公开契约版本 `CONTRACT_VERSION = "1.1"`（见 `camwatch.plugins`；1.1 新增可选管理能力 `FaceLibrary`）。
 > 本文是第三方扩展组件与 REST 路由域的现行口径；功能与部署总览见 [OVERVIEW_AND_DEPLOY.md](OVERVIEW_AND_DEPLOY.md)。
 
 ## 1. 扩展方式
@@ -44,7 +44,7 @@ from camwatch.plugins import (
     Detector, Detection, TrackableDetector,
     VlmAnalyzer, VlmVerdict,
     PoseEstimator, FallAssessment,
-    FaceRecognizer, FaceAssessment,
+    FaceRecognizer, FaceAssessment, FaceLibrary, supports_face_library,
     Notifier,
     FaceGatePolicy, FaceGateContext, FaceGateDecision, FaceGateLog, FaceDecision,
 )
@@ -59,7 +59,7 @@ from camwatch.plugins import (
 | `detector` | `CAMWATCH_DETECTOR_IMPL` | `yolo` | `detect(frame) -> list[Detection]` | 进程级单例，多路共享 |
 | `vlm` | `CAMWATCH_VLM_IMPL` | `openai_compatible` | `analyze(frames, prompt, schema, *, ...) -> VlmVerdict` | 进程级单例，经 `GlobalVlmExecutor` 包装 |
 | `pose` | `CAMWATCH_POSE_IMPL` | `yolo` | `estimate(frame, boxes=None) -> FallAssessment \| None` | `CAMWATCH_POSE_ENABLED=1` 时装配 |
-| `face` | `CAMWATCH_FACE_IMPL` | `insightface` | `recognize(frame, boxes=None, *, ...) -> FaceAssessment` | `CAMWATCH_FACE_ENABLED=1` 时装配 |
+| `face` | `CAMWATCH_FACE_IMPL` | `insightface` | `recognize(frame, boxes=None, *, threshold=None, reference_top_k=0, min_face_px=None) -> FaceAssessment`；可选管理能力 `FaceLibrary`（见下） | `CAMWATCH_FACE_ENABLED=1` 时装配 |
 | `notifier` | `CAMWATCH_NOTIFIER_IMPL` | `mqtt` | `publish(incident) -> bool`、`close()` | 经 `PolicyNotifier` 包装 |
 | `face_gate` | `CAMWATCH_FACE_GATE_IMPL` | `three_band` | `decide(ctx) -> FaceGateDecision` | 进程级单例，演示模式也生效 |
 
@@ -69,6 +69,7 @@ from camwatch.plugins import (
 
 - **Detector / TrackableDetector**：帧为 OpenCV BGR `numpy.ndarray`；`Detection(class_name, confidence, bbox=(x1,y1,x2,y2), track_id=-1)`。若要支持跨帧身份跟踪（`CAMWATCH_TRACK_ENABLED=1`），组件需额外实现 `track(frame, *, persist=True) -> list[Detection]` 并填充 `track_id`；否则 camwatch 会**关闭该路跟踪并告警，绝不会静默回退到内置 YOLO 检测器**。
 - **VlmAnalyzer**：`frames` 为 BGR 帧列表，`schema` 为规则声明的 JSON Schema；需返回 `VlmVerdict(is_event, confidence, reason, raw, ...)`。失败时务必按语义填写 `error`、`error_class`（`http_transient` / `http_permanent` / `network` / `parse` / `config` / `contract_mismatch` / `queue_*`）与 `retryable`，否则会影响重试、降级与状态统计。
+- **FaceRecognizer / FaceLibrary**：`recognize` 签名为 `(frame, boxes=None, *, threshold=None, reference_top_k=0, min_face_px=None)`；参数含义与内置 `InsightFaceRecognizer` 一致，管道会以完整关键字参数调用。**家人库管理是可选能力**：`FaceLibrary` 协议包含 `list_people()`、`add_person(name, image, save=True)`、`reload_gallery()`、`rename_person(old, new)`、`delete_person(name)` 五个方法（`supports_face_library(face)` 判定）。只实现 `FaceRecognizer` 时，`/api/faces` 返回 `library_capable: false`，写接口（录入/改名/删除/重建索引）返回 **501** 并提示缺少 `FaceLibrary`；实现了全部五个方法则管理页面与内置实现等价。
 - **FaceGatePolicy**：`decide(ctx)` 为纯计算，不写 `RuleRuntime`、不打日志，返回 `FaceGateDecision(decision, passed, reason, note, log)`；决策值与历史证据 JSON 兼容（`stranger` / `uncertain` / `known` / `skip`）。规则级阈值随 `FaceGateContext` 传入，策略对象保持无状态。
 
 ## 4. 生命周期与降级
@@ -76,7 +77,7 @@ from camwatch.plugins import (
 - 组件可选实现 `close() -> None`：应用关闭时 `AppState.shutdown()` 会对 `detector` / `vlm` / `pose` / `face` / `face_gate` / `notifier`（经 `PolicyNotifier` 转调）统一调用，异常只记日志、不阻断其它资源释放。建议释放模型、网络连接与后台线程。
 - 工厂抛异常时会记入 `component_errors` 并可经 `/api/health` 查看；关键组件（`detector` / `vlm` / `notifier` / `face_gate`）退回内置默认，可选初筛（`pose` / `face`）置 `None` 并退回纯 VLM 判断。
 - 演示模式（`CAMWATCH_STUB=1`）固定使用 Stub 视觉组件，`*_impl` 仅对 `notifier` 与 `face_gate` 生效。
-- `/api/health` 的 `components` 字段暴露 `contract_version`、`impls`（每类实际生效实现名，未装配/关闭为 `null`，装配失败回退时显示默认实现名）、`available`（每类可用实现列表）与 `errors`，可用于确认插件是否真正装配成功。
+- `/api/health` 的 `components` 字段暴露 `contract_version`、`impls`（每类实际生效实现名，未装配/关闭为 `null`，装配失败回退时显示默认实现名）、`available`（每类可用实现列表）、`capabilities`（组件可选能力，目前为 `{"face_library": bool}`）与 `errors`，可用于确认插件是否真正装配成功。
 
 ## 5. 安全与许可
 

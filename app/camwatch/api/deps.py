@@ -79,7 +79,7 @@ class AppState:
 
     def component_status(self) -> dict[str, Any]:
         """真实可用性 + 插件可观测性：impls 反映实际生效实现，失败原因写进 errors。"""
-        from ..plugins import COMPONENT_KINDS, CONTRACT_VERSION
+        from ..plugins import COMPONENT_KINDS, CONTRACT_VERSION, supports_face_library
         from ..registry import DEFAULT_IMPL, available
 
         declared: dict[str, str] = {
@@ -115,6 +115,8 @@ class AppState:
             "contract_version": CONTRACT_VERSION,
             "impls": impls,
             "available": {kind: available(kind) for kind in COMPONENT_KINDS},
+            # 组件可选能力：face_library=当前 face 组件是否实现 FaceLibrary（家人库管理）
+            "capabilities": {"face_library": supports_face_library(self.face)},
         }
 
     def shutdown(self) -> None:

@@ -193,7 +193,21 @@ class FaceAssessment:
 
 @runtime_checkable
 class FaceRecognizer(Protocol):
-    def recognize(self, frame: Any, boxes: Any = None) -> FaceAssessment:
+    """管道热路径的人脸识别契约（公开路径：``camwatch.plugins.FaceRecognizer``）。
+
+    1.1 起签名写全（与 ``InsightFaceRecognizer`` 一致）：
+      - ``threshold``：规则级/摄像头级覆盖阈值，None 用组件自身默认
+      - ``reference_top_k``：不确定带需要返回的 top-K 家人参考照数量，0 不返回
+      - ``min_face_px``：人脸短边下限覆盖值，None 用组件自身默认
+
+    家人库管理（查询/录入/改名/删除/重建索引）是可选能力，见
+    ``camwatch.plugins.FaceLibrary``；只实现本协议时管理接口返回 501。
+    """
+
+    def recognize(
+        self, frame: Any, boxes: Any = None, *, threshold: float | None = None,
+        reference_top_k: int = 0, min_face_px: int | None = None,
+    ) -> FaceAssessment:
         ...
 
 
@@ -714,7 +728,7 @@ class StubFaceRecognizer:
 
     def recognize(
         self, frame: Any, boxes: Any = None, *, threshold: float | None = None,
-        reference_top_k: int = 0,
+        reference_top_k: int = 0, min_face_px: int | None = None,
     ) -> FaceAssessment:
         self.calls += 1
         if not self.script:

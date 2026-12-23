@@ -239,6 +239,10 @@ def main() -> None:
             self.counts.pop(name, None)
             return dict(self.counts)
 
+        def reload_gallery(self) -> dict[str, int]:
+            # FaceLibrary 契约要求：重建索引并返回人数统计（假实现直接回内存计数）
+            return dict(self.counts)
+
     face_root = tmp / "faces"           # 与 Settings(face_dir=...) 一致
     old_face, old_stub = state.face, state.stub
     state.face, state.stub = FakeFace(face_root), False

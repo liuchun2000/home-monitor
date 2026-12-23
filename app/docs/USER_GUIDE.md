@@ -791,7 +791,7 @@ CAMWATCH_VLM_KEEPALIVE_INTERVAL=0  # P5：VLM 期间不再续帧
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/` | 单页管理界面 |
-| GET | `/api/health` | 运行模式 / 健康与组件状态（`components` 含 `contract_version`、实际生效 `impls`、`available`、`errors`）/ 预览与存储录制状态 / VLM 队列 / 版本 |
+| GET | `/api/health` | 运行模式 / 健康与组件状态（`components` 含 `contract_version`、实际生效 `impls`、`available`、`capabilities`、`errors`）/ 预览与存储录制状态 / VLM 队列 / 版本 |
 | GET | `/api/health/alerts` | 健康告警（摄像头离线/画面卡死/VLM 不可达/磁盘水位） |
 | GET | `/api/status` | 各摄像头运行状态（含 per-rule、VLM 队列、通知策略态） |
 | GET | `/api/meta/defaults` | 新建规则默认 VLM 契约/提示词与预置规则 id 列表（来源 `rule_specs.py`） |
@@ -829,11 +829,11 @@ CAMWATCH_VLM_KEEPALIVE_INTERVAL=0  # P5：VLM 期间不再续帧
 | DELETE | `/api/evaluation/miss-reports/{report_id}` | 删除指定漏报报告 |
 | GET | `/api/evaluation/summary` | 分层评估汇总（流式遍历，不一次性载入全部事件） |
 | GET | `/api/evaluation/export` | 评估集导出（csv/jsonl） |
-| GET / POST | `/api/faces` | 家人库（姓名 → 有效照片数）/ 录入家人（JSON：`name` + `image_b64`） |
-| GET / DELETE | `/api/faces/photo/{name}/{filename}` | 读取 / 删除家人照片 |
-| POST | `/api/faces/reload` | 从目录重建人脸索引 |
-| PUT | `/api/faces/rename` | 重命名家人 |
-| DELETE | `/api/faces/person/{name}` | 删除家人及其照片 |
+| GET / POST | `/api/faces` | 家人库（姓名 → 有效照片数；`library_capable` 表示组件是否支持管理）/ 录入家人（JSON：`name` + `image_b64`） |
+| GET / DELETE | `/api/faces/photo/{name}/{filename}` | 读取 / 删除家人照片（删除文件不依赖管理能力） |
+| POST | `/api/faces/reload` | 从目录重建人脸索引（组件不支持管理能力时 501） |
+| PUT | `/api/faces/rename` | 重命名家人（组件不支持管理能力时 501） |
+| DELETE | `/api/faces/person/{name}` | 删除家人及其照片（组件不支持管理能力时 501） |
 
 `PUT` 为局部更新：只覆盖请求中出现的字段，`id`、`created_at` 不可修改。
 
@@ -848,7 +848,7 @@ cd app
 .venv/bin/python -m pytest -q
 .venv/bin/python -m ruff check .
 .venv/bin/python -m mypy camwatch
-# 当前基线（2026-12-23）：265 collected, 264 passed, 1 skipped（需要真实 MQTT broker 的 --live 用例）
+# 当前基线（2026-12-23）：273 collected, 272 passed, 1 skipped（需要真实 MQTT broker 的 --live 用例）
 # 或指定文件：
 .venv/bin/python -m pytest -q tests/test_pipeline.py tests/test_pose_face.py \
   tests/test_prefetch_roi.py tests/test_recording.py tests/test_notify_policy.py \

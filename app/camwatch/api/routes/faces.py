@@ -10,6 +10,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
+from ...plugins import supports_face_library
 from ..deps import get_state
 from ._common import _decode_upload_image
 
@@ -21,6 +22,42 @@ logger = logging.getLogger(__name__)
 MAX_FACE_UPLOAD_IMAGES = 10
 MAX_FACE_UPLOAD_TOTAL_CHARS = 12_000_000  # base64 总字符数 ≈ 9MB 原始图片
 _IMG_EXT = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+
+
+def _face_library(st: Any) -> Any | None:
+    """返回具备家人库管理能力（FaceLibrary）的 face 组件；只实现识别时返回 None。"""
+    face = st.face
+    return face if supports_face_library(face) else None
+
+
+def _require_face_library(st: Any, *, stub_message: str) -> Any:
+    """家人库写接口的统一前置校验，返回具备 FaceLibrary 能力的组件。
+
+    异常语义：
+      - 演示模式 → 400（沿用历史文案）
+      - 未启用人脸 / 装配失败 → 400（沿用「人脸比对不可用」提示）
+      - 只实现 FaceRecognizer.recognize 的第三方组件 → 501（Not Implemented），
+        明确提示缺少 FaceLibrary，而不是 AttributeError 或被误报成解码失败
+    """
+    if st.stub:
+        raise HTTPException(400, stub_message)
+    if st.face is None:
+        err = st.component_errors.get("face", "")
+        if err:
+            raise HTTPException(
+                400,
+                f"人脸比对组件不可用（{err}），请安装 insightface/onnxruntime 后重启应用",
+            )
+        raise HTTPException(400, "未启用人脸比对（CAMWATCH_FACE_ENABLED=0），无法管理家人库")
+    face = _face_library(st)
+    if face is None:
+        raise HTTPException(
+            501,
+            f"当前人脸组件 {type(st.face).__name__} 只实现了识别（FaceRecognizer），"
+            "未实现家人库管理接口（FaceLibrary），无法录入或修改家人库；"
+            "请改用内置 insightface 实现，或让插件实现 camwatch.plugins.FaceLibrary",
+        )
+    return face
 
 
 class FaceAddIn(BaseModel):
@@ -48,10 +85,11 @@ class FaceAddIn(BaseModel):
 @router.get("/faces")
 def list_faces() -> dict[str, Any]:
     st = get_state()
+    lib = _face_library(st)
     people: dict[str, int] = {}
-    if st.face is not None and hasattr(st.face, "list_people"):
+    if lib is not None:
         try:
-            people = st.face.list_people()
+            people = lib.list_people()
         except Exception:  # noqa: BLE001
             people = {}
     if not people:
@@ -76,6 +114,8 @@ def list_faces() -> dict[str, Any]:
         "dir": st.settings.face_dir,
         "threshold": st.settings.face_threshold,
         "people": people,
+        # 当前组件是否支持家人库管理（FaceLibrary）；false 时界面禁用录入/改名/删除
+        "library_capable": lib is not None,
         "photos": list_face_photos(st.settings.face_dir),
         "backend": type(st.face).__name__ if st.face is not None else None,
     }
@@ -154,10 +194,12 @@ def delete_face_photo(name: str, filename: str) -> dict[str, Any]:
     path = _face_photo_path(st.settings.face_dir, name, filename)
     path.unlink()
     # 删除后重建索引，让内存里的向量库立刻反映磁盘变化
+    # （只实现识别的组件没有索引可建，退回按目录统计，不报错）
+    lib = _face_library(st)
     people: dict[str, int] = {}
-    if st.face is not None and hasattr(st.face, "reload_gallery"):
+    if lib is not None:
         try:
-            people = st.face.reload_gallery()
+            people = lib.reload_gallery()
         except Exception as exc:  # noqa: BLE001
             logger.warning("删除照片后重建家人库失败: %s", exc)
     if not people:
@@ -170,16 +212,7 @@ def delete_face_photo(name: str, filename: str) -> dict[str, Any]:
 @router.post("/faces")
 def add_face(payload: FaceAddIn) -> dict[str, Any]:
     st = get_state()
-    if st.stub:
-        raise HTTPException(400, "演示模式不支持录入家人，请切换到真实模式后重试")
-    if st.face is None:
-        err = st.component_errors.get("face", "")
-        if err:
-            raise HTTPException(
-                400,
-                f"人脸比对组件不可用（{err}），请安装 insightface/onnxruntime 后重启应用",
-            )
-        raise HTTPException(400, "未启用人脸比对（CAMWATCH_FACE_ENABLED=0），无法录入家人")
+    face = _require_face_library(st, stub_message="演示模式不支持录入家人，请切换到真实模式后重试")
 
     images = payload.all_images()
     if not images:
@@ -204,18 +237,23 @@ def add_face(payload: FaceAddIn) -> dict[str, Any]:
     failed: list[dict[str, Any]] = []
     for idx, one in enumerate(images):
         reason: str | None = None
+        raw = one.split(",", 1)[-1]   # 兼容 data:image/jpeg;base64, 前缀
         try:
-            raw = one.split(",", 1)[-1]   # 兼容 data:image/jpeg;base64, 前缀
             buf = base64.b64decode(raw, validate=False)
-            img = _decode_upload_image(buf)
-            if img is None:
-                reason = "不是有效图片"
-            elif not st.face.add_person(payload.name, img):
-                reason = "这张照片里没检出人脸，换一张正脸清晰的照片"
         except (binascii.Error, ValueError) as exc:
-            reason = f"图片 base64 解析失败: {exc}"
-        except Exception as exc:  # noqa: BLE001
-            reason = f"图片解码失败: {exc}"
+            failed.append({"index": idx, "reason": f"图片 base64 解析失败: {exc}"})
+            continue
+        img = _decode_upload_image(buf)
+        if img is None:
+            reason = "不是有效图片"
+        else:
+            try:
+                if not face.add_person(payload.name, img):
+                    reason = "这张照片里没检出人脸，换一张正脸清晰的照片"
+            except ValueError as exc:
+                reason = str(exc)
+            except Exception as exc:  # noqa: BLE001 - 单张失败不拖累其余
+                reason = f"录入失败: {exc}"
         if reason is None:
             added += 1
         else:
@@ -233,7 +271,7 @@ def add_face(payload: FaceAddIn) -> dict[str, Any]:
         "added": added,
         "total": len(images),
         "failed": failed,
-        "people": st.face.list_people() if hasattr(st.face, "list_people") else {},
+        "people": face.list_people(),
     }
 
 
@@ -241,9 +279,10 @@ def add_face(payload: FaceAddIn) -> dict[str, Any]:
 @router.post("/faces/reload")
 def reload_faces() -> dict[str, Any]:
     st = get_state()
-    if st.face is None or not hasattr(st.face, "reload_gallery"):
-        raise HTTPException(400, "人脸比对未启用")
-    counts = st.face.reload_gallery()
+    face = _require_face_library(
+        st, stub_message="演示模式不支持修改家人库，请切换到真实模式后重试"
+    )
+    counts = face.reload_gallery()
     return {"ok": True, "people": counts}
 
 
@@ -258,12 +297,11 @@ class FaceRenameIn(BaseModel):
 def rename_face(payload: FaceRenameIn) -> dict[str, Any]:
     """给家人改名：磁盘目录 + 内存索引一起改（向量与姓名无关，无需重算）。"""
     st = get_state()
-    if st.stub:
-        raise HTTPException(400, "演示模式不支持修改家人库，请切换到真实模式后重试")
-    if st.face is None or not hasattr(st.face, "rename_person"):
-        raise HTTPException(400, "人脸比对未启用或不支持改名")
+    face = _require_face_library(
+        st, stub_message="演示模式不支持修改家人库，请切换到真实模式后重试"
+    )
     try:
-        people = st.face.rename_person(payload.old_name, payload.new_name)
+        people = face.rename_person(payload.old_name, payload.new_name)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     return {
@@ -278,13 +316,12 @@ def rename_face(payload: FaceRenameIn) -> dict[str, Any]:
 def delete_face_person(name: str) -> dict[str, Any]:
     """按人删除：删掉某位家人的全部照片及其人脸索引。"""
     st = get_state()
-    if st.stub:
-        raise HTTPException(400, "演示模式不支持修改家人库，请切换到真实模式后重试")
-    if st.face is None or not hasattr(st.face, "delete_person"):
-        raise HTTPException(400, "人脸比对未启用或不支持删除家人")
+    face = _require_face_library(
+        st, stub_message="演示模式不支持修改家人库，请切换到真实模式后重试"
+    )
     try:
-        deleted = st.face.list_people().get(name, 0) if hasattr(st.face, "list_people") else 0
-        people = st.face.delete_person(name)
+        deleted = face.list_people().get(name, 0)
+        people = face.delete_person(name)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     return {
