@@ -30,13 +30,19 @@ OpenCV 拉流取帧 → YOLO 关联物检测 → 确定性初筛（姿态 / 人�
 
 完整状态表见 [docs/OVERVIEW_AND_DEPLOY.md §2](docs/OVERVIEW_AND_DEPLOY.md)。
 
+## 安全边界（使用前必读）
+
+- 默认只监听 `127.0.0.1`（`CAMWATCH_HOST`）；需要局域网访问时必须显式改监听地址，**并务必设置 `CAMWATCH_API_TOKEN`**，建议置于反向代理 + HTTPS 之后。
+- 应用**无多用户/角色体系、无 HTTPS 与 CSRF 防护**，`CAMWATCH_API_TOKEN` 是单一共享令牌；RTSP / VLM / MQTT 凭据以明文保存在 `.env` 中。
+- **仅适合本机或可信内网使用**，请勿直接暴露到公网。
+
 ## 快速开始
 
 ### 演示模式（无需摄像头与模型）
 
 ```bash
 cd app
-python3.11 -m venv .venv && source .venv/bin/activate
+python3.12 -m venv .venv && source .venv/bin/activate   # 需 Python 3.11/3.12，勿用系统默认 3.13
 pip install -r requirements.txt
 cp .env.example .env
 CAMWATCH_STUB=1 python -m camwatch.cli
@@ -55,6 +61,20 @@ python -m camwatch.cli --port 8080       # 默认只监听 127.0.0.1
 ```
 
 最小 `.env` 与摄像头/模型准备见 [docs/OVERVIEW_AND_DEPLOY.md §6、§9](docs/OVERVIEW_AND_DEPLOY.md)。
+
+### 以可安装包方式运行（二次开发 / 扩展组件）
+
+```bash
+cd app
+python3.12 -m venv .venv && source .venv/bin/activate   # 需 Python 3.11/3.12，勿用系统默认 3.13
+pip install -e .                       # 核心依赖，演示模式开箱即用
+pip install -e ".[vision,notify]"      # 真实模式：YOLO + ByteTrack 跟踪 + MQTT
+pip install -e ".[face]"               # 可选：人脸比对（insightface / onnxruntime）
+camwatch --check                       # 与 python -m camwatch.cli --check 等价
+camwatch
+```
+
+`requirements.txt` 保留为全量运行时依赖锁定，`requirements-dev.txt` 为轻量测试依赖；`pyproject.toml` 的可选依赖组与二者对齐。扩展组件见 `camwatch/registry.py`。
 
 ### 一键部署（Docker Compose：应用 + MediaMTX + Ollama + 可选 MQTT）
 

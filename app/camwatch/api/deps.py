@@ -103,7 +103,16 @@ def build_state(settings: Settings | None = None) -> AppState:
         face = StubFaceRecognizer([{"known": False, "similarity": 0.18}])
         stream_factory = lambda: SyntheticStream()
     else:
-        detector = YoloDetector(s.yolo_model, s.yolo_conf, s.yolo_iou, s.yolo_device)
+        # B2：检测器经注册点装配（内置 yolo + 第三方 entry_points），
+        # 装配失败时记录到 component_errors 并退回默认 YoloDetector，行为与 pose/face 一致。
+        from ..registry import resolve as resolve_component
+
+        try:
+            detector = resolve_component("detector", s.detector_impl, default="yolo")(s)
+        except Exception as exc:  # noqa: BLE001
+            component_errors["detector"] = str(exc)
+            logger.warning("检测器实现 %r 不可用，退回默认 YoloDetector: %s", s.detector_impl, exc)
+            detector = YoloDetector(s.yolo_model, s.yolo_conf, s.yolo_iou, s.yolo_device)
         vlm = VlmClient(
             s.vlm_base_url, s.vlm_api_key, s.vlm_model, s.vlm_timeout_s, s.jpeg_quality,
             context_tokens=s.vlm_context_tokens,

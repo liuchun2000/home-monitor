@@ -8,6 +8,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
+from ... import __version__
 from ...db import DASHBOARD_MAX_CAMERAS
 from ...rule_specs import (
     DEFAULT_PROMPT, DEFAULT_VLM_SCHEMA, PRESET_RULES, rule_schema_payload,
@@ -49,7 +50,7 @@ def _health_payload(st: AppState) -> dict[str, Any]:
     return {
         "ok": True,
         "stub": st.stub,
-        "version": "0.2.0",
+        "version": __version__,
         "timezone": get_timezone_name(),
         # ONVIF 发现的默认网段（CAMWATCH_ONVIF_NETWORK），供前端预填；可能为空。
         "onvif_network": st.settings.onvif_network,

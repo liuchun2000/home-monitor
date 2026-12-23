@@ -20,6 +20,7 @@ from typing import AsyncIterator
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
+from .. import __version__
 from ..config import Settings
 from ..logrotate import SizeTotalRotatingFileHandler
 from .deps import get_state, set_state
@@ -111,7 +112,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             set_state(None)
             logger.info("camwatch 已停止")
 
-    app = FastAPI(title="camwatch", version="0.2.0", lifespan=lifespan)
+    app = FastAPI(title="camwatch", version=__version__, lifespan=lifespan)
     app.include_router(api_router)
 
     # D11：可选令牌鉴权。设置 CAMWATCH_API_TOKEN 后，所有 REST、证据图、

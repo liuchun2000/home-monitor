@@ -40,7 +40,7 @@ def _check(settings: Settings) -> int:
             import ultralytics  # noqa: F401
         except ImportError:
             ok = False
-            lines.append("[缺失] ultralytics：pip install -r requirements.txt")
+            lines.append('[缺失] ultralytics：pip install -e ".[vision]"')
         try:
             import httpx  # noqa: F401
         except ImportError:
@@ -82,7 +82,7 @@ def _check(settings: Settings) -> int:
             except ImportError as exc:
                 lines.append(
                     f"[提示] 人脸比对依赖缺失（{exc}），陌生人规则将退回纯 VLM 判断；"
-                    "如需启用：pip install insightface==0.7.3 onnxruntime==1.20.1"
+                    '如需启用：pip install -e ".[face]"'
                 )
         from .api.routes import _probe_vlm
 
@@ -116,7 +116,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         import uvicorn
     except ImportError:
-        print("未安装 uvicorn：pip install -r requirements.txt", file=sys.stderr)
+        print("未安装 uvicorn：pip install -r requirements.txt 或 pip install -e .", file=sys.stderr)
         return 1
 
     host = args.host or settings.host
