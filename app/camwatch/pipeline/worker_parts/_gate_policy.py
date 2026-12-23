@@ -1,14 +1,10 @@
-"""人脸门控决策契约与可插拔策略。
+"""默认人脸门控策略（ThreeBandPolicy）与内部纯函数。
 
-设计目的：消除 `_gate.py` 与 `_vlm.py` / `_schedule.py` 之间依赖裸字典 +
-魔法字符串的隐式契约；并把「怎么把相似度判成陌生人/不确定/家人」从
-`_face_gate` 的 200+ 行巨函中剥离出来，成为纯计算、可单测、可替换的策略对象。
+公开契约已迁至 `camwatch.plugins.gate`（由 `camwatch.plugins` 统一导出），
+本模块 re-export 以保持内部与历史 import 路径兼容。第三方插件请只依赖
+`camwatch.plugins`，不要引用本私有模块。
 
 不变量：
-  - `FaceDecision` 继承 `str`，枚举值与既有字符串完全一致，因此
-    `gate_notes["face"]["_decision"]` 的 JSON 序列化与事件证据格式不变；
-  - `decision_from_note` / `decision_from_rt` 对缺字段 / 未知值返回 None，
-    兼容旧快照与第三方策略；
   - `ThreeBandPolicy` 不读写 `rt`、不调用 logger：只根据 `FaceGateContext`
     返回 `FaceGateDecision`（含日志规格），由 `_face_gate` 统一落状态与日志。
 """
@@ -16,48 +12,23 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
-from enum import StrEnum
-from typing import Any, Protocol
+from typing import Any
+
+from ...plugins.gate import (  # noqa: F401 - re-export 兼容历史 import
+    FaceDecision,
+    FaceGateContext,
+    FaceGateDecision,
+    FaceGateLog,
+    FaceGatePolicy,
+    decision_from_note,
+    decision_from_rt,
+)
 
 __all__ = [
     "FaceDecision", "decision_from_note", "decision_from_rt",
     "FaceGateContext", "FaceGateLog", "FaceGateDecision",
     "FaceGatePolicy", "ThreeBandPolicy", "_classify_per_face", "_face_detail_lines",
 ]
-
-
-class FaceDecision(StrEnum):
-    """人脸门控的单帧决策态（值与历史字符串一致）。"""
-
-    STRANGER = "stranger"
-    UNCERTAIN = "uncertain"
-    KNOWN = "known"
-    SKIP = "skip"
-
-
-def decision_from_note(note: dict[str, Any] | None) -> FaceDecision | None:
-    """从 `gate_notes["face"]` 读取决策；缺字段或未知值返回 None。"""
-    if not note:
-        return None
-    raw = note.get("_decision")
-    if raw is None:
-        return None
-    try:
-        return FaceDecision(str(raw))
-    except ValueError:
-        return None
-
-
-def decision_from_rt(rt: Any) -> FaceDecision | None:
-    """从 `RuleRuntime.face_decision` 读取决策；空值或未知值返回 None。"""
-    raw = getattr(rt, "face_decision", None)
-    if not raw:
-        return None
-    try:
-        return FaceDecision(str(raw))
-    except ValueError:
-        return None
 
 
 def _classify_per_face(per_face: list[dict], ceiling: float) -> tuple[list, list, list]:
@@ -82,53 +53,6 @@ def _face_detail_lines(faces: list[dict]) -> str:
 
 def _info_log(msg: str, *args: Any) -> FaceGateLog:
     return FaceGateLog(logging.INFO, msg, args)
-
-
-@dataclass(frozen=True)
-class FaceGateContext:
-    """单次人脸门控判定的全部输入。
-
-    规则级阈值（face_threshold / face_empty_as_stranger / face_authoritative 等）
-    随 `rule` 传入，全局参数随 `settings` 传入；策略对象本身无规则状态，
-    因此进程级单例也能正确处理每条规则与摄像头级 overrides。
-    """
-
-    camera_name: str
-    fa: Any
-    hits: list[Any]
-    rule: Any
-    settings: Any
-    band: float
-    ceiling: float
-    arbitration: bool
-    id_dec: Any = None
-    no_face_log: bool = False
-
-
-@dataclass(frozen=True)
-class FaceGateLog:
-    """日志规格：纯数据，由 `_face_gate` 用共享 sampler logger 输出。"""
-
-    level: int
-    msg: str
-    args: tuple[Any, ...] = ()
-
-
-@dataclass(frozen=True)
-class FaceGateDecision:
-    """策略输出：决策态、是否放行、状态文案、门控依据快照与日志规格。"""
-
-    decision: FaceDecision
-    passed: bool
-    reason: str = ""
-    note: dict[str, Any] | None = None
-    log: FaceGateLog | None = None
-
-
-class FaceGatePolicy(Protocol):
-    """人脸门控策略契约：第三方可通过 `face_gate.<name>` entry_points 替换。"""
-
-    def decide(self, ctx: FaceGateContext) -> FaceGateDecision: ...
 
 
 class ThreeBandPolicy:

@@ -29,13 +29,28 @@ from ..notify import Notifier, PolicyNotifier
 from ..pipeline.supervisor import Supervisor
 from ..recording import RecordingManager
 from ..streaming.synthetic import SyntheticStream
-from ..vision.detector import Detector, StubDetector
+from ..vision.detector import Detector, StubDetector, YoloDetector
 from ..vision.face import StubFaceRecognizer
 from ..vision.pose import StubPoseEstimator
 from ..vision.vlm import StubVlm, VlmAnalyzer
 from ..vision.vlm_executor import GlobalVlmExecutor
 
 logger = logging.getLogger(__name__)
+
+
+def _close_component(name: str, comp: Any) -> None:
+    """调用组件可选的 close()；异常只记日志，不阻断其余资源释放。
+
+    `camwatch.plugins` 契约约定：第三方工厂返回的组件可实现 `close() -> None`
+    释放模型、连接或后台线程，由 AppState.shutdown() 统一触发。
+    """
+    close = getattr(comp, "close", None)
+    if close is None:
+        return
+    try:
+        close()
+    except Exception as exc:  # noqa: BLE001 - 关闭阶段不能影响其它组件清理
+        logger.warning("组件 %s 的 close() 失败: %s", name, exc, exc_info=True)
 
 
 @dataclass
@@ -61,12 +76,29 @@ class AppState:
     health_monitor: HealthMonitor | None = None
 
     def component_status(self) -> dict[str, Any]:
-        """真实可用性：注入了组件才算 ready，失败原因写进 errors。"""
+        """真实可用性 + 插件可观测性：注入了组件才算 ready，失败原因写进 errors。"""
+        from ..plugins import COMPONENT_KINDS, CONTRACT_VERSION
+        from ..registry import DEFAULT_IMPL, available
+
+        raw_impls = {
+            "detector": self.settings.detector_impl or DEFAULT_IMPL["detector"],
+            "vlm": self.settings.vlm_impl or DEFAULT_IMPL["vlm"],
+            "pose": self.settings.pose_impl or DEFAULT_IMPL["pose"],
+            "face": self.settings.face_impl or DEFAULT_IMPL["face"],
+            "notifier": self.settings.notifier_impl or DEFAULT_IMPL["notifier"],
+            "face_gate": self.settings.face_gate_impl or DEFAULT_IMPL["face_gate"],
+        }
+        if self.stub:
+            for kind in ("detector", "vlm", "pose", "face"):
+                raw_impls[kind] = "stub"
         return {
             "pose_ready": self.pose is not None,
             "face_ready": self.face is not None,
             "detector_ready": self.detector is not None,
             "errors": dict(self.component_errors),
+            "contract_version": CONTRACT_VERSION,
+            "impls": raw_impls,
+            "available": {kind: available(kind) for kind in COMPONENT_KINDS},
         }
 
     def shutdown(self) -> None:
@@ -77,6 +109,17 @@ class AppState:
             self.recorder.close()
         if self.notifier is not None:
             self.notifier.close()
+        # 插件生命周期：所有可替换组件统一触发可选 close()（notifier 已由
+        # PolicyNotifier.close() 转调其内层，不重复调用）。
+        for name, comp in (
+            ("detector", self.detector),
+            ("vlm", getattr(self.vlm_executor, "inner", None)
+             if self.vlm_executor is not None else self.vlm),
+            ("pose", self.pose),
+            ("face", self.face),
+            ("face_gate", self.face_gate_policy),
+        ):
+            _close_component(name, comp)
         self.db.close()
 
 
@@ -93,7 +136,8 @@ def build_state(settings: Settings | None = None) -> AppState:
     face: Any = None
     component_errors: dict[str, str] = {}
 
-    from ..registry import DEFAULT_IMPL, resolve as resolve_component
+    from ..registry import DEFAULT_IMPL
+    from ..registry import resolve as resolve_component
 
     def _resolve(kind: str, name: str, *, fallback_to_default: bool) -> Any:
         """按注册点装配组件；失败记录原因，关键组件退回默认、可选组件置 None。"""
@@ -135,6 +179,16 @@ def build_state(settings: Settings | None = None) -> AppState:
         if s.face_enabled:
             face = _resolve("face", s.face_impl, fallback_to_default=False)
 
+    # 仅内置 YoloDetector 时提供跟踪检测器工厂：ByteTrack 的 persist 状态在模型实例内，
+    # 每路必须独立实例。第三方 detector 若要支持跟踪，须自行实现 track()（见
+    # camwatch.plugins.TrackableDetector），不会被静默替换成 YOLO。
+    def _make_yolo_track_detector() -> Any:
+        return YoloDetector(s.yolo_model, s.yolo_conf, s.yolo_iou, s.yolo_device)
+
+    track_factory: Callable[[], Any] | None = (
+        _make_yolo_track_detector if isinstance(detector, YoloDetector) else None
+    )
+
     # 门控策略与视觉组件解耦：演示模式也允许替换判定策略（默认 ThreeBandPolicy）
     face_gate_policy = _resolve("face_gate", s.face_gate_impl, fallback_to_default=True)
 
@@ -167,9 +221,10 @@ def build_state(settings: Settings | None = None) -> AppState:
         cam = db.get_camera(camera_id) if camera_id else None
         return cam.notify_policy if cam is not None else None
 
-    notifier: Notifier = PolicyNotifier(
+    policy_notifier = PolicyNotifier(
         base_notifier, _get_policy, db=db, default_policy=default_policy
     )
+    notifier: Notifier = policy_notifier
     on_incident = notifier.publish
 
     # D 组：事件触发录像（门控通过即录片段）+ 保留策略；ffmpeg 缺失时自动降级为不录制。
@@ -179,13 +234,14 @@ def build_state(settings: Settings | None = None) -> AppState:
     health_monitor = HealthMonitor(s)
 
     supervisor = Supervisor(
-        s, db, detector, vlm_for_workers, stream_factory=stream_factory, pose=pose, face=face,
+        s, db, detector, vlm_for_workers, stream_factory=stream_factory,
+        track_factory=track_factory, pose=pose, face=face,
         on_incident=on_incident, recorder=recorder, face_gate_policy=face_gate_policy,
     )
     return AppState(
         s, db, detector, vlm_for_workers, supervisor, stub, pose, face,
         face_gate_policy=face_gate_policy, notifier=notifier,
-        policy_notifier=notifier,
+        policy_notifier=policy_notifier,
         vlm_executor=vlm_executor,
         component_errors=component_errors,
         recorder=recorder,

@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import math
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
 try:  # 纯几何计算不需要 numpy，但关键点通常以 ndarray 传入
@@ -114,7 +114,6 @@ def assess_pose(
     """纯函数：由关键点 + person 框 + 画面尺寸算出倒地判断，便于单测。"""
     kpts = _to_pairs(keypoints)
     height = float(frame_shape[0]) if len(frame_shape) >= 1 else 0.0
-    width = float(frame_shape[1]) if len(frame_shape) >= 2 else 0.0
 
     x1, y1, x2, y2 = bbox
     bw, bh = max(1e-6, x2 - x1), max(1e-6, y2 - y1)

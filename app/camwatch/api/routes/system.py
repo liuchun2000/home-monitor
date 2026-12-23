@@ -11,11 +11,14 @@ from pydantic import BaseModel, Field
 from ... import __version__
 from ...db import DASHBOARD_MAX_CAMERAS
 from ...rule_specs import (
-    DEFAULT_PROMPT, DEFAULT_VLM_SCHEMA, PRESET_RULES, rule_schema_payload,
+    DEFAULT_PROMPT,
+    DEFAULT_VLM_SCHEMA,
+    PRESET_RULES,
+    rule_schema_payload,
 )
 from ...timeutil import get_timezone_name
 from ..deps import AppState, get_state
-from ._common import _merge  # noqa: F401（兼容旧 import）
+from ._common import _merge  # noqa: F401 - 兼容旧 import（tests/test_per_camera_track.py）
 
 router = APIRouter(prefix="/api")
 logger = logging.getLogger(__name__)
@@ -65,6 +68,13 @@ def _health_payload(st: AppState) -> dict[str, Any]:
         # C3：全局 VLM 队列的实时状态（未装配时为 None）
         "vlm_queue": st.vlm_executor.stats() if st.vlm_executor is not None else None,
         "errors": comp["errors"],
+        # 插件可观测性：契约版本、当前每类生效的实现名与可用实现列表
+        "components": {
+            "contract_version": comp["contract_version"],
+            "impls": comp["impls"],
+            "available": comp["available"],
+            "errors": comp["errors"],
+        },
         # G 组：前端实时预览配置（auto/hls/snapshot + HLS 基地址）
         "preview": {
             "mode": mode,

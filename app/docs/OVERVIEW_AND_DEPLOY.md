@@ -1,9 +1,9 @@
 # camwatch 项目总览与部署指南
 
 > **文档定位**：本文是项目总览、功能现状与部署方式的**唯一现行口径**。
-> 适用代码基线：`2026-12-23`（`camwatch.__version__ = 0.2.0`，单一来源见 `camwatch/__init__.py`），全量测试 `252 collected / 251 passed / 1 skipped`（跳过项为需要真实 MQTT broker 的 `--live` 测试）。
+> 适用代码基线：`2026-12-23`（`camwatch.__version__ = 0.2.0`，单一来源见 `camwatch/__init__.py`），全量测试 `255 collected / 254 passed / 1 skipped`（跳过项为需要真实 MQTT broker 的 `--live` 测试），CI 另含 `ruff check .` 与 `mypy camwatch`。
 >
-> 与 `README.md`、`REAL_MODE_SETUP.md`、`USER_GUIDE.md` 中旧内容冲突时，以**本文 + 当前代码**为准；功能状态、安装与部署运维以本文为准，参数/配置/界面/API 以 `USER_GUIDE.md` 为准，本机脚本与现场操作以 `USAGE.md` 为准；`docs/` 下其余文档保留为专题资料。
+> 与 `README.md`、`REAL_MODE_SETUP.md`、`USER_GUIDE.md` 中旧内容冲突时，以**本文 + 当前代码**为准；功能状态、安装与部署运维以本文为准，参数/配置/界面/API 以 `USER_GUIDE.md` 为准，本机脚本与现场操作以 `USAGE.md` 为准，第三方组件扩展以 [PLUGIN_DEVELOPMENT.md](PLUGIN_DEVELOPMENT.md) 为准；`docs/` 下其余文档保留为专题资料。
 > 本文所有"状态"均按代码实际实现标注；"预置默认"与"线上库当前值"分开描述，避免把现场调过的参数当成代码默认。
 
 ---
@@ -280,11 +280,11 @@ python3.12 -m venv .venv && source .venv/bin/activate
 pip install -e .                       # 核心依赖，演示模式开箱即用
 pip install -e ".[vision,notify]"      # 真实模式：YOLO + ByteTrack 跟踪 + MQTT
 pip install -e ".[face]"               # 可选：人脸比对（insightface / onnxruntime）
-pip install -e ".[dev]"                # 可选：pytest 等测试依赖
+pip install -e ".[dev]"                # 可选：pytest / ruff / mypy 等开发与 CI 依赖
 camwatch --check                       # 与 python -m camwatch.cli --check 等价
 ```
 
-`requirements.txt` 保留为全量运行时依赖锁定，`requirements-dev.txt` 为轻量测试依赖（不含 torch / ultralytics / insightface，供 CI 使用）。
+`requirements.txt` 保留为全量运行时依赖锁定（不含 ruff / mypy），`requirements-dev.txt` 为轻量测试与静态检查依赖（不含 torch / ultralytics / insightface，供 CI 使用，与 `pyproject.toml` 的 `dev` 组对齐）。
 
 #### 组件扩展点（entry_points）
 
@@ -299,7 +299,7 @@ camwatch --check                       # 与 python -m camwatch.cli --check 等�
 | `notifier` | `CAMWATCH_NOTIFIER_IMPL` | `mqtt` |
 | `face_gate` | `CAMWATCH_FACE_GATE_IMPL` | `three_band` |
 
-其中 `face_gate` 是人脸**门控判定策略**（接口 `FaceGatePolicy.decide(ctx)`，契约与默认实现见 `camwatch/pipeline/worker_parts/_gate_policy.py`），与 `face`（人脸识别器）是两个独立扩展点：`CAMWATCH_FACE_IMPL` 换「怎么识别」，`CAMWATCH_FACE_GATE_IMPL` 换「怎么把相似度判成陌生人/不确定/家人」。策略随规则上下文（`FaceGateContext`，含规则级 `face_threshold` / `face_empty_as_stranger` / `face_authoritative`）计算，不持有规则状态。
+其中 `face_gate` 是人脸**门控判定策略**（接口 `FaceGatePolicy.decide(ctx)`，公开契约见 `camwatch.plugins`，默认实现见 `camwatch/pipeline/worker_parts/_gate_policy.py`；第三方开发指南见 [PLUGIN_DEVELOPMENT.md](PLUGIN_DEVELOPMENT.md)），与 `face`（人脸识别器）是两个独立扩展点：`CAMWATCH_FACE_IMPL` 换「怎么识别」，`CAMWATCH_FACE_GATE_IMPL` 换「怎么把相似度判成陌生人/不确定/家人」。策略随规则上下文（`FaceGateContext`，含规则级 `face_threshold` / `face_empty_as_stranger` / `face_authoritative`）计算，不持有规则状态。
 
 第三方替换示例（在自己的包中声明，无需修改 `camwatch/api/deps.py`）：
 
@@ -632,8 +632,10 @@ WantedBy=multi-user.target
 ```bash
 cd app
 .venv/bin/python -m camwatch.cli --check
+.venv/bin/python -m ruff check .
+.venv/bin/python -m mypy camwatch
 .venv/bin/python -m pytest -q
-# 当前基线（2026-12-23）：252 collected, 251 passed, 1 skipped（MQTT live 用例）
+# 当前基线（2026-12-23）：255 collected, 254 passed, 1 skipped（MQTT live 用例）
 ```
 
 真实模式链路验收顺序：流可达（测试流/ffprobe）→ 采样帧增长 → YOLO 命中增长 → 触发加密采样 → VLM 调用与事件落库 → 证据图/片段/标注/通知符合配置 → 健康接口无持续告警。准确率建议用「评估与漏报」页记录人工确认与漏报区间后按分层指标实测，不达标不建议作为唯一安全报警器。

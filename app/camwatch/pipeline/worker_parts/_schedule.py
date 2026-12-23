@@ -7,8 +7,8 @@ from typing import Any
 
 from ...models import PipelineState, ReviewStatus, TriggerMode
 from ...vision.vlm import VlmVerdict
-from ..ring import FrameItem
 from .._worker_common import RuleRuntime, WorkerBase, logger
+from ..ring import FrameItem
 from ._gate_policy import FaceDecision, decision_from_rt
 
 

@@ -34,6 +34,8 @@ dev = [
     "pillow==13.0.0",
     "pillow-heif==1.9.0",
     "paho-mqtt==2.1.0",
+    "ruff==0.17.8",
+    "mypy==2.5.0",
 ]
 
 [project.scripts]
@@ -51,4 +53,34 @@ camwatch = [
     "web/static/*",
     "web/static/modules/*",
     "web/vendor/*",
+]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+exclude = [".venv", "data", "camwatch/web/vendor"]
+
+[tool.ruff.lint]
+# 正确性 + 未使用代码 + 导入规范；E701/E702 等项目既有的分号/单行风格暂不强制
+select = ["E4", "E7", "E9", "F", "I"]
+ignore = ["E701", "E702", "E731", "E741"]
+
+[tool.ruff.lint.per-file-ignores]
+"**/__init__.py" = ["F401"]
+"camwatch/api/routes/__init__.py" = ["F401"]
+"tests/*.py" = ["F401", "F821", "I001"]
+
+# 渐进式类型检查：先覆盖公开契约、配置、领域模型与装配层，
+# 待 vision/pipeline 的 mixin 与 Any 契约收敛后再逐步放宽 exclude。
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true
+follow_imports = "silent"
+warn_unused_ignores = true
+exclude = [
+    "camwatch/pipeline/",
+    "camwatch/vision/",
+    "camwatch/streaming/",
+    "camwatch/api/routes/",
+    "tests/",
 ]

@@ -12,7 +12,7 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from ..pipeline.ring import FrameItem, FrameRing
+from ..pipeline.ring import FrameRing
 
 logger = logging.getLogger(__name__)
 
@@ -140,8 +140,8 @@ class SharedFrameSource:
     def _motion_thumbnail(self, frame: Any) -> Any:
         """帧差用的小缩略图：灰度化 + 缩到 motion_diff_width，最小化 CPU。"""
         try:
-            import numpy as np
             import cv2  # type: ignore
+            import numpy as np
             h, w = frame.shape[:2]
             if w > self.motion_diff_width:
                 scale = self.motion_diff_width / float(w)

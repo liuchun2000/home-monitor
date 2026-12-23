@@ -14,3 +14,7 @@ opencv-python-headless==4.10.0.84
 pillow==13.0.0
 pillow-heif==1.9.0
 paho-mqtt==2.1.0
+
+# 静态检查（仅开发/CI，不属于运行时依赖；版本与 pyproject.toml dev extras 对齐）
+ruff==0.17.8
+mypy==2.5.0

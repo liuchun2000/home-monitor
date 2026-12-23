@@ -10,7 +10,11 @@ from ...models import Incident, ReviewStatus, now_iso
 from ...timeutil import mono_to_local_iso
 from ...vision.vlm import VlmVerdict
 from .._worker_common import (
-    RuleRuntime, WorkerBase, _EvidenceSnapshot, _strip_local_paths, logger,
+    RuleRuntime,
+    WorkerBase,
+    _EvidenceSnapshot,
+    _strip_local_paths,
+    logger,
 )
 
 

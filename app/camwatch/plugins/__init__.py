@@ -1,0 +1,62 @@
+"""camwatch 公开插件契约（第三方扩展的稳定导入面）。
+
+第三方包只需依赖 ``camwatch.plugins`` 与 ``camwatch.registry``，不要导入
+``camwatch.pipeline.*`` / ``camwatch.vision.*`` 等内部实现路径。
+
+扩展方式（见 docs/PLUGIN_DEVELOPMENT.md）：
+
+    # 第三方包 pyproject.toml
+    [project.entry-points."camwatch.components"]
+    detector.acme = "acme_camwatch:build_detector"
+
+    # 第三方包代码
+    from camwatch.plugins import Detector, Detection
+    def build_detector(settings):
+        return MyDetector(...)
+
+工厂签名为 ``(settings) -> component``。组件可选实现 ``close() -> None``：
+应用关闭时 ``AppState.shutdown()`` 会对所有已装配组件调用它（异常只记日志，
+不影响其它组件释放），建议释放模型、网络连接、后台线程等资源。
+
+契约版本见 ``CONTRACT_VERSION``；主版本变化表示不兼容的契约调整。
+"""
+
+from __future__ import annotations
+
+from typing import Literal, TypeAlias
+
+from ..notify import Notifier
+from ..registry import Factory
+from ..vision.detector import Detection, Detector, TrackableDetector
+from ..vision.face import FaceAssessment, FaceRecognizer
+from ..vision.pose import FallAssessment, PoseEstimator
+from ..vision.vlm import VlmAnalyzer, VlmVerdict
+from .gate import (
+    FaceDecision,
+    FaceGateContext,
+    FaceGateDecision,
+    FaceGateLog,
+    FaceGatePolicy,
+    decision_from_note,
+    decision_from_rt,
+)
+
+CONTRACT_VERSION = "1.0"
+
+ComponentKind: TypeAlias = Literal[
+    "detector", "vlm", "pose", "face", "notifier", "face_gate"
+]
+COMPONENT_KINDS: tuple[ComponentKind, ...] = (
+    "detector", "vlm", "pose", "face", "notifier", "face_gate",
+)
+
+__all__ = [
+    "CONTRACT_VERSION", "COMPONENT_KINDS", "ComponentKind", "Factory",
+    "Detector", "Detection", "TrackableDetector",
+    "VlmAnalyzer", "VlmVerdict",
+    "PoseEstimator", "FallAssessment",
+    "FaceRecognizer", "FaceAssessment",
+    "Notifier",
+    "FaceDecision", "FaceGateContext", "FaceGateDecision", "FaceGateLog",
+    "FaceGatePolicy", "decision_from_note", "decision_from_rt",
+]

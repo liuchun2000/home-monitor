@@ -31,14 +31,18 @@ from .ring import FrameItem, FrameRing
 logger = logging.getLogger(__name__)
 
 from ._worker_common import (  # noqa: E402
-    RuleRuntime, _EvidenceSnapshot, _strip_local_paths, _pick_frames, _pick_pose_frames,
+    RuleRuntime,
+    _EvidenceSnapshot,
+    _pick_frames,
+    _pick_pose_frames,
+    _strip_local_paths,
     resolve_track_enabled,
 )
-from .worker_parts._stream import StreamMixin  # noqa: E402
-from .worker_parts._schedule import ScheduleMixin  # noqa: E402
-from .worker_parts._gate import GateMixin  # noqa: E402
-from .worker_parts._vlm import VlmMixin  # noqa: E402
 from .worker_parts._evidence import EvidenceMixin  # noqa: E402
+from .worker_parts._gate import GateMixin  # noqa: E402
+from .worker_parts._schedule import ScheduleMixin  # noqa: E402
+from .worker_parts._stream import StreamMixin  # noqa: E402
+from .worker_parts._vlm import VlmMixin  # noqa: E402
 
 __all__ = [
     "CameraWorker", "RuleRuntime", "_EvidenceSnapshot", "_strip_local_paths",
@@ -63,9 +67,10 @@ class CameraWorker(StreamMixin, ScheduleMixin, GateMixin, VlmMixin, EvidenceMixi
         vlm: VlmAnalyzer,
         *,
         stream_factory: Callable[[], Any] | None = None,
+        track_factory: Callable[[], Any] | None = None,
         pose: Any = None,
         face: Any = None,
-        on_incident: Callable[[Incident], None] | None = None,
+        on_incident: Callable[[Incident], Any] | None = None,
         recorder: Any = None,
         face_gate_policy: Any = None,
     ) -> None:
@@ -131,22 +136,36 @@ class CameraWorker(StreamMixin, ScheduleMixin, GateMixin, VlmMixin, EvidenceMixi
         )
         self.track_enabled = resolve_track_enabled(self.camera, settings)
         # 阶段1：跟踪检测器必须每路独立——ByteTrack 的 persist 状态在模型实例内，
-        # 全局共享会导致 camera 间 track_id 串号。注入的 detector 若自带 track()（如
-        # StubDetector）则复用；否则用相同模型参数另建一个独立实例（仅开启时创建）。
+        # 全局共享会导致 camera 间 track_id 串号。
+        # 注入的 detector 若自带 track()（如 StubDetector）则复用；否则仅使用显式注入的
+        # track_factory 构造独立实例。绝不在此硬编码回退到 YoloDetector：否则第三方
+        # detector 在开启跟踪时会被静默旁路，破坏组件可替换性。
         self._track_detector: Any = None
         if self.track_enabled:
             if detector is not None and hasattr(detector, "track"):
                 self._track_detector = detector
-            else:
+            elif track_factory is not None:
                 try:
-                    from ..vision.detector import YoloDetector
-                    self._track_detector = YoloDetector(
-                        settings.yolo_model, settings.yolo_conf, settings.yolo_iou, settings.yolo_device,
-                    )
+                    candidate = track_factory()
+                    if hasattr(candidate, "track"):
+                        self._track_detector = candidate
+                    else:
+                        self.track_enabled = False
+                        logger.warning(
+                            "摄像头 %s 的 track_factory 返回对象不支持 track()，已关闭跟踪",
+                            camera.name,
+                        )
                 except Exception as exc:  # noqa: BLE001 - 建跟踪实例失败则退回普通 detect()
                     logger.warning("摄像头 %s 跟踪检测器创建失败，退回 detect(): %s",
                                    camera.name, exc)
                     self._track_detector = None
+            else:
+                self.track_enabled = False
+                logger.warning(
+                    "摄像头 %s 启用了跟踪，但 detector(%s) 不支持 track() 且未注入 track_factory，"
+                    "已关闭跟踪（不会静默回退到 YoloDetector）",
+                    camera.name, type(detector).__name__ if detector is not None else "None",
+                )
         self._status_lock = threading.Lock()
         # 冷却字段同时被主循环与 API（手动重置）访问，用可重入锁保证组合操作原子性。
         self._cooldown_lock = threading.RLock()

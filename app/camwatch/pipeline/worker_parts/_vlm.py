@@ -8,12 +8,18 @@ from typing import Any
 
 from ...models import PipelineState, ReviewStatus, TriggerMode
 from ...rule_specs import (
-    stranger_confirmed_prompt, stranger_uncertain_prompt, strip_stranger_misleading,
+    stranger_confirmed_prompt,
+    stranger_uncertain_prompt,
+    strip_stranger_misleading,
 )
 from ...vision.vlm import VlmVerdict, classify_vlm_error, trim_frames
 from ...vision.vlm_executor import priority_for_severity
 from .._worker_common import (
-    RuleRuntime, WorkerBase, _pick_frames, _pick_pose_frames, logger,
+    RuleRuntime,
+    WorkerBase,
+    _pick_frames,
+    _pick_pose_frames,
+    logger,
 )
 from ._gate_policy import FaceDecision, decision_from_note
 
@@ -603,7 +609,6 @@ class VlmMixin(WorkerBase):
 
     def _start_probe(self, rt: RuleRuntime, now: float) -> None:
         """发起一次降级恢复探测：复用缓存帧调一次 VLM，结果走 _finish_vlm 的探测分支。"""
-        rule = rt.rule
         interval = max(1.0, float(self.settings.vlm_probe_interval_s))
         allowed, _ = self._probe_due(now, interval)
         if not allowed:

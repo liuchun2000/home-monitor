@@ -105,7 +105,7 @@ class MqttNotifier:
         # 用宽松签名兼容两种，避免绑定时因参数个数报错。
         client.on_connect = on_connect
         client.on_disconnect = on_disconnect
-        client.reconnect_on_failure = True
+        client.reconnect_on_failure = True  # type: ignore[attr-defined]
         return client
 
     def start(self) -> None:
@@ -143,7 +143,7 @@ class MqttNotifier:
             info = client.publish(self.topic(incident), self.payload(incident), qos=self.qos)
             # qos>0 的 wait_for_publish 确保进入发送队列；超时不阻塞主流程太久。
             info.wait_for_publish(timeout=2.0)
-            return info.rc == 0  # type: ignore[attr-defined]
+            return info.rc == 0
         except Exception as exc:  # noqa: BLE001
             logger.warning("MQTT 发布事件失败: %s", exc)
             return False

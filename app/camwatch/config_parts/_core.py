@@ -6,8 +6,6 @@ import os
 
 from pydantic import BaseModel, Field
 
-from ._env import _env_bool, _env_float, _env_int, _env_str
-
 
 class CoreSettings(BaseModel):
     # 时区：所有墙上时间（事件发生时间、created_at/updated_at 等）按此时区显示，

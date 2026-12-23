@@ -7,13 +7,11 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from ...discovery import (
-    DEFAULT_PORTS as ONVIF_DEFAULT_PORTS,
-    discover as onvif_discover,
-    get_device_info as onvif_get_device_info,
-    get_stream_uris as onvif_get_stream_uris,
-    onvif_targets_from_pull_url,
-)
+from ...discovery import DEFAULT_PORTS as ONVIF_DEFAULT_PORTS
+from ...discovery import discover as onvif_discover
+from ...discovery import get_device_info as onvif_get_device_info
+from ...discovery import get_stream_uris as onvif_get_stream_uris
+from ...discovery import onvif_targets_from_pull_url
 from ...models import Camera, OnvifDeviceInfo, now_iso
 from ..deps import get_state
 

@@ -6,7 +6,7 @@ import os
 
 from pydantic import BaseModel, Field
 
-from ._env import _env_bool, _env_float, _env_int, _env_str
+from ._env import _env_bool, _env_float, _env_int
 
 
 class ServiceSettings(BaseModel):
