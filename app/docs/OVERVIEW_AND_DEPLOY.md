@@ -1,7 +1,7 @@
 # camwatch 项目总览与部署指南
 
 > **文档定位**：本文是项目总览、功能现状与部署方式的**唯一现行口径**。
-> 适用代码基线：`2026-12-23`（`camwatch.__version__ = 0.2.0`，单一来源见 `camwatch/__init__.py`），全量测试 `230 collected / 229 passed / 1 skipped`（跳过项为需要真实 MQTT broker 的 `--live` 测试）。
+> 适用代码基线：`2026-12-23`（`camwatch.__version__ = 0.2.0`，单一来源见 `camwatch/__init__.py`），全量测试 `236 collected / 235 passed / 1 skipped`（跳过项为需要真实 MQTT broker 的 `--live` 测试）。
 >
 > 与 `README.md`、`REAL_MODE_SETUP.md`、`USER_GUIDE.md` 中旧内容冲突时，以**本文 + 当前代码**为准；功能状态、安装与部署运维以本文为准，参数/配置/界面/API 以 `USER_GUIDE.md` 为准，本机脚本与现场操作以 `USAGE.md` 为准；`docs/` 下其余文档保留为专题资料。
 > 本文所有"状态"均按代码实际实现标注；"预置默认"与"线上库当前值"分开描述，避免把现场调过的参数当成代码默认。
@@ -288,14 +288,29 @@ camwatch --check                       # 与 python -m camwatch.cli --check 等�
 
 #### 组件扩展点（entry_points）
 
-`camwatch/registry.py` 提供 `register / resolve / available`：先查内置实现，再查 `importlib.metadata.entry_points(group="camwatch.components")`，注册名约定为 `<kind>.<name>`。第三方替换检测器只需在自己的包中声明：
+`camwatch/registry.py` 提供 `register / resolve / available` 与 `DEFAULT_IMPL`：先查内置实现，再查 `importlib.metadata.entry_points(group="camwatch.components")`，注册名约定为 `<kind>.<name>`。五类组件均可在真实模式下替换，工厂统一签名 `(settings) -> 组件实例`，默认实现与配置项如下：
+
+| 组件 kind | 配置项 | 内置默认实现 |
+|---|---|---|
+| `detector` | `CAMWATCH_DETECTOR_IMPL` | `yolo` |
+| `vlm` | `CAMWATCH_VLM_IMPL` | `openai_compatible` |
+| `pose` | `CAMWATCH_POSE_IMPL` | `yolo` |
+| `face` | `CAMWATCH_FACE_IMPL` | `insightface` |
+| `notifier` | `CAMWATCH_NOTIFIER_IMPL` | `mqtt` |
+
+第三方替换示例（在自己的包中声明，无需修改 `camwatch/api/deps.py`）：
 
 ```toml
 [project.entry-points."camwatch.components"]
 detector.acme = "acme_camwatch:build_detector"
+vlm.acme = "acme_camwatch:build_vlm"
 ```
 
-然后在 `.env` 设置 `CAMWATCH_DETECTOR_IMPL=acme`（工厂签名 `(settings) -> Detector`），无需修改 `camwatch/api/deps.py`。`CAMWATCH_VLM_IMPL` / `CAMWATCH_POSE_IMPL` / `CAMWATCH_FACE_IMPL` / `CAMWATCH_NOTIFIER_IMPL` 已同步到 `.env.example` 作为预留，当前版本仅 `detector_impl` 生效；装配异常会记录到 `component_errors` 并退回默认实现。
+然后在 `.env` 设置对应的 `CAMWATCH_<KIND>_IMPL=acme`。装配异常会记录到 `component_errors`：关键组件（detector/vlm/notifier）退回默认实现，可选初筛（pose/face）置 None 退回 P0 行为。演示模式（`CAMWATCH_STUB=1`）固定使用 Stub 视觉组件，`*_impl` 仅对通知器生效。验收用例见 `tests/test_registry.py`。
+
+#### REST 路由扩展（自动发现）
+
+`camwatch/api/routes/__init__.py` 通过 `discover_routers()` 自动聚合同包下所有非下划线开头的子域模块中的 `router`，并跳过不含 `router` 的工具模块（如 `_common.py`）。新增路由域只需在 `camwatch/api/routes/` 下新建 `<domain>.py` 并定义 `router = APIRouter(prefix="/api")`，无需修改 `__init__.py`；验收用例见 `tests/test_route_discovery.py`。
 
 ### 6.2 演示模式（无需摄像头/模型，约 5 分钟）
 
@@ -614,7 +629,7 @@ WantedBy=multi-user.target
 cd app
 .venv/bin/python -m camwatch.cli --check
 .venv/bin/python -m pytest -q
-# 当前基线（2026-12-23）：230 collected, 229 passed, 1 skipped（MQTT live 用例）
+# 当前基线（2026-12-23）：236 collected, 235 passed, 1 skipped（MQTT live 用例）
 ```
 
 真实模式链路验收顺序：流可达（测试流/ffprobe）→ 采样帧增长 → YOLO 命中增长 → 触发加密采样 → VLM 调用与事件落库 → 证据图/片段/标注/通知符合配置 → 健康接口无持续告警。准确率建议用「评估与漏报」页记录人工确认与漏报区间后按分层指标实测，不达标不建议作为唯一安全报警器。

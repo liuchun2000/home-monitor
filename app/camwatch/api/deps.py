@@ -7,6 +7,10 @@ P1 之后多了两个可注入组件：
   pose  姿态估计（摔倒初筛）——CAMWATCH_POSE_ENABLED=0 时关闭
   face  人脸比对（陌生人初筛）——CAMWATCH_FACE_ENABLED=0 时关闭
 两者都传 None 时，规则里的 use_pose / use_face 会自动退回 P0 行为（只用 YOLO 命中）。
+
+B3：真实模式下 detector/vlm/pose/face/notifier 五类组件统一经 camwatch.registry
+解析（默认实现 + 第三方 entry_points），分别由 CAMWATCH_<KIND>_IMPL 选择；
+演示模式（CAMWATCH_STUB=1）固定使用 Stub 组件，*_impl 仅对通知器生效。
 """
 
 from __future__ import annotations
@@ -20,14 +24,14 @@ from ..config import Settings
 from ..db import Database
 from ..health import HealthMonitor
 from ..models import NotificationPolicy
-from ..notify import Notifier, PolicyNotifier, build_notifier
+from ..notify import Notifier, PolicyNotifier
 from ..pipeline.supervisor import Supervisor
 from ..recording import RecordingManager
 from ..streaming.synthetic import SyntheticStream
-from ..vision.detector import Detector, StubDetector, YoloDetector
+from ..vision.detector import Detector, StubDetector
 from ..vision.face import StubFaceRecognizer
 from ..vision.pose import StubPoseEstimator
-from ..vision.vlm import StubVlm, VlmAnalyzer, VlmClient
+from ..vision.vlm import StubVlm, VlmAnalyzer
 from ..vision.vlm_executor import GlobalVlmExecutor
 
 logger = logging.getLogger(__name__)
@@ -87,6 +91,21 @@ def build_state(settings: Settings | None = None) -> AppState:
     face: Any = None
     component_errors: dict[str, str] = {}
 
+    from ..registry import DEFAULT_IMPL, resolve as resolve_component
+
+    def _resolve(kind: str, name: str, *, fallback_to_default: bool) -> Any:
+        """按注册点装配组件；失败记录原因，关键组件退回默认、可选组件置 None。"""
+        default = DEFAULT_IMPL[kind]
+        try:
+            return resolve_component(kind, name, default=default)(s)
+        except Exception as exc:  # noqa: BLE001
+            component_errors[kind] = str(exc)
+            if fallback_to_default:
+                logger.warning("%s 实现 %r 不可用，退回默认 %s: %s", kind, name, default, exc)
+                return resolve_component(kind, "", default=default)(s)
+            logger.warning("%s 实现 %r 不可用，已关闭该组件: %s", kind, name, exc)
+            return None
+
     if stub:
         # 第一帧空、之后一直"有人"：演示时能稳定走到姿态确认 → 加密采样 → VLM
         detector: Detector | None = StubDetector([[], ["person"]])
@@ -103,71 +122,15 @@ def build_state(settings: Settings | None = None) -> AppState:
         face = StubFaceRecognizer([{"known": False, "similarity": 0.18}])
         stream_factory = lambda: SyntheticStream()
     else:
-        # B2：检测器经注册点装配（内置 yolo + 第三方 entry_points），
-        # 装配失败时记录到 component_errors 并退回默认 YoloDetector，行为与 pose/face 一致。
-        from ..registry import resolve as resolve_component
-
-        try:
-            detector = resolve_component("detector", s.detector_impl, default="yolo")(s)
-        except Exception as exc:  # noqa: BLE001
-            component_errors["detector"] = str(exc)
-            logger.warning("检测器实现 %r 不可用，退回默认 YoloDetector: %s", s.detector_impl, exc)
-            detector = YoloDetector(s.yolo_model, s.yolo_conf, s.yolo_iou, s.yolo_device)
-        vlm = VlmClient(
-            s.vlm_base_url, s.vlm_api_key, s.vlm_model, s.vlm_timeout_s, s.jpeg_quality,
-            context_tokens=s.vlm_context_tokens,
-            tokens_per_image=s.vlm_tokens_per_image,
-            prompt_tokens=s.vlm_prompt_tokens,
-            output_reserve_tokens=s.vlm_output_reserve_tokens,
-            context_overflow_retries=s.vlm_context_overflow_retries,
-            response_format=s.vlm_response_format,
-        )
+        # B3：五类组件统一经注册点装配（内置默认实现 + 第三方 entry_points）。
+        # 关键组件（detector/vlm/notifier）失败退回默认；可选初筛（pose/face）失败
+        # 置 None 退回 P0 行为，与 D3 语义一致；所有失败原因写进 component_errors。
+        detector = _resolve("detector", s.detector_impl, fallback_to_default=True)
+        vlm = _resolve("vlm", s.vlm_impl, fallback_to_default=True)
         if s.pose_enabled:
-            try:
-                from ..vision.pose import YoloPoseEstimator
-
-                pose = YoloPoseEstimator(
-                    s.pose_model,
-                    s.pose_conf,
-                    s.pose_device,
-                    fall_threshold=s.pose_fall_threshold,
-                    use_roi=s.roi_enabled,
-                    roi_pad=s.roi_pad,
-                    roi_min_gain_ratio=s.roi_min_gain_ratio,
-                )
-            except Exception as exc:  # noqa: BLE001 - 组件不可用不应阻止应用启动
-                component_errors["pose"] = str(exc)
-                logger.warning("姿态初筛不可用，已退回 P0 行为: %s", exc)
+            pose = _resolve("pose", s.pose_impl, fallback_to_default=False)
         if s.face_enabled:
-            # D3：装配前先确认依赖真的装了。缺 insightface/onnxruntime 时不再注入
-            # 一个"构造不报错、recognize 永远失败"的识别器，而是置 None 让门控
-            # 按文档承诺退回 P0 纯 VLM，并在 /api/health、/api/faces 明确提示。
-            try:
-                import insightface  # noqa: F401
-                import onnxruntime  # noqa: F401
-                from ..vision.face import InsightFaceRecognizer
-
-                face = InsightFaceRecognizer(
-                    s.face_dir,
-                    threshold=s.face_threshold,
-                    model_name=s.face_model,
-                    det_size=s.face_det_size,
-                    min_face_px=s.face_min_px,
-                    det_threshold=s.face_det_threshold,
-                    min_similarity=s.face_min_similarity,
-                    use_roi=s.roi_enabled,
-                    roi_pad=s.roi_pad,
-                    roi_min_gain_ratio=s.roi_min_gain_ratio,
-                    roi_min_side=s.roi_min_side,
-                    roi_max_scale=s.roi_max_scale,
-                    roi_face_boost=s.roi_face_boost,
-                    roi_face_boost_min_side=s.roi_face_boost_min_side,
-                    roi_face_boost_max_scale=s.roi_face_boost_max_scale,
-                    roi_face_boost_trigger_px=s.roi_face_boost_trigger_px,
-                )
-            except Exception as exc:  # noqa: BLE001
-                component_errors["face"] = str(exc)
-                logger.warning("人脸比对不可用，陌生人规则退回纯 VLM 判断: %s", exc)
+            face = _resolve("face", s.face_impl, fallback_to_default=False)
 
     # C3：用全局调度器包装 VLM（默认透传，行为不变）。所有 worker 共享这一个实例，
     # 由它统一做优先级排队 + 并发限流 + 有界队列，避免多路并发压垮 Ollama。
@@ -183,7 +146,7 @@ def build_state(settings: Settings | None = None) -> AppState:
 
     # P2：MQTT 通知。on_incident 在事件落库后被调用，把事件发布到 emqx 等总线。
     # 演示模式默认不发到真实 broker，除非显式开启 CAMWATCH_MQTT_ENABLED=1。
-    base_notifier = build_notifier(s)
+    base_notifier = _resolve("notifier", s.notifier_impl, fallback_to_default=True)
 
     # A 组：通知策略外挂层（静默/去重/critical 穿透）。策略为空时透传，行为同改造前。
     # 全局默认策略：静默窗口留空（不静默），去重窗口取 settings.notify_dedup_s（默认 0=不去重）。

@@ -8,7 +8,7 @@ from ._env import _env_str
 
 
 class ComponentSettings(BaseModel):
-    # B2：detector_impl 已接入 api/deps.py::build_state；其余字段预留给 B3 接入。
+    # B3：五类 *_impl 均已接入 api/deps.py::build_state 与 camwatch.registry。
     detector_impl: str = Field(default_factory=lambda: _env_str("CAMWATCH_DETECTOR_IMPL", ""))
     vlm_impl: str = Field(default_factory=lambda: _env_str("CAMWATCH_VLM_IMPL", ""))
     pose_impl: str = Field(default_factory=lambda: _env_str("CAMWATCH_POSE_IMPL", ""))
