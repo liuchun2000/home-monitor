@@ -33,9 +33,12 @@ from ..notify import Notifier
 from ..notify_policy import NotifyDecision, NotifyPolicy
 from ..registry import CONTRACT_VERSION, Factory
 from ..vision.detector import Detection, Detector, TrackableDetector
-from ..vision.face import FaceAssessment, FaceRecognizer
+
+# 只导入契约定义子模块，避免门面导入触发 vision.face.__init__ 的
+# skimage_compat 全局补丁与视觉客户端的导入期副作用。
+from ..vision.face.models import FaceAssessment, FaceRecognizer
 from ..vision.pose import FallAssessment, PoseEstimator
-from ..vision.vlm import VlmAnalyzer, VlmVerdict
+from ..vision.vlm.models import VlmAnalyzer, VlmVerdict
 from .config import PLUGIN_ENV_PREFIX, PluginConfig, plugin_config, plugin_env_key
 from .face import FaceLibrary, supports_face_library
 from .gate import (

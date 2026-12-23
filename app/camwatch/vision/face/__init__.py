@@ -44,7 +44,7 @@
 拆分后的模块（保持旧导入路径 `camwatch.vision.face.*` 不变）：
   - models.py          FaceAssessment / FaceRecognizer / logger
   - gallery.py         姓名校验、扩展名白名单、家人库目录统计、参考照 top-K
-  - skimage_compat.py  skimage estimate 弃用警告补丁（导入即生效）
+  - skimage_compat.py  skimage estimate 弃用警告补丁（构造识别器时按需调用）
   - recognizer.py      InsightFaceRecognizer
   - stub.py            StubFaceRecognizer
 """
@@ -54,7 +54,6 @@ from __future__ import annotations
 from .gallery import _IMG_EXT, _top_reference_photos, list_known_people, valid_face_name
 from .models import FaceAssessment, FaceRecognizer, logger
 from .recognizer import InsightFaceRecognizer
-from .skimage_compat import _patch_skimage_similarity_estimate  # noqa: F401 - 导入即打补丁
 from .stub import StubFaceRecognizer
 
 __all__ = [

@@ -51,6 +51,7 @@ include = ["camwatch*"]
 
 [tool.setuptools.package-data]
 camwatch = [
+    "py.typed",
     "web/index.html",
     "web/static/*",
     "web/static/modules/*",

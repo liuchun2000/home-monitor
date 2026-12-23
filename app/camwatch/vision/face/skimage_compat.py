@@ -1,4 +1,4 @@
-"""skimage `estimate` 弃用警告补丁（导入即生效）。"""
+"""skimage `estimate` 弃用警告补丁（由 InsightFaceRecognizer 构造时按需调用）。"""
 
 from __future__ import annotations
 
@@ -43,6 +43,3 @@ def _patch_skimage_similarity_estimate() -> None:
         setattr(SimilarityTransform, "estimate", _estimate)
     except Exception as exc:  # noqa: BLE001 - 补丁失败不应阻止人脸功能
         logger.debug("skimage SimilarityTransform.estimate 补丁跳过: %s", exc)
-
-
-_patch_skimage_similarity_estimate()

@@ -36,5 +36,5 @@ pillow-heif==1.9.0
 
 # 说明：
 #  - 不需要 MQTT broker；本应用通过 HTTP API + SQLite 自洽运行，事件落库后可在界面查看。
-#  - 若要接 Home Assistant / MQTT，可在 on_incident 回调里扩展（api/deps.py 的 Supervisor 注入点）。
+#  - 若要接 Home Assistant / MQTT，可在 on_incident 回调里扩展（api/bootstrap.py 的 Supervisor 注入点）。
 #  - 姿态模型 yolov8n-pose.pt 由 ultralytics 自动下载，无需单独装包。

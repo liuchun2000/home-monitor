@@ -29,12 +29,12 @@ from ..pipeline.supervisor import Supervisor
 from ..recording import RecordingManager
 from ..storage import Database
 from ..streaming.synthetic import SyntheticStream
-from ..vision.detector import Detector, StubDetector, YoloDetector
+from ..vision.detector import Detector, StubDetector
 from ..vision.face import StubFaceRecognizer
 from ..vision.pose import StubPoseEstimator
 from ..vision.vlm import StubVlm, VlmAnalyzer
 from ..vision.vlm_executor import GlobalVlmExecutor
-from .state import AppState, _close_component
+from .state import AppState
 
 logger = logging.getLogger(__name__)
 
@@ -53,68 +53,53 @@ def build_state(settings: Settings | None = None) -> AppState:
     from ..registry import (
         CONTRACT_VERSION,
         DEFAULT_IMPL,
-        PluginContractError,
-        check_contract,
-        contract_of,
+        build_component_info,
+        resolve_checked,
     )
-    from ..registry import resolve as resolve_component
 
     effective_impls: dict[str, str | None] = {k: None for k in DEFAULT_IMPL}
     component_contracts: dict[str, str | None] = {k: None for k in DEFAULT_IMPL}
 
+    def _disable(kind: str) -> None:
+        effective_impls[kind] = None
+        component_contracts[kind] = None
+
     def _resolve(kind: str, name: str, *, fallback_to_default: bool) -> Any:
-        """按注册点装配组件；先校验契约版本，失败记原因并走既有降级路径。
+        """按注册点装配组件；契约解析与校验统一委托 registry，失败走降级路径。
 
         契约不兼容的插件在构造前即被拒绝（工厂体不会执行）；若工厂未声明而组件
         类/实例声明了不兼容契约，则先调用可选 close() 再拒绝。未声明在 1.x 期间
         按兼容处理并告警一次，contracts 记为 "undeclared"。
         """
         default = DEFAULT_IMPL[kind]
-        chosen = (name or "").strip().lower() or default
         try:
-            factory = resolve_component(kind, name, default=default)
-            factory_contract = contract_of(factory)
-            ok, reason = check_contract(factory_contract)
-            if not ok:
-                raise PluginContractError(
-                    f"{kind} 实现 {chosen!r} 契约不兼容: {reason}"
-                )
-            comp = factory(s)
-            # 工厂未声明但组件类/实例声明时，以组件声明为准做二次校验
-            instance_contract = contract_of(comp)
-            declared: str | None
-            if instance_contract is not None and instance_contract != factory_contract:
-                ok2, reason2 = check_contract(instance_contract)
-                if not ok2:
-                    _close_component(f"{kind}:{chosen}", comp)
-                    raise PluginContractError(
-                        f"{kind} 实现 {chosen!r} 契约不兼容: {reason2}"
-                    )
-                declared = instance_contract
-            else:
-                declared = factory_contract
-            if declared is None:
-                logger.warning(
-                    "%s 实现 %r 未声明 camwatch_contract（1.x 期间按兼容处理，2.0 起拒绝）",
-                    kind, chosen,
-                )
-                component_contracts[kind] = "undeclared"
-            else:
-                component_contracts[kind] = declared
-            effective_impls[kind] = chosen
+            comp, declared, resolved_name = build_component_info(
+                kind, name, s, default=default
+            )
+            component_contracts[kind] = declared or "undeclared"
+            effective_impls[kind] = resolved_name
             return comp
         except Exception as exc:  # noqa: BLE001
             component_errors[kind] = str(exc)
-            if fallback_to_default:
-                logger.warning("%s 实现 %r 不可用，退回默认 %s: %s", kind, name, default, exc)
-                comp = resolve_component(kind, "", default=default)(s)
-                effective_impls[kind] = default
-                component_contracts[kind] = CONTRACT_VERSION
-                return comp
-            logger.warning("%s 实现 %r 不可用，已关闭该组件: %s", kind, name, exc)
-            effective_impls[kind] = None
-            component_contracts[kind] = None
-            return None
+            if not fallback_to_default:
+                logger.warning("%s 实现 %r 不可用，已关闭该组件: %s", kind, name, exc)
+                _disable(kind)
+                return None
+            logger.warning("%s 实现 %r 不可用，退回默认 %s: %s", kind, name, default, exc)
+            try:
+                comp, declared, resolved_name = build_component_info(
+                    kind, "", s, default=default
+                )
+            except Exception as exc2:  # noqa: BLE001 - 默认实现也失败时不能让启动崩溃
+                component_errors[kind] = f"{exc}；默认实现 {default} 亦不可用: {exc2}"
+                logger.warning(
+                    "%s 默认实现 %s 亦不可用，已关闭该组件: %s", kind, default, exc2
+                )
+                _disable(kind)
+                return None
+            effective_impls[kind] = resolved_name
+            component_contracts[kind] = declared or CONTRACT_VERSION
+            return comp
 
     def _resolve_lazy(kind: str, name: str) -> None:
         """解析并校验「延迟构造」类实现（stream/tracker/clip_encoder），不构造实例。
@@ -124,22 +109,10 @@ def build_state(settings: Settings | None = None) -> AppState:
         插件不可用会在实际使用点退回到内置默认并告警。
         """
         default = DEFAULT_IMPL[kind]
-        chosen = (name or "").strip().lower() or default
         try:
-            factory = resolve_component(kind, name, default=default)
-            declared = contract_of(factory)
-            ok, reason = check_contract(declared)
-            if not ok:
-                raise PluginContractError(f"{kind} 实现 {chosen!r} 契约不兼容: {reason}")
-            if declared is None:
-                logger.warning(
-                    "%s 实现 %r 未声明 camwatch_contract（1.x 期间按兼容处理，2.0 起拒绝）",
-                    kind, chosen,
-                )
-                component_contracts[kind] = "undeclared"
-            else:
-                component_contracts[kind] = declared
-            effective_impls[kind] = chosen
+            info = resolve_checked(kind, name, default=default)
+            component_contracts[kind] = info.contract or "undeclared"
+            effective_impls[kind] = info.name
         except Exception as exc:  # noqa: BLE001
             component_errors[kind] = str(exc)
             logger.warning("%s 实现 %r 不可用，使用默认 %s: %s", kind, name, default, exc)
@@ -160,7 +133,10 @@ def build_state(settings: Settings | None = None) -> AppState:
         # 演示模式下姿态默认"确认倒地"、人脸默认"不认识"，摔倒与陌生人两条链路都能跑通
         pose = StubPoseEstimator([{"is_fall": True, "score": 0.85}])
         face = StubFaceRecognizer([{"known": False, "similarity": 0.18}])
+        # 演示模式固定合成流，不读 CAMWATCH_STREAM_IMPL；健康接口必须如实反映这一点
         stream_factory = lambda: SyntheticStream()
+        effective_impls["stream"] = "synthetic"
+        component_contracts["stream"] = CONTRACT_VERSION
         for kind in ("detector", "vlm", "pose", "face"):
             effective_impls[kind] = "stub"
             component_contracts[kind] = CONTRACT_VERSION
@@ -176,21 +152,28 @@ def build_state(settings: Settings | None = None) -> AppState:
         if s.face_enabled:
             face = _resolve("face", s.face_impl, fallback_to_default=False)
 
-    # 仅内置 YoloDetector 时提供跟踪检测器工厂：ByteTrack 的 persist 状态在模型实例内，
-    # 每路必须独立实例。第三方 detector 若要支持跟踪，须自行实现 track()（见
-    # camwatch.plugins.TrackableDetector），不会被静默替换成 YOLO。
-    def _make_yolo_track_detector() -> Any:
-        return YoloDetector(s.yolo_model, s.yolo_conf, s.yolo_iou, s.yolo_device)
+    # 仅使用内置 detector 默认实现时提供跟踪检测器工厂：ByteTrack 的 persist 状态在模型
+    # 实例内，每路必须独立实例。经 registry 构造，不再 isinstance 耦合具体内置类；
+    # 第三方 detector 若要支持跟踪，须自行实现 track()（见 camwatch.plugins.TrackableDetector），
+    # 不会被静默替换成内置实现。
+    def _make_track_detector() -> Any:
+        from ..registry import build_component
+
+        comp, _ = build_component("detector", "", s, default=DEFAULT_IMPL["detector"])
+        return comp
 
     track_factory: Callable[[], Any] | None = (
-        _make_yolo_track_detector if isinstance(detector, YoloDetector) else None
+        _make_track_detector
+        if effective_impls.get("detector") == DEFAULT_IMPL["detector"] else None
     )
 
     # 门控策略与视觉组件解耦：演示模式也允许替换判定策略（默认 ThreeBandPolicy）
     face_gate_policy = _resolve("face_gate", s.face_gate_impl, fallback_to_default=True)
 
-    # 1.2 结构组件：只做解析与契约校验，实例由 worker/recorder 按上下文延迟构造
-    _resolve_lazy("stream", s.stream_impl)
+    # 1.2 结构组件：只做解析与契约校验，实例由 worker/recorder 按上下文延迟构造。
+    # 演示模式下 stream 固定 SyntheticStream，不解析 stream_impl，避免健康接口失真。
+    if not stub:
+        _resolve_lazy("stream", s.stream_impl)
     _resolve_lazy("tracker", s.tracker_impl)
     _resolve_lazy("clip_encoder", s.clip_encoder_impl)
 

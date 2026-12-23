@@ -1,7 +1,7 @@
 # camwatch 项目总览与部署指南
 
 > **文档定位**：本文是项目总览、功能现状与部署方式的**唯一现行口径**。
-> 适用代码基线：`2026-12-23`（`camwatch.__version__ = 0.2.0`，单一来源见 `camwatch/__init__.py`），全量测试 `336 collected / 335 passed / 1 skipped`（跳过项为需要真实 MQTT broker 的 `--live` 测试；CI 真装 `examples/camwatch-plugin-demo` 后运行），CI 另含 `ruff check .`、`mypy camwatch`（覆盖 86 个文件：全部 camwatch 生产代码，仅排除 tests）与前端 `node --check` 语法检查（`scripts/check_js.sh`）；覆盖率门禁 `--cov-fail-under=79`（当前基线 80.2%，见 §13.3）。
+> 适用代码基线：`2026-12-23`（`camwatch.__version__ = 0.2.0`，单一来源见 `camwatch/__init__.py`），全量测试 `342 collected / 341 passed / 1 skipped`（跳过项为需要真实 MQTT broker 的 `--live` 测试；CI 真装 `examples/camwatch-plugin-demo` 后运行），CI 另含 `ruff check .`、`mypy camwatch`（覆盖 101 个文件：全部 camwatch 生产代码，仅排除 tests）与前端 `node --check` 语法检查（`scripts/check_js.sh`）；覆盖率门禁 `--cov-fail-under=79`（当前基线 79.5%，见 §13.3）。
 >
 > 与 `README.md`、`REAL_MODE_SETUP.md`、`USER_GUIDE.md` 中旧内容冲突时，以**本文 + 当前代码**为准；功能状态、安装与部署运维以本文为准，参数/配置/界面/API 以 `USER_GUIDE.md` 为准，本机脚本与现场操作以 `USAGE.md` 为准，第三方组件扩展以 [PLUGIN_DEVELOPMENT.md](PLUGIN_DEVELOPMENT.md) 为准；`docs/` 下其余文档保留为专题资料。
 > 本文所有"状态"均按代码实际实现标注；"预置默认"与"线上库当前值"分开描述，避免把现场调过的参数当成代码默认。
@@ -90,7 +90,7 @@ OpenCV 拉流取帧 → YOLO 关联物检测 → 确定性初筛（姿态 / 人�
 | VLM | 全局优先级队列 C3 | 已实现（默认开） | `vision/vlm_executor.py`；按 severity 优先级、有界队列、并发上限默认 1、等待超时 240s、深度趋势与积压告警 |
 | VLM | 未命中退避 | 已实现 | 代码默认 `CAMWATCH_VLM_MISS_BACKOFF_S=0`（不退避）；`.env.example` 模板给出的推荐值是 `20` |
 | VLM | VLM 失败降级为姿态告警 | 已实现（默认关） | `CAMWATCH_VLM_FALLBACK_TO_POSE=0`；开启后仅 `use_pose` 规则硬失败时用姿态几何兜底，并周期探测 VLM 恢复 |
-| 事件 | 事件落库、证据图、结构化 evidence | 已实现 | SQLite schema v2（`PRAGMA user_version=2`），`Incident` 含 `event_ts`/`created_ts`/`evidence`/`frame_path`/`clip_path` |
+| 事件 | 事件落库、证据图、结构化 evidence | 已实现 | SQLite schema v3（`PRAGMA user_version=3`），`Incident` 含 `event_ts`/`created_ts`/`evidence`/`frame_path`/`clip_path` |
 | 事件 | 候选先行 C2 | 已实现（规则级默认关） | `candidate_first=true` 时门控通过先落 `<rule>_candidate`；`candidate_notify` 控制粗判是否立即告警；复核状态 `confirmed/false_positive/pending/coarse_only/failed/superseded/pose_fallback` |
 | 事件 | 人工标注（单条/批量/历史时间线） | 已实现 | 标注标签 `unreviewed/confirmed/false_positive/ignored/needs_review`；`annotations` 审计表；保留旧 `note` 接口 |
 | 事件 | 事件检索、分页、CSV 导出 | 已实现 | `GET /api/incidents/search`（摄像头/空间/类型/级别/标注/复核态/时间范围/排序/分页）；`GET /api/incidents/export.csv` 上限 5000 行并带截断头 |
@@ -198,7 +198,7 @@ flowchart LR
 | `tests/` | pytest 用例（51 个测试文件，全部使用 stub/临时目录） |
 | `docs/` | 本文 + 专题文档（使用说明、部署、MediaMTX、P1、跟踪、容量、评估等） |
 
-### 4.1 数据库表（schema v2）
+### 4.1 数据库表（schema v3）
 
 `spaces`、`cameras`、`rules`、`incidents`、`cooldowns`、`dashboard`、`annotations`、`miss_reports`（`sqlite_sequence` 为自增锚点表）。`incidents` 含派生数值列与索引（`ts_epoch`、`space_id`、`annotation_label`、`review_status`、`is_candidate`），迁移由 `PRAGMA user_version` 幂等执行。
 
@@ -292,7 +292,7 @@ camwatch --check                       # 与 python -m camwatch.cli --check 等�
 
 #### 组件扩展点（entry_points）
 
-`camwatch/registry.py` 提供 `register / resolve / available / build_component`、`CONTRACT_VERSION` 与 `DEFAULT_IMPL`：先查内置实现，再查 `importlib.metadata.entry_points(group="camwatch.components")`，注册名约定为 `<kind>.<name>`。十类组件（七类算法 + `stream` / `tracker` / `clip_encoder` 三类结构组件，后者工厂签名带构造上下文）均可在真实模式下替换，算法组件工厂签名为 `(settings) -> 组件实例`，默认实现与配置项如下：
+`camwatch/registry.py` 提供 `register / resolve / available / resolve_checked / build_component_info / build_component`、`CONTRACT_VERSION` 与 `DEFAULT_IMPL`：先查内置实现，再查 `importlib.metadata.entry_points(group="camwatch.components")`，注册名约定为 `<kind>.<name>`。契约解析与校验统一经 `resolve_checked` / `build_component_info`（`api/bootstrap.py` 与预检均复用）。十类组件（七类算法 + `stream` / `tracker` / `clip_encoder` 三类结构组件，后者工厂签名带构造上下文）均可在真实模式下替换，算法组件工厂签名为 `(settings) -> 组件实例`，结构组件 `stream` / `tracker` 为 `(settings, camera)`、`clip_encoder` 为 `(settings, path, width, height, fps)`；默认实现与配置项如下：
 
 | 组件 kind | 配置项 | 内置默认实现 |
 |---|---|---|
@@ -303,6 +303,9 @@ camwatch --check                       # 与 python -m camwatch.cli --check 等�
 | `notifier` | `CAMWATCH_NOTIFIER_IMPL` | `mqtt` |
 | `face_gate` | `CAMWATCH_FACE_GATE_IMPL` | `three_band` |
 | `notify_policy` | `CAMWATCH_NOTIFY_POLICY_IMPL` | `default` |
+| `stream` | `CAMWATCH_STREAM_IMPL` | `video` |
+| `tracker` | `CAMWATCH_TRACKER_IMPL` | `yolo` |
+| `clip_encoder` | `CAMWATCH_CLIP_ENCODER_IMPL` | `ffmpeg` |
 
 其中 `face_gate` 是人脸**门控判定策略**（接口 `FaceGatePolicy.decide(ctx)`，公开契约见 `camwatch.plugins`，默认实现见 `camwatch/pipeline/worker_parts/_gate_policy.py`；第三方开发指南见 [PLUGIN_DEVELOPMENT.md](PLUGIN_DEVELOPMENT.md)），与 `face`（人脸识别器）是两个独立扩展点：`CAMWATCH_FACE_IMPL` 换「怎么识别」，`CAMWATCH_FACE_GATE_IMPL` 换「怎么把相似度判成陌生人/不确定/家人」。策略随规则上下文（`FaceGateContext`，含规则级 `face_threshold` / `face_empty_as_stranger` / `face_authoritative`）计算，不持有规则状态。
 
@@ -315,7 +318,7 @@ vlm.acme = "acme_camwatch:build_vlm"
 face_gate.acme = "acme_camwatch:build_face_gate"
 ```
 
-然后在 `.env` 设置对应的 `CAMWATCH_<KIND>_IMPL=acme`。装配异常会记录到 `component_errors`：关键组件（detector/vlm/notifier/face_gate）退回默认实现，可选初筛（pose/face）置 None 退回 P0 行为。演示模式（`CAMWATCH_STUB=1`）固定使用 Stub 视觉组件，`*_impl` 仅对通知器与门控策略生效。验收用例见 `tests/test_registry.py`、`tests/test_gate_policy.py`。
+然后在 `.env` 设置对应的 `CAMWATCH_<KIND>_IMPL=acme`。装配异常会记录到 `component_errors`：关键组件（detector/vlm/notifier/face_gate/notify_policy）退回默认实现，默认实现亦不可用时关闭该组件而不阻断启动；可选初筛（pose/face）置 None 退回 P0 行为。演示模式（`CAMWATCH_STUB=1`）固定使用 Stub 视觉组件与合成流（健康接口 `impls.stream=synthetic`），`*_impl` 仅对 `notifier` / `face_gate` / `notify_policy` / `tracker` / `clip_encoder` 生效。验收用例见 `tests/test_registry.py`、`tests/test_gate_policy.py`。
 
 #### REST 路由扩展（自动发现）
 
@@ -569,7 +572,7 @@ ffprobe -v error -rtsp_transport tcp \
 
 - 数据库启用 WAL；服务运行中备份请用 SQLite 在线备份（例如 `sqlite3 data/camwatch.db ".backup backup.db"` 或 `scripts/sync_rules.py` 同款 `sqlite3.Connection.backup`），不要仅复制单个主文件而忽略 `-wal/-shm`。
 - 需要一并备份：`data/camwatch.db`、`data/evidence/`、`data/clips/`、`data/known_faces/`、`.env`。模型权重可按需重下。
-- 恢复：停服务 → 替换数据目录/数据库 → 启动；启动时会按 `PRAGMA user_version` 自动迁移到 schema v2。
+- 恢复：停服务 → 替换数据目录/数据库 → 启动；启动时会按 `PRAGMA user_version` 自动迁移到 schema v3。
 
 ### 11.2 升级
 
@@ -647,7 +650,7 @@ cd app
 bash scripts/check_js.sh   # 前端 ES module 语法校验（需要 node；vendor 跳过）
 .venv/bin/python -m pytest -q
 .venv/bin/python -m pytest -q --cov --cov-report=term-missing   # 覆盖率（CI 门禁 --cov-fail-under=79）
-# 当前基线（2026-12-23）：336 collected, 335 passed, 1 skipped（MQTT live 用例；示例插件已真装）
+# 当前基线（2026-12-23）：342 collected, 341 passed, 1 skipped（MQTT live 用例；示例插件已真装）
 ```
 
 真实模式链路验收顺序：流可达（测试流/ffprobe）→ 采样帧增长 → YOLO 命中增长 → 触发加密采样 → VLM 调用与事件落库 → 证据图/片段/标注/通知符合配置 → 健康接口无持续告警。准确率建议用「评估与漏报」页记录人工确认与漏报区间后按分层指标实测，不达标不建议作为唯一安全报警器。
@@ -655,9 +658,9 @@ bash scripts/check_js.sh   # 前端 ES module 语法校验（需要 node；vendo
 ### 13.3 覆盖率基线与门禁
 
 - 配置：`pyproject.toml` 的 `[tool.coverage.run]`（`source=["camwatch"]`、`branch=true`，`omit` 排除 `camwatch/web/*` 与 `__main__.py`）；本地默认 `pytest` 不加载覆盖率，只有显式 `--cov` 或 CI 才统计。
-- 测量方式（2026-12-23 裸基线）：`cd app && .venv/bin/python -m pytest -q --cov --cov-report=term-missing`，结果 **总覆盖率 80.2%**（约 8861 语句；分支覆盖有少量随线程时序波动的部分覆盖，明细见 `term-missing`）。
+- 测量方式（2026-12-23 裸基线）：`cd app && .venv/bin/python -m pytest -q --cov --cov-report=term-missing`，结果 **总覆盖率 79.5%**（约 8870 语句；分支覆盖有少量随线程时序波动的部分覆盖，明细见 `term-missing`）。
 - CI 门禁：`--cov --cov-report=term-missing --cov-fail-under=79`（阈值比基线低 1 个百分点作缓冲，只拦回退，不强制新代码追高）。依赖 `pytest-cov==7.1.0` / `coverage==7.18.0` 已锁定在 `requirements-dev.txt` 与 `pyproject.toml` dev extras，不进入运行时依赖。
-- 低覆盖模块清单（2026-12-23 快照，< 70%；仅供后续补测排序，本轮不补测业务逻辑）：`recording/encoder.py` 18.6%、`cli.py` 24.6%、`vision/detector.py` 40.7%、`api/routes/rules.py` 48.6%、`vision/pose.py` 55.3%、`discovery.py` 55.7%、`vision/face/recognizer.py` 58.1%、`api/routes/cameras.py` 60.2%、`api/routes/system.py` 64.9%、`vision/roi.py` 65.2%、`api/routes/spaces.py` 69.6%（`recording/manager.py` 70.7%）。共性原因是真实模式重依赖分支（YOLO/InsightFace/FFmpeg 编码器、ONVIF 探测）与 CLI 启动参数路径未被 stub 测试覆盖。
+- 低覆盖模块清单（2026-12-23 快照，< 70%；仅供后续补测排序，本轮不补测业务逻辑）：`recording/encoder.py` 18.6%、`cli.py` 24.6%、`vision/detector.py` 40.7%、`api/routes/rules.py` 48.6%、`vision/pose.py` 55.3%、`discovery.py` 55.7%、`vision/face/recognizer.py` 55.7%、`api/routes/cameras.py` 58.6%、`api/routes/system.py` 64.9%、`vision/roi.py` 65.2%、`api/routes/spaces.py` 69.6%（`recording/manager.py` 70.5%）。共性原因是真实模式重依赖分支（YOLO/InsightFace/FFmpeg 编码器、ONVIF 探测）与 CLI 启动参数路径未被 stub 测试覆盖。
 - 一致性由 `tests/test_coverage_gate.py` 守护（配置 / 依赖锁定 / CI 阈值 / 文档基线）。
 
 ### 13.4 部署完成检查清单

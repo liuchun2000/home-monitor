@@ -35,7 +35,7 @@ docker compose -f deploy/docker-compose.yml --env-file .env logs -f camwatch oll
 
 宿主机 `app/data/` 挂载到容器内 `/app/data`，重建容器不丢：
 
-- `camwatch.db` — 配置/事件/标注/漏报/看板/冷却（SQLite schema v2）
+- `camwatch.db` — 配置/事件/标注/漏报/看板/冷却（SQLite schema v3）
 - `evidence/` — 事件证据图
 - `clips/` — 事件触发前后录像片段（默认保留 7 天 / 10GB，最旧优先清理；删除事件/摄像头同步清理）
 - `known_faces/` — 家人人脸库

@@ -138,7 +138,7 @@ debug = cfg.get_bool("debug", False)
 
 - 组件可选实现 `close() -> None`：应用关闭时 `AppState.shutdown()` 会对 `detector` / `vlm` / `pose` / `face` / `face_gate` / `notifier`（经 `PolicyNotifier` 转调）统一调用，`notify_policy` 策略由 `PolicyNotifier.close()` 转调，异常只记日志、不阻断其它资源释放。建议释放模型、网络连接与后台线程。
 - 工厂抛异常时会记入 `component_errors` 并可经 `/api/health` 查看；关键组件（`detector` / `vlm` / `notifier` / `face_gate` / `notify_policy`）退回内置默认，可选初筛（`pose` / `face`）置 `None` 并退回纯 VLM 判断。
-- 演示模式（`CAMWATCH_STUB=1`）固定使用 Stub 视觉组件，`*_impl` 仅对 `notifier`、`face_gate` 与 `notify_policy` 生效。
+- 演示模式（`CAMWATCH_STUB=1`）固定使用 Stub 视觉组件与合成流（`impls.stream="synthetic"`），`*_impl` 仅对 `notifier`、`face_gate`、`notify_policy`、`tracker` 与 `clip_encoder` 生效。
 - `/api/health` 的 `components` 字段暴露 `contract_version`、`impls`（十类实际生效实现名，未装配/关闭为 `null`，装配失败回退时显示默认实现名）、`contracts`（每类实际生效实现声明的契约版本，当前宿主为 `"1.3"`，另有 `"1.0"`/`"1.1"`/`"1.2"`/`"undeclared"`/`null`）、`available`（每类可用实现列表）、`capabilities`（组件可选能力，目前为 `{"face_library": bool}`）与 `errors`；顶层 `plugins` 字段暴露已挂载的插件路由清单与加载失败原因（`routes` / `errors`）。
 
 ## 5. 插件 REST 路由与前端面板

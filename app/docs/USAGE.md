@@ -342,7 +342,7 @@ camwatch/incident/9b1ce76bdc98/fall -> 摔倒：... conf= 0.92
 | **微信 / 企业微信 / 钉钉 / 飞书** | Node-RED 或 n8n 中转 | 订阅 emqx 主题 → 判断告警级别 → 调各平台 Webhook/机器人。模板化、免写代码（低代码） |
 | **邮件 / 短信** | 自建 Python 订阅脚本 | 用 `paho-mqtt` 订阅 → 调 SMTP / 短信网关 API；可加静默时段、告警去重升级 |
 | **漏水/门磁等传感器融合** | emqx neuron | 工业网关容器已就绪（端口 17000），把 Modbus/OPC UA 传感器数据接入 emqx，与视觉事件在同一 broker 融合 |
-| **自定义 HTTP 服务** | 应用内改回调 | 若坚持 HTTP 推送，可在 `camwatch/api/deps.py` 的 `on_incident` 里加一个 `httpx.post(webhook_url, json=payload)` 的回调（项目已依赖 httpx） |
+| **自定义 HTTP 服务** | 应用内改回调 | 若坚持 HTTP 推送，可在 `camwatch/api/bootstrap.py` 的 `on_incident` 装配处加一个 `httpx.post(webhook_url, json=payload)` 的回调（项目已依赖 httpx），或安装实现 `camwatch.plugins.Notifier` 的插件包 |
 
 ### 4.4 告警配置开关与降噪
 

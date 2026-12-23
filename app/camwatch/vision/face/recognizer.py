@@ -8,6 +8,7 @@ from typing import Any
 
 from .gallery import _IMG_EXT, _top_reference_photos, valid_face_name
 from .models import FaceAssessment, logger
+from .skimage_compat import _patch_skimage_similarity_estimate
 
 
 class InsightFaceRecognizer:
@@ -33,6 +34,8 @@ class InsightFaceRecognizer:
         roi_face_boost_max_scale: float = 6.0,
         roi_face_boost_trigger_px: int = 96,
     ) -> None:
+        # 仅在真正使用 insightface 时打 skimage 补丁，避免导入 camwatch.plugins 门面产生全局副作用
+        _patch_skimage_similarity_estimate()
         self.known_dir = Path(known_dir)
         self.threshold = threshold
         self.model_name = model_name
