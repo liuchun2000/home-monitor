@@ -157,7 +157,7 @@ def test_demo_health_exposes_impls_and_contracts(
         resp = client.get("/api/health")
         assert resp.status_code == 200, resp.text
         comp = resp.json()["components"]
-        assert comp["contract_version"] == "1.1"
+        assert comp["contract_version"] == "1.2"
         for kind in ("detector", "notifier", "face_gate"):
             assert comp["impls"][kind] == "demo"
             assert comp["contracts"][kind] == "1.1"

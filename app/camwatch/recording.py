@@ -171,10 +171,19 @@ class RecordingManager:
         self.settings = settings
         self.db = db
         self.clips_dir = Path(settings.clips_dir)
-        self._encoder_factory: EncoderFactory = encoder_factory or self._default_encoder_factory
         # 只有使用默认 ffmpeg 编码器时才需要系统 ffmpeg；注入自定义 encoder_factory
-        # 的调用方（如测试）自带编码器，不应被环境里有没有 ffmpeg 阻断。
-        self._uses_default_encoder = encoder_factory is None
+        # 或通过 CAMWATCH_CLIP_ENCODER_IMPL 装了第三方编码器时不检查 ffmpeg。
+        if encoder_factory is not None:
+            self._encoder_factory: EncoderFactory = encoder_factory
+            self._uses_default_encoder = False
+        else:
+            plugin_factory = self._resolve_plugin_encoder(settings)
+            if plugin_factory is not None:
+                self._encoder_factory = plugin_factory
+                self._uses_default_encoder = False
+            else:
+                self._encoder_factory = self._default_encoder_factory
+                self._uses_default_encoder = True
         self._now_fn = now_fn
         self._mono_fn = mono_fn
         self._lock = threading.RLock()
@@ -214,6 +223,36 @@ class RecordingManager:
             path, width, height, fps,
             ffmpeg_bin=str(self.settings.ffmpeg_bin or "ffmpeg"),
         )
+
+    def _resolve_plugin_encoder(self, settings: Any) -> EncoderFactory | None:
+        """解析 CAMWATCH_CLIP_ENCODER_IMPL；空或内置 ffmpeg 返回 None（走默认编码器）。
+
+        工厂签名 ``(settings, path, width, height, fps)``；契约不兼容或解析失败只告警并
+        退回内置 ffmpeg，避免一个坏插件让录像整条链路不可用。
+        """
+        impl = (getattr(settings, "clip_encoder_impl", "") or "").strip().lower()
+        if not impl or impl == "ffmpeg":
+            return None
+        from . import registry
+
+        def factory(path: Path, width: int, height: int, fps: int) -> Any:
+            comp, _ = registry.build_component(
+                "clip_encoder", impl, settings, path, width, height, fps, default="ffmpeg"
+            )
+            return comp
+
+        try:
+            # 预检一次（不构造实例）：确认实现存在且契约兼容，失败尽早告警
+            probe = registry.resolve("clip_encoder", impl, default="ffmpeg")
+            ok, reason = registry.check_contract(registry.contract_of(probe))
+            if not ok:
+                raise registry.PluginContractError(
+                    f"clip_encoder 实现 {impl!r} 契约不兼容: {reason}"
+                )
+        except Exception as exc:  # noqa: BLE001 - 退回默认编码器
+            logger.warning("clip_encoder 实现 %r 不可用，退回内置 ffmpeg: %s", impl, exc)
+            return None
+        return factory
 
     # ---------------------------------------------------------------- normalize frames
     @staticmethod

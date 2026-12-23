@@ -46,12 +46,15 @@ from .gate import (
     decision_from_note,
     decision_from_rt,
 )
+from .structure import ClipEncoder, StreamSource, Tracker
 
 ComponentKind: TypeAlias = Literal[
-    "detector", "vlm", "pose", "face", "notifier", "face_gate"
+    "detector", "vlm", "pose", "face", "notifier", "face_gate",
+    "stream", "tracker", "clip_encoder",
 ]
 COMPONENT_KINDS: tuple[ComponentKind, ...] = (
     "detector", "vlm", "pose", "face", "notifier", "face_gate",
+    "stream", "tracker", "clip_encoder",
 )
 
 __all__ = [
@@ -64,4 +67,5 @@ __all__ = [
     "FaceDecision", "FaceGateContext", "FaceGateDecision", "FaceGateLog",
     "FaceGatePolicy", "decision_from_note", "decision_from_rt",
     "PLUGIN_ENV_PREFIX", "PluginConfig", "plugin_config", "plugin_env_key",
+    "StreamSource", "Tracker", "ClipEncoder",
 ]

@@ -38,13 +38,17 @@ import importlib.metadata
 from typing import Any, Callable
 
 # 公开契约版本单一定义源（camwatch.plugins 从此 re-export，避免循环导入）
-CONTRACT_VERSION = "1.1"
+CONTRACT_VERSION = "1.2"
 
 ENTRY_POINT_GROUP = "camwatch.components"
-Factory = Callable[[Any], Any]
+Factory = Callable[..., Any]  # (settings, ...) -> 组件实例；参数随 kind 而定
 _BUILTIN: dict[str, dict[str, Factory]] = {}
 
-# 六类可插拔组件的默认实现名（与 .env.example 中的 *_impl 注释一致）
+# 可插拔组件的默认实现名（与 .env.example 中的 *_impl 注释一致）
+# 前六类是算法组件（工厂签名 (settings) -> 实例）；后三类是结构组件（1.2 新增）：
+#   stream       工厂 (settings, camera) -> 流对象（read/close/health）
+#   tracker      工厂 (settings, camera) -> 跟踪检测器（track(frame, *, persist=True)）
+#   clip_encoder 工厂 (settings, path, width, height, fps) -> 编码器（write/close）
 DEFAULT_IMPL: dict[str, str] = {
     "detector": "yolo",
     "vlm": "openai_compatible",
@@ -52,6 +56,9 @@ DEFAULT_IMPL: dict[str, str] = {
     "face": "insightface",
     "notifier": "mqtt",
     "face_gate": "three_band",
+    "stream": "video",
+    "tracker": "yolo",
+    "clip_encoder": "ffmpeg",
 }
 
 
@@ -178,6 +185,43 @@ def preflight(kind: str, name: str | None) -> dict[str, Any]:
             "compatible": ok, "reason": reason}
 
 
+def build_component(
+    kind: str, name: str | None, *args: Any, default: str | None = None
+) -> tuple[Any, str | None]:
+    """解析实现、校验契约并调用工厂，返回 ``(组件实例, 声明的契约版本或 None)``。
+
+    工厂签名按 kind 约定（前六类 ``(settings)``；``stream``/``tracker`` 为
+    ``(settings, camera)``；``clip_encoder`` 为 ``(settings, path, width, height, fps)``）。
+    契约不兼容抛 ``PluginContractError`` 且**不构造实例**；若工厂未声明而组件实例声明了
+    不兼容契约，则先调用可选 ``close()`` 再拒绝。未声明契约时返回 ``None``（1.x 期间
+    按兼容处理，是否告警由调用方决定）。
+    """
+    chosen = (
+        (name or "").strip().lower()
+        or (default or "").strip().lower()
+        or DEFAULT_IMPL.get(kind.lower(), "")
+    )
+    factory = resolve(kind, name or None, default=default or DEFAULT_IMPL.get(kind.lower()))
+    factory_contract = contract_of(factory)
+    ok, reason = check_contract(factory_contract)
+    if not ok:
+        raise PluginContractError(f"{kind} 实现 {chosen!r} 契约不兼容: {reason}")
+    comp = factory(*args)
+    instance_contract = contract_of(comp)
+    if instance_contract is not None and instance_contract != factory_contract:
+        ok2, reason2 = check_contract(instance_contract)
+        if not ok2:
+            close = getattr(comp, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:  # noqa: BLE001 - 拒绝阶段关闭失败不覆盖契约错误
+                    pass
+            raise PluginContractError(f"{kind} 实现 {chosen!r} 契约不兼容: {reason2}")
+        return comp, instance_contract
+    return comp, factory_contract
+
+
 def _build_yolo_detector(settings: Any) -> Any:
     """默认检测器：延迟导入 ultralytics，未安装 vision extras 时才报错。"""
     from .vision.detector import YoloDetector
@@ -259,9 +303,54 @@ def _build_three_band_gate(settings: Any) -> Any:
     return ThreeBandPolicy()
 
 
+def _build_video_stream(settings: Any, camera: Any) -> Any:
+    """默认流源：内置 VideoStream（等价于拆分前 _default_stream 的构造参数）。"""
+    from .streaming.source import VideoStream, resolve_url
+
+    url = resolve_url(
+        camera.pull_url,
+        camera.source_type,
+        settings.media_rtsp_base,
+        camera.ingest_path,
+    )
+    max_age = getattr(camera, "stream_max_age_s", None)
+    if max_age is None:
+        max_age = settings.stream_max_age_s
+    return VideoStream(
+        url,
+        target_width=settings.frame_width,
+        max_age_s=float(max_age),
+        max_consecutive_failures=settings.stream_max_consecutive_failures,
+        failure_burst=settings.stream_failure_burst,
+        failure_window_s=settings.stream_failure_window_s,
+        frozen_timeout_s=settings.stream_frozen_timeout_s,
+    )
+
+
+def _build_yolo_tracker(settings: Any, camera: Any) -> Any:
+    """默认跟踪检测器：每路独立 YoloDetector（ByteTrack 的 persist 状态在模型实例内）。"""
+    from .vision.detector import YoloDetector
+
+    return YoloDetector(settings.yolo_model, settings.yolo_conf, settings.yolo_iou, settings.yolo_device)
+
+
+def _build_ffmpeg_encoder(
+    settings: Any, path: Any, width: int, height: int, fps: int
+) -> Any:
+    """默认录像编码器：ffmpeg rawvideo → libx264 mp4。"""
+    from .recording import FfmpegClipEncoder
+
+    return FfmpegClipEncoder(
+        path, width, height, fps, ffmpeg_bin=str(settings.ffmpeg_bin or "ffmpeg")
+    )
+
+
 register("detector", "yolo", _build_yolo_detector)
 register("vlm", "openai_compatible", _build_vlm_client)
 register("pose", "yolo", _build_yolo_pose)
 register("face", "insightface", _build_insightface)
 register("notifier", "mqtt", _build_mqtt_notifier)
 register("face_gate", "three_band", _build_three_band_gate)
+register("stream", "video", _build_video_stream)
+register("tracker", "yolo", _build_yolo_tracker)
+register("clip_encoder", "ffmpeg", _build_ffmpeg_encoder)

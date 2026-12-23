@@ -1,7 +1,7 @@
 # camwatch 项目总览与部署指南
 
 > **文档定位**：本文是项目总览、功能现状与部署方式的**唯一现行口径**。
-> 适用代码基线：`2026-12-23`（`camwatch.__version__ = 0.2.0`，单一来源见 `camwatch/__init__.py`），全量测试 `295 collected / 294 passed / 1 skipped`（跳过项为需要真实 MQTT broker 的 `--live` 测试；CI 真装 `examples/camwatch-plugin-demo` 后运行），CI 另含 `ruff check .` 与 `mypy camwatch`。
+> 适用代码基线：`2026-12-23`（`camwatch.__version__ = 0.2.0`，单一来源见 `camwatch/__init__.py`），全量测试 `305 collected / 304 passed / 1 skipped`（跳过项为需要真实 MQTT broker 的 `--live` 测试；CI 真装 `examples/camwatch-plugin-demo` 后运行），CI 另含 `ruff check .` 与 `mypy camwatch`。
 >
 > 与 `README.md`、`REAL_MODE_SETUP.md`、`USER_GUIDE.md` 中旧内容冲突时，以**本文 + 当前代码**为准；功能状态、安装与部署运维以本文为准，参数/配置/界面/API 以 `USER_GUIDE.md` 为准，本机脚本与现场操作以 `USAGE.md` 为准，第三方组件扩展以 [PLUGIN_DEVELOPMENT.md](PLUGIN_DEVELOPMENT.md) 为准；`docs/` 下其余文档保留为专题资料。
 > 本文所有"状态"均按代码实际实现标注；"预置默认"与"线上库当前值"分开描述，避免把现场调过的参数当成代码默认。
@@ -289,7 +289,7 @@ camwatch --check                       # 与 python -m camwatch.cli --check 等�
 
 #### 组件扩展点（entry_points）
 
-`camwatch/registry.py` 提供 `register / resolve / available` 与 `DEFAULT_IMPL`：先查内置实现，再查 `importlib.metadata.entry_points(group="camwatch.components")`，注册名约定为 `<kind>.<name>`。六类组件均可在真实模式下替换，工厂统一签名 `(settings) -> 组件实例`，默认实现与配置项如下：
+`camwatch/registry.py` 提供 `register / resolve / available / build_component`、`CONTRACT_VERSION` 与 `DEFAULT_IMPL`：先查内置实现，再查 `importlib.metadata.entry_points(group="camwatch.components")`，注册名约定为 `<kind>.<name>`。九类组件（六类算法 + `stream` / `tracker` / `clip_encoder` 三类结构组件，后者工厂签名带构造上下文）均可在真实模式下替换，算法组件工厂签名为 `(settings) -> 组件实例`，默认实现与配置项如下：
 
 | 组件 kind | 配置项 | 内置默认实现 |
 |---|---|---|
@@ -641,7 +641,7 @@ cd app
 .venv/bin/python -m ruff check .
 .venv/bin/python -m mypy camwatch
 .venv/bin/python -m pytest -q
-# 当前基线（2026-12-23）：295 collected, 294 passed, 1 skipped（MQTT live 用例；示例插件已真装）
+# 当前基线（2026-12-23）：305 collected, 304 passed, 1 skipped（MQTT live 用例；示例插件已真装）
 ```
 
 真实模式链路验收顺序：流可达（测试流/ffprobe）→ 采样帧增长 → YOLO 命中增长 → 触发加密采样 → VLM 调用与事件落库 → 证据图/片段/标注/通知符合配置 → 健康接口无持续告警。准确率建议用「评估与漏报」页记录人工确认与漏报区间后按分层指标实测，不达标不建议作为唯一安全报警器。
@@ -669,7 +669,7 @@ cd app
 |---|---|
 | **`docs/OVERVIEW_AND_DEPLOY.md`（本文）** | **唯一现行总览 + 功能状态 + 部署/运维口径** |
 | `README.md` | 精简入口页，指向本文与专题文档 |
-| `docs/PLUGIN_DEVELOPMENT.md` | 插件开发指南：公开契约与版本、六类扩展点、生命周期、降级与许可 |
+| `docs/PLUGIN_DEVELOPMENT.md` | 插件开发指南：公开契约与版本、九类扩展点、生命周期、降级与许可 |
 | `docs/USER_GUIDE.md` | 使用手册：界面、规则参数、完整配置表、REST API、排查 |
 | `docs/TRACK_ENABLED_GUIDE.md` | 跨帧身份跟踪开关、作用域、参数与回退 |
 | `docs/MEDIAMTX_GUIDE.md` | MediaMTX 推流/拉流、认证、Docker、录像与排错 |
