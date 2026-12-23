@@ -1,5 +1,5 @@
 /* 综合监控看板：九宫格实时预览、看板增删摄像机。 */
-import { $, S, api, authHeaders, esc, toast, token, uiConfirm, uiPrompt } from './core.js';
+import { $, S, api, authHeaders, esc, toast, uiConfirm, handleUnauthorized } from './core.js';
 import { attachHls, cameraHlsUrl, openLiveStream, previewMode } from './media.js';
 import { camAction } from './status.js';
 
@@ -117,13 +117,12 @@ export async function pollDashOne(cid) {
   S.dashBusy[cid] = true;
   try {
     const res = await fetch(`/api/cameras/${encodeURIComponent(cid)}/snapshot`, {
-      headers: authHeaders(), cache: 'no-store',
+      headers: authHeaders(), cache: 'no-store', credentials: 'same-origin',
     });
     if (!S.dashIds.includes(cid)) return;   // 视图/看板已变化，丢弃过期响应
     if (res.status === 401) {
-      const t = await uiPrompt('需要 API 令牌（CAMWATCH_API_TOKEN），请输入：', token(), { title: 'API 令牌', inputType: 'password' });
-      if (t && t.trim()) localStorage.setItem('camwatch_token', t.trim());
-      dashSetStatus(cid, '需要令牌', 'warn');
+      handleUnauthorized(false);
+      dashSetStatus(cid, '需要登录', 'warn');
     } else if (res.status === 503) {
       dashSetStatus(cid, '等待画面', 'warn');
       const img = document.querySelector(`[data-img="${cid}"]`);

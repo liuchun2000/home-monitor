@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>camwatch · 登录</title>
+  <!-- 浏览器标签页图标 -->
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body class="login-page">
+  <main class="login-card">
+    <div class="login-brand">
+      <img src="/static/favicon.svg" alt="" />
+      <h1>camwatch</h1>
+    </div>
+    <p class="login-sub">家庭监控 · 请登录后使用管理界面</p>
+
+    <div class="login-notice" id="authNotice" role="status" hidden></div>
+    <div class="auth-error" id="authError" role="alert"></div>
+
+    <!-- 登录表单 -->
+    <form id="loginForm" autocomplete="on">
+      <div class="field">
+        <label for="loginUser">用户名</label>
+        <input id="loginUser" name="username" autocomplete="username" value="admin" />
+      </div>
+      <div class="field">
+        <label for="loginPwd">密码</label>
+        <input id="loginPwd" name="password" type="password" autocomplete="current-password" />
+      </div>
+      <button class="btn primary block" id="loginBtn" type="submit">登录</button>
+    </form>
+
+    <!-- 修改密码表单（首次登录强制改密 或 主动改密） -->
+    <form id="changeForm" autocomplete="off" hidden>
+      <div class="field">
+        <label for="oldPwd">原密码</label>
+        <input id="oldPwd" type="password" autocomplete="current-password" />
+      </div>
+      <div class="field">
+        <label for="newPwd">新密码（至少 8 位，不能与用户名相同）</label>
+        <input id="newPwd" type="password" autocomplete="new-password" />
+      </div>
+      <div class="field">
+        <label for="newPwd2">确认新密码</label>
+        <input id="newPwd2" type="password" autocomplete="new-password" />
+      </div>
+      <button class="btn primary block" id="changeBtn" type="submit">保存新密码</button>
+      <button class="btn block" id="cancelChangeBtn" type="button" hidden>返回管理页</button>
+    </form>
+
+    <div class="login-foot">仅限家庭内网使用，请勿暴露到公网</div>
+  </main>
+  <script type="module" src="/static/login.js"></script>
+</body>
+</html>

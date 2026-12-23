@@ -570,7 +570,7 @@ MediaMTX 和 Ollama 如果也要开机自启，需分别配置；Ollama App 可�
 
 ## 12. 安全与隐私
 
-- camwatch 默认只监听 `127.0.0.1`；设置 `CAMWATCH_API_TOKEN` 可启用 Bearer 令牌鉴权（管理页会提示输入）。需要局域网访问时显式改 `CAMWATCH_HOST` 并务必设置令牌，**不要直接映射到公网**。角色权限/CSRF 仍未实现。
+- camwatch 默认只监听 `127.0.0.1`；内置登录鉴权（首次 `admin/admin` 强制改密，会话 Cookie + CSRF），可选 `CAMWATCH_API_TOKEN` 服务级 Bearer 令牌供脚本使用。需要局域网访问时显式改 `CAMWATCH_HOST`，**不要直接映射到公网**。多角色权限/HTTPS 仍未实现，MediaMTX 视频端口需单独加固。
 - 必须外网访问时，建议用 VPN 或带认证的反向代理，不要裸露 8080。
 - `.env` 含 RTSP 密码/VLM Key，不要提交到 Git；仓库已有 `.env.example` 供参考。
 - 卫生间建议只开摔倒/漏水规则，不开陌生人等描述类规则。

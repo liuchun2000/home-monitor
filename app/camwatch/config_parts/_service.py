@@ -35,7 +35,14 @@ class ServiceSettings(BaseModel):
     # D11：默认只监听本机，避免家人库/证据图/RTSP 地址直接暴露到局域网；
     # 需要局域网访问时显式设置 CAMWATCH_HOST 并配置 CAMWATCH_API_TOKEN。
     host: str = Field(default_factory=lambda: os.getenv("CAMWATCH_HOST", "127.0.0.1"))
-    # 非空时启用令牌鉴权：所有 /api 与 API 文档都要带 Authorization: Bearer <token>
+    # 登录鉴权总开关（方案 A）：默认开启。浏览器走 Session Cookie（+CSRF），
+    # 脚本/健康检查走 Authorization: Bearer <CAMWATCH_API_TOKEN>。
+    # 仅用于测试/排障临时关闭，生产环境请保持开启。
+    auth_enabled: bool = Field(default_factory=lambda: _env_bool("CAMWATCH_AUTH_ENABLED", True))
+    # 浏览器会话 Cookie 有效期（秒）；0 表示不过期（会话级 Cookie，关闭浏览器即失效）。
+    session_ttl_s: int = Field(default_factory=lambda: _env_int("CAMWATCH_SESSION_TTL_S", 86400))
+    # 非空时启用服务级 Bearer 令牌：脚本/健康检查/第三方集成使用，不受用户密码与改密影响；
+    # 留空仅表示「未启用服务令牌」，登录鉴权仍由 auth_enabled 决定，不等同于关闭鉴权。
     api_token: str = Field(default_factory=lambda: os.getenv("CAMWATCH_API_TOKEN", ""))
     port: int = Field(default_factory=lambda: _env_int("CAMWATCH_PORT", 8080))
     auto_start: bool = Field(default_factory=lambda: _env_bool("CAMWATCH_AUTO_START", True))

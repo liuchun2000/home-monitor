@@ -14,6 +14,7 @@ import tempfile
 import time
 from pathlib import Path
 
+os.environ.setdefault("CAMWATCH_AUTH_ENABLED", "0")  # 既有用例默认关闭登录鉴权
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from camwatch.config import Settings  # noqa: E402

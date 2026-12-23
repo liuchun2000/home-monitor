@@ -1,5 +1,5 @@
 /* 事件记录：筛选/分页/导出、批量勾选删除、标注弹窗与时间线。 */
-import { $, S, api, authHeaders, esc, toast, uiConfirm } from './core.js';
+import { $, S, api, authHeaders, esc, toast, uiConfirm, handleUnauthorized } from './core.js';
 import { fillEvidenceImages, openClipModal, openLiveStream, showEvidenceModal } from './media.js';
 
 /* ---------------- incidents ---------------- */
@@ -48,7 +48,8 @@ export function incPageGo(delta) {
   S.incPage = next; S.selectedIds.clear(); loadIncidents();
 }
 export async function downloadWithAuth(path, filename) {
-  const res = await fetch(path, { headers: authHeaders() });
+  const res = await fetch(path, { headers: authHeaders(), credentials: 'same-origin' });
+  if (res.status === 401) { handleUnauthorized(false); throw new Error('未登录或会话已失效'); }
   if (!res.ok) {
     let detail = res.statusText;
     try { detail = (await res.json()).detail || detail; } catch (e) {}

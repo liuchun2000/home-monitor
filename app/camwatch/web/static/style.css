@@ -210,3 +210,22 @@
   #confirmModal{align-items:flex-start;padding-top:18vh}
   .toast{left:12px;right:12px;bottom:12px;text-align:center}
 }
+
+/* ===== 独立登录 / 改密页（/login） ===== */
+.login-page{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;background:radial-gradient(1100px 460px at 50% 0%,#e8eefc 0%,var(--bg) 62%)}
+.login-card{background:var(--panel);border:1px solid var(--line);border-radius:14px;width:min(400px,100%);padding:26px 26px 20px;box-shadow:0 14px 36px rgba(17,24,39,.09)}
+.login-brand{display:flex;align-items:center;gap:10px}
+.login-brand img{width:30px;height:30px;border-radius:8px}
+.login-brand h1{margin:0;font-size:19px;letter-spacing:.3px}
+.login-sub{color:var(--muted);font-size:12px;margin:6px 0 16px}
+.login-card .field{margin-top:12px}
+.login-card .field input{width:100%;padding:9px 10px}
+.login-card .btn.block{width:100%;padding:9px 12px;margin-top:14px;font-weight:600}
+.login-card #cancelChangeBtn{font-weight:400}
+.login-notice{background:#ecfdf5;border:1px solid #a7f3d0;color:#047857;border-radius:8px;padding:8px 10px;font-size:12px;margin-bottom:10px}
+.auth-error{color:var(--bad);font-size:12px;min-height:18px;margin-top:6px;line-height:1.5;margin-bottom:2px}
+.login-foot{margin-top:16px;padding-top:12px;border-top:1px solid var(--line);text-align:center;font-size:11px;color:var(--muted)}
+@media (max-width:767px){
+  .login-page{padding:12px}
+  .login-card{padding:20px 16px 16px}
+}

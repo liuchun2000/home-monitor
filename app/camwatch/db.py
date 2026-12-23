@@ -13,6 +13,13 @@ import time
 from pathlib import Path
 from typing import Any, Iterator
 
+from .auth import (
+    DEFAULT_PASSWORD,
+    DEFAULT_USERNAME,
+    SessionRecord,
+    UserRecord,
+    hash_password,
+)
 from .models import (
     AnnotationEvent,
     Camera,
@@ -27,7 +34,8 @@ from .rule_specs import PRESET_RULES
 from .timeutil import iso_to_epoch
 
 # SQLite schema 版本（PRAGMA user_version）：用于增量列/索引迁移，避免手工 ALTER。
-SCHEMA_VERSION = 2
+# v3：新增 users / sessions 表（登录鉴权）。
+SCHEMA_VERSION = 3
 
 
 def _dump(obj: Any) -> str:
@@ -58,6 +66,7 @@ class Database:
         self._conn.execute("PRAGMA busy_timeout=30000")
         self._init_schema()
         self.seed_default_rules()
+        self.seed_default_user()
 
     # ---------------------------------------------------------------- schema
     def _init_schema(self) -> None:
@@ -133,6 +142,26 @@ class Database:
                 );
                 CREATE INDEX IF NOT EXISTS idx_miss_reports_camera
                     ON miss_reports(camera_id);
+                CREATE TABLE IF NOT EXISTS users (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    username TEXT NOT NULL UNIQUE,
+                    password_hash TEXT NOT NULL,
+                    must_change_password INTEGER DEFAULT 0,
+                    failed_attempts INTEGER DEFAULT 0,
+                    locked_until REAL DEFAULT 0,
+                    last_login_at TEXT DEFAULT '',
+                    created_at TEXT,
+                    updated_at TEXT
+                );
+                CREATE TABLE IF NOT EXISTS sessions (
+                    token_hash TEXT PRIMARY KEY,
+                    user_id INTEGER NOT NULL,
+                    csrf_token TEXT NOT NULL,
+                    expires_at REAL,
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_sessions_user
+                    ON sessions(user_id);
                 """
             )
             self._migrate()
@@ -251,6 +280,24 @@ class Database:
                     "INSERT OR IGNORE INTO rules(id, data, updated_at) VALUES (?,?,?)",
                     (rule.id, rule.model_dump_json(), rule.updated_at),
                 )
+
+    def seed_default_user(self) -> None:
+        """首次启动创建默认管理员 admin/admin，并标记首次登录必须改密。
+
+        只在 users 表为空时种入；已有用户（含已改密）时不做任何改动。
+        多个进程同时初始化时由 username UNIQUE + INSERT OR IGNORE 兜底。
+        """
+        with self._lock, self._conn:
+            row = self._conn.execute("SELECT COUNT(*) AS n FROM users").fetchone()
+            if row and int(row["n"]) > 0:
+                return
+            now = now_iso()
+            self._conn.execute(
+                """INSERT OR IGNORE INTO users(
+                       username, password_hash, must_change_password, created_at, updated_at)
+                   VALUES (?,?,?,?,?)""",
+                (DEFAULT_USERNAME, hash_password(DEFAULT_PASSWORD), 1, now, now),
+            )
 
     def close(self) -> None:
         with self._lock:
@@ -946,6 +993,152 @@ class Database:
         with self._lock, self._conn:
             cur = self._conn.execute("DELETE FROM miss_reports WHERE id=?", (report_id,))
             return cur.rowcount > 0
+
+    # ---------------------------------------------------------------- users / sessions
+    @staticmethod
+    def _user_from_row(row: sqlite3.Row) -> UserRecord:
+        return UserRecord(
+            id=int(row["id"]),
+            username=str(row["username"]),
+            password_hash=str(row["password_hash"]),
+            must_change_password=bool(row["must_change_password"]),
+            failed_attempts=int(row["failed_attempts"] or 0),
+            locked_until=float(row["locked_until"] or 0.0),
+            last_login_at=str(row["last_login_at"] or ""),
+            created_at=str(row["created_at"] or ""),
+            updated_at=str(row["updated_at"] or ""),
+        )
+
+    def count_users(self) -> int:
+        with self._lock:
+            row = self._conn.execute("SELECT COUNT(*) AS n FROM users").fetchone()
+        return int(row["n"]) if row else 0
+
+    def get_user_by_username(self, username: str) -> UserRecord | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM users WHERE username=?", (username,)
+            ).fetchone()
+        return self._user_from_row(row) if row else None
+
+    def get_user(self, user_id: int) -> UserRecord | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM users WHERE id=?", (int(user_id),)).fetchone()
+        return self._user_from_row(row) if row else None
+
+    def create_user(
+        self,
+        username: str,
+        password_hash: str,
+        *,
+        must_change_password: bool = True,
+    ) -> int:
+        """新增用户；用户名重复时抛 sqlite3.IntegrityError。"""
+        now = now_iso()
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                """INSERT INTO users(
+                       username, password_hash, must_change_password, created_at, updated_at)
+                   VALUES (?,?,?,?,?)""",
+                (username, password_hash, 1 if must_change_password else 0, now, now),
+            )
+            return int(cur.lastrowid or 0)
+
+    def update_user_login_failure(
+        self, user_id: int, failed_attempts: int, locked_until: float
+    ) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE users SET failed_attempts=?, locked_until=?, updated_at=? WHERE id=?",
+                (int(failed_attempts), float(locked_until), now_iso(), int(user_id)),
+            )
+
+    def mark_user_login_success(self, user_id: int) -> None:
+        now = now_iso()
+        with self._lock, self._conn:
+            self._conn.execute(
+                """UPDATE users SET failed_attempts=0, locked_until=0,
+                       last_login_at=?, updated_at=? WHERE id=?""",
+                (now, now, int(user_id)),
+            )
+
+    def update_user_password(self, user_id: int, password_hash: str) -> None:
+        """改密：写入新哈希、清除首登改密标记与失败计数。"""
+        with self._lock, self._conn:
+            self._conn.execute(
+                """UPDATE users SET password_hash=?, must_change_password=0,
+                       failed_attempts=0, locked_until=0, updated_at=? WHERE id=?""",
+                (password_hash, now_iso(), int(user_id)),
+            )
+
+    def reset_user_password(self, user_id: int, password_hash: str) -> None:
+        """管理脚本重置密码：写入哈希，并恢复首登强制改密、解锁登录失败锁定。"""
+        with self._lock, self._conn:
+            self._conn.execute(
+                """UPDATE users SET password_hash=?, must_change_password=1,
+                       failed_attempts=0, locked_until=0, updated_at=? WHERE id=?""",
+                (password_hash, now_iso(), int(user_id)),
+            )
+
+    def create_session(
+        self,
+        *,
+        user_id: int,
+        token_hash: str,
+        csrf_token: str,
+        expires_at: float | None,
+        created_at: float,
+    ) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                """INSERT OR REPLACE INTO sessions(
+                       token_hash, user_id, csrf_token, expires_at, created_at)
+                   VALUES (?,?,?,?,?)""",
+                (token_hash, int(user_id), csrf_token, expires_at, float(created_at)),
+            )
+
+    def get_session_with_user(
+        self, token_hash: str
+    ) -> tuple[SessionRecord, UserRecord] | None:
+        """按令牌摘要取会话及其用户（过期判断交给调用方，便于记录过期原因）。"""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM sessions WHERE token_hash=?", (token_hash,)
+            ).fetchone()
+            if row is None:
+                return None
+            user_row = self._conn.execute(
+                "SELECT * FROM users WHERE id=?", (int(row["user_id"]),)
+            ).fetchone()
+        if user_row is None:
+            return None
+        session = SessionRecord(
+            token_hash=str(row["token_hash"]),
+            user_id=int(row["user_id"]),
+            csrf_token=str(row["csrf_token"]),
+            expires_at=(
+                float(row["expires_at"]) if row["expires_at"] is not None else None
+            ),
+            created_at=float(row["created_at"]),
+        )
+        return session, self._user_from_row(user_row)
+
+    def delete_session(self, token_hash: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM sessions WHERE token_hash=?", (token_hash,))
+
+    def delete_user_sessions(self, user_id: int) -> None:
+        """吊销某用户全部会话（改密/禁用后调用）。"""
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM sessions WHERE user_id=?", (int(user_id),))
+
+    def delete_expired_sessions(self, now: float) -> int:
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "DELETE FROM sessions WHERE expires_at IS NOT NULL AND expires_at <= ?",
+                (float(now),),
+            )
+            return int(cur.rowcount or 0)
 
     # ---------------------------------------------------------------- cooldowns
     # 冷却截止存墙上时间（time.time() + cooldown_s），与单调时钟无关，

@@ -59,13 +59,17 @@ def pytest_collection_modifyitems(items: list[Any]) -> None:
 # 期望 stub=False 却读到 True；单独逐脚本跑则通过）。逐脚本运行时每个进程独立不受影响。
 # autouse fixture 在每个测试前后快照/恢复这些变量，保证测试间隔离，且不改动任何旧脚本。
 _LEAKY_ENV_KEYS = ("CAMWATCH_STUB",)
+# 测试默认关闭登录鉴权（CAMWATCH_AUTH_ENABLED=0），既有业务用例不受 401 影响；
+# 鉴权专项用例（tests/test_auth.py）在 Settings(...) 中显式传 auth_enabled=True 覆盖。
+_AUTH_ENV_KEY = "CAMWATCH_AUTH_ENABLED"
 
 
 @pytest.fixture(autouse=True)
 def _isolate_global_env() -> Iterator[None]:
-    saved = {k: os.environ.get(k) for k in _LEAKY_ENV_KEYS}
+    saved = {k: os.environ.get(k) for k in (*_LEAKY_ENV_KEYS, _AUTH_ENV_KEY)}
     for k in _LEAKY_ENV_KEYS:
         os.environ.pop(k, None)
+    os.environ[_AUTH_ENV_KEY] = "0"
     try:
         yield
     finally:

@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 
+os.environ.setdefault("CAMWATCH_AUTH_ENABLED", "0")  # 既有用例默认关闭登录鉴权
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from camwatch.config import Settings  # noqa: E402
@@ -426,7 +427,7 @@ def test_v1_database_migrates_to_numeric_epoch_indexes() -> None:
     db = Database(str(path))
     try:
         version = db._conn.execute("PRAGMA user_version").fetchone()[0]
-        assert int(version) == 2
+        assert int(version) == 3  # v2 数值索引迁移 + v3 users/sessions 表
         names = {r["name"] for r in db._conn.execute("PRAGMA table_info(incidents)").fetchall()}
         assert {"ts_epoch", "space_id", "annotation_label", "review_status", "is_candidate"} <= names
         cols = {r["name"] for r in db._conn.execute("PRAGMA table_info(miss_reports)").fetchall()}

@@ -1,7 +1,7 @@
 # camwatch 项目总览与部署指南
 
 > **文档定位**：本文是项目总览、功能现状与部署方式的**唯一现行口径**。
-> 适用代码基线：`2026-12-23`（`camwatch.__version__ = 0.2.0`，单一来源见 `camwatch/__init__.py`），全量测试 `256 collected / 255 passed / 1 skipped`（跳过项为需要真实 MQTT broker 的 `--live` 测试），CI 另含 `ruff check .` 与 `mypy camwatch`。
+> 适用代码基线：`2026-12-23`（`camwatch.__version__ = 0.2.0`，单一来源见 `camwatch/__init__.py`），全量测试 `265 collected / 264 passed / 1 skipped`（跳过项为需要真实 MQTT broker 的 `--live` 测试），CI 另含 `ruff check .` 与 `mypy camwatch`。
 >
 > 与 `README.md`、`REAL_MODE_SETUP.md`、`USER_GUIDE.md` 中旧内容冲突时，以**本文 + 当前代码**为准；功能状态、安装与部署运维以本文为准，参数/配置/界面/API 以 `USER_GUIDE.md` 为准，本机脚本与现场操作以 `USAGE.md` 为准，第三方组件扩展以 [PLUGIN_DEVELOPMENT.md](PLUGIN_DEVELOPMENT.md) 为准；`docs/` 下其余文档保留为专题资料。
 > 本文所有"状态"均按代码实际实现标注；"预置默认"与"线上库当前值"分开描述，避免把现场调过的参数当成代码默认。
@@ -30,7 +30,7 @@ OpenCV 拉流取帧 → YOLO 关联物检测 → 确定性初筛（姿态 / 人�
 
 - 应用本身**不是媒体服务器**，不接收 RTSP 推流；始终通过 OpenCV 拉流（摄像头直连或经 MediaMTX 中转）。
 - 应用只录**事件触发前后片段**，不做 7×24 连续录像；需要连续录像请开启 MediaMTX 自带录像并配置保留时长。
-- 当前**没有多用户/角色权限/HTTPS/CSRF**；只有可选 Bearer 令牌鉴权，默认只监听 `127.0.0.1`，不要直接暴露公网。
+- 默认**内置账号登录（admin/admin，首登强制改密）+ 会话 Cookie/CSRF + 可选服务级 Bearer 令牌**；但仍无多角色权限/HTTPS，默认只监听 `127.0.0.1`，不要直接暴露公网（MediaMTX 视频端口也需另行加固）。
 - 预置规则不等于"现场已验证准确率"；仓库内测试均为 stub/合成流/临时目录，真实摄像头准确率需按现场样本验收。
 
 ### 1.1 预置事件规则（代码初始默认值）
@@ -105,8 +105,9 @@ OpenCV 拉流取帧 → YOLO 关联物检测 → 确定性初筛（姿态 / 人�
 | 健康 | 组件真实可用性与 VLM 探测 | 已实现 | `/api/health` 区分声明启用与 `pose_ready/face_ready/detector_ready`、`vlm_reachable`、存储与录制统计；`components` 暴露 `contract_version`、`impls`（实际生效实现名，未装配为 `null`）、`available` 与 `errors` |
 | 健康 | 系统健康告警接口 | 已实现（接口） | `/api/health/alerts`：摄像头离线、画面卡死、VLM 不可达、磁盘水位（80% warning / 95% critical），需持续 `CAMWATCH_HEALTH_SUSTAIN_S` 秒；**只提供接口，无页面展示/无主动推送** |
 | 运维 | 时区、日志文件与轮转 | 已实现 | `CAMWATCH_TIMEZONE` 默认 `Asia/Shanghai`；单文件 10MB 轮转、最多 5 个备份、总量 50MB 上限 |
-| 安全 | 可选 Bearer 令牌鉴权 | 已实现 | 设置 `CAMWATCH_API_TOKEN` 后保护 `/api`、`/docs`、`/redoc`、`/openapi.json`（支持 `Authorization: Bearer` 或 `X-API-Key`）；首页静态资源放行，证据图改走鉴权接口 |
-| 安全 | 多用户/角色/HTTPS/CSRF | 未实现 | 仅建议内网/VPN 使用，或置于带认证的反向代理之后 |
+| 安全 | 登录鉴权（方案 A） | 已实现 | 默认账号 `admin/admin` 首登强制改密；浏览器 Session Cookie（HttpOnly/SameSite=Lax）+ 写请求 `X-CSRF-Token`；保护全部 `/api`（白名单：`/api/health`、`/api/auth/login\|me\|logout`）与 `/docs`、`/redoc`、`/openapi.json` |
+| 安全 | 服务级 Bearer 令牌 | 已实现 | `CAMWATCH_API_TOKEN` 非空时供 curl/脚本/健康检查使用（`Authorization: Bearer` 或 `X-API-Key`），免 CSRF、不受改密影响；首页静态资源放行，证据图走鉴权接口 |
+| 安全 | 多用户/角色/HTTPS | 未实现 | 仅单管理员；建议内网/VPN 使用，或置于带认证的反向代理之后 |
 | 安全 | RTSP 凭据加密、日志脱敏 | 未实现 | 凭据可能明文存在于 `.env`、摄像头 `pull_url`（DB JSON）中；注意文件权限与备份保护 |
 | 安全 | 人脸活体检测 | 未实现 | 照片/屏幕可能被当成真人 |
 | 事件类型 | 宠物出现检测 | 已实现 | 预置 `pet_appear`（object + VLM） |
@@ -373,12 +374,15 @@ cd app
 
 ```ini
 CAMWATCH_HOST=0.0.0.0
-CAMWATCH_API_TOKEN=请换成足够长的随机令牌
+CAMWATCH_API_TOKEN=请换成足够长的随机令牌   # 可选：供脚本/健康检查使用
 ```
 
-- 首次打开管理页会提示输入令牌并存入浏览器 `localStorage`；全部 `/api` 请求需带 `Authorization: Bearer <token>`（也支持 `X-API-Key`）。
-- 设置令牌后 `/docs`、`/redoc`、`/openapi.json` 同样受保护；首页静态 HTML 放行但不含敏感数据，证据图只能经鉴权接口读取。
-- 当前无 HTTPS/多用户/角色/CSRF；跨网访问请走 VPN 或带认证的反向代理，**不要把 8080 裸露公网**。
+- 默认开启登录鉴权（`CAMWATCH_AUTH_ENABLED=1`）：未登录访问 `http://<host>:8080/` 会自动跳转到独立登录页 `/login`，用 `admin / admin` 登录，**首次登录强制修改密码**（至少 8 位、不能与用户名相同）；改密后需用新密码重新登录，顶栏「修改密码」进入 `/login?change=1`。
+- 浏览器登录后由服务端下发 HttpOnly + SameSite=Lax 会话 Cookie；Cookie 会话的写请求需带 `X-CSRF-Token`（前端自动附带），Bearer 调用免 CSRF。
+- 全部 `/api`（白名单：`/api/health`、`/api/auth/login|me|logout`）与 `/docs`、`/redoc`、`/openapi.json` 受保护；`/login` 登录页与首页静态资源放行但不含敏感数据，未登录访问 `/` 返回 302 到 `/login`，证据图/人脸图/录像只能经鉴权接口读取。
+- 脚本/curl 使用 `Authorization: Bearer <CAMWATCH_API_TOKEN>`（兼容 `X-API-Key`），不依赖用户密码与改密；`CAMWATCH_API_TOKEN` 留空只表示不启用服务令牌，不会关闭登录鉴权。
+- 忘记管理员密码：在 `app/` 下执行 `.venv/bin/python scripts/reset_admin_password.py`（可用 `--db` 指定库；默认取 `CAMWATCH_DB`）重置回 `admin/admin`，同时恢复首次登录强制改密、解除失败锁定并吊销该账号全部会话，无需停服务。
+- 当前为单管理员、无 HTTPS、无角色权限；跨网访问请走 VPN 或带认证的反向代理，**不要把 8080 裸露公网**。MediaMTX 的 HLS(8888)/RTSP(8554) 默认匿名可读，需另行按 `docs/MEDIAMTX_GUIDE.md` 收紧。
 
 ---
 
@@ -412,7 +416,7 @@ docker compose -f deploy/docker-compose.yml --env-file .env logs -f camwatch oll
 
 Compose 为 `camwatch` 注入的覆盖值：`CAMWATCH_HOST=0.0.0.0`、`CAMWATCH_PORT=8080`、`CAMWATCH_MEDIA_RTSP_BASE=rtsp://mediamtx:8554`、`CAMWATCH_VLM_BASE_URL=http://ollama:11434/v1`，以及容器内持久化路径 `/app/data/*`、模型路径 `/app/data/models/yolov8n*.pt`。
 容器入口先以 root 准备目录并 `chown` 给 `camwatch`（uid 10001）再 `gosu` 降权；启动前会等待 Ollama（`CAMWATCH_WAIT_OLLAMA=1`，最多约 120s）并执行 `--check`（`CAMWATCH_ENTRYPOINT_CHECK=1`，失败不阻塞启动）。
-`camwatch` 健康检查每 30s 请求 `http://127.0.0.1:8080/api/health`，若设置了 `CAMWATCH_API_TOKEN` 会自动携带 Bearer 头。
+`camwatch` 健康检查每 30s 请求 `http://127.0.0.1:8080/api/health`（该端点免登录放行）。
 
 ### 7.3 持久化与模型权重
 
@@ -442,7 +446,7 @@ docker compose -f deploy/docker-compose.yml --env-file .env --profile mqtt up -d
 ### 7.5 GPU 与安全说明
 
 - 需要 GPU 加速时先安装 nvidia-container-toolkit，再取消 `docker-compose.yml` 中 `ollama.deploy.resources` 注释；同时按需调整 `CAMWATCH_YOLO_DEVICE`/`CAMWATCH_POSE_DEVICE` 与 GPU 传递（当前 camwatch 镜像默认未配置 GPU 资源预留）。
-- **不要把 8080 直接暴露公网**；局域网使用请设置 `CAMWATCH_API_TOKEN` 并限制来源，或走 VPN/认证反向代理。
+- **不要把 8080 直接暴露公网**；首次登录后立即修改 `admin` 默认密码，按需设置 `CAMWATCH_API_TOKEN` 并限制来源，或走 VPN/认证反向代理。
 - 宿主机数据目录权限问题：入口会尝试 chown `/app/data`；rootless Docker 仍报错时把宿主机 `app/data` 属主改为 10001 或临时以 root 运行。
 
 ---
@@ -521,7 +525,9 @@ ffprobe -v error -rtsp_transport tcp \
 | `CAMWATCH_MEDIA_RTSP_BASE` | `rtsp://127.0.0.1:8554` | MediaMTX 基地址，用于拼接 mediamtx 来源 `pull_url` |
 | `CAMWATCH_PREVIEW_MODE` / `HLS_BASE_URL` | `auto` / 空 | 预览模式 `auto`/`hls`/`snapshot`；HLS 基地址为空时按浏览器主机名 + `:8888` 推导 |
 | `CAMWATCH_HOST` / `CAMWATCH_PORT` | `127.0.0.1` / `8080` | 监听地址与端口 |
-| `CAMWATCH_API_TOKEN` | 空 | 非空启用 Bearer 令牌鉴权 |
+| `CAMWATCH_AUTH_ENABLED` | `1` | 登录鉴权总开关（默认开启；仅测试/排障时置 0，生产勿关） |
+| `CAMWATCH_SESSION_TTL_S` | `86400` | 浏览器会话 Cookie 有效期（秒）；`0`=不过期（浏览器会话 Cookie） |
+| `CAMWATCH_API_TOKEN` | 空 | 非空时启用服务级 Bearer 令牌（脚本/健康检查用，免 CSRF，不受改密影响）；留空不会关闭登录鉴权 |
 | `CAMWATCH_AUTO_START` | `1` | 启动时自动拉起已启用摄像头管道 |
 | `CAMWATCH_STUB` | 未设置（按 `== "1"` 启用） | 演示模式，替换真实视频源与组件 |
 | `CAMWATCH_YOLO_MODEL` / `CONF` / `IOU` / `DEVICE` | `yolov8n.pt` / `0.35` / `0.45` / `cpu` | YOLO 检测 |
@@ -609,8 +615,8 @@ WantedBy=multi-user.target
 
 ## 12. 安全与隐私边界
 
-- **已做**：默认只监听 `127.0.0.1`；可选 Bearer 令牌保护全部 `/api` 与文档端点；证据图不再静态挂载，只经鉴权接口读取；RTSP 密码在界面列表脱敏显示。
-- **未做**：多用户/角色权限、HTTPS、CSRF/Origin 防护、RTSP 凭据加密存储、日志脱敏、人脸活体检测。请勿直接暴露公网，建议内网/VPN 或认证反向代理。
+- **已做**：默认只监听 `127.0.0.1`；内置登录鉴权（admin/admin 首登强制改密、scrypt 加盐哈希、登录失败 5 次锁 5 分钟、HttpOnly/SameSite=Lax 会话 Cookie、写请求 CSRF 令牌、登录 Origin 校验）；可选服务级 Bearer 令牌保护全部 `/api` 与文档端点；证据图不再静态挂载，只经鉴权接口读取；RTSP 密码在界面列表脱敏显示。
+- **未做**：多用户/角色权限、HTTPS、RTSP 凭据加密存储、日志脱敏、人脸活体检测。请勿直接暴露公网，建议内网/VPN 或认证反向代理；MediaMTX 的 HLS/RTSP 端口默认匿名可读，需单独加固。
 - **数据最小化**：VLM 指向本地 Ollama 可让截图不出户；云端 VLM 会把图发给第三方。卫生间建议只开摔倒/漏水，不开陌生人等描述类规则。
 - **`.env` 与数据目录**：含 RTSP 凭据/VLM Key/家庭照片，不要提交 Git；`.gitignore` 已忽略 `.env`、`app/data/`、模型权重；部署时注意文件权限。
 - **录像**：默认只录事件片段且按保留策略清理；需要 MediaMTX 连续录像时务必设置 `recordDeleteAfter`。
@@ -624,7 +630,7 @@ WantedBy=multi-user.target
 - 宠物丢失跨摄像头状态机未实现；当前只有 `pet_appear` 出现检测。
 - 窗户/漏水仅为 schedule + VLM + 静帧门控，没有空间级 ROI、独立状态持久化服务、水浸传感器/MQTT 输入融合。
 - 无内置 7×24 连续录像；无邮件/推送/HA 原生通知（MQTT 可外接）；健康告警只有接口无页面/主动推送。
-- 无多用户/角色/HTTPS/CSRF/凭据加密/活体检测。
+- 无多角色/HTTPS/凭据加密/活体检测；登录鉴权为单管理员（admin），可配服务级 Bearer 令牌。
 - 真实摄像头与真实 VLM 场景的误报率/漏报率/端到端延迟尚未由仓库内测试证明；本地测试全部使用 stub 与合成流，`test_mqtt_notify.py` 的 live broker 用例默认跳过。
 
 ### 13.2 自测与验收命令
@@ -635,7 +641,7 @@ cd app
 .venv/bin/python -m ruff check .
 .venv/bin/python -m mypy camwatch
 .venv/bin/python -m pytest -q
-# 当前基线（2026-12-23）：256 collected, 255 passed, 1 skipped（MQTT live 用例）
+# 当前基线（2026-12-23）：265 collected, 264 passed, 1 skipped（MQTT live 用例）
 ```
 
 真实模式链路验收顺序：流可达（测试流/ffprobe）→ 采样帧增长 → YOLO 命中增长 → 触发加密采样 → VLM 调用与事件落库 → 证据图/片段/标注/通知符合配置 → 健康接口无持续告警。准确率建议用「评估与漏报」页记录人工确认与漏报区间后按分层指标实测，不达标不建议作为唯一安全报警器。
@@ -650,7 +656,8 @@ cd app
 - [ ] 人/宠物入镜后 YOLO 命中、VLM 调用与事件记录按预期出现
 - [ ] 家人库已录入并被 `/api/faces` 识别
 - [ ] 事件记录页可查看证据图/片段/标注；需要时配置通知策略与 MQTT
-- [ ] 需要局域网访问时已设置 `CAMWATCH_API_TOKEN` 且未暴露公网
+- [ ] 首次登录已用 `admin/admin` 登录并**修改默认密码**（`must_change_password` 门禁解除）
+- [ ] 需要脚本/健康检查带凭证时已设置 `CAMWATCH_API_TOKEN`（Bearer），且未暴露公网
 - [ ] 已备份 `.env` 与 `data/`（数据库使用在线备份）
 - [ ] 按现场样本完成准确率/延迟验收与阈值标定
 
