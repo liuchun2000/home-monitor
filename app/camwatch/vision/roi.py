@@ -115,7 +115,7 @@ def _resize(frame: Any, scale: float) -> Any:
     h, w = frame.shape[:2]
     nw, nh = max(1, int(w * scale)), max(1, int(h * scale))
     try:
-        import cv2  # type: ignore
+        import cv2
         return cv2.resize(frame, (nw, nh), interpolation=cv2.INTER_LINEAR)
     except Exception:  # noqa: BLE001 - numpy 回退（最近邻）
         import numpy as np

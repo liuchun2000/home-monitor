@@ -285,8 +285,8 @@ class IdentityTracker:
                 if now - cand.last_seen > self.max_age_s:
                     self._candidates.pop(key, None)
             for key in list(self._conflicts):
-                anchor = self._anchors.get(key)
-                if anchor is None or now - anchor.last_seen > self.max_age_s:
+                current = self._anchors.get(key)
+                if current is None or now - current.last_seen > self.max_age_s:
                     self._conflicts.pop(key, None)
         if removed:
             logger.debug("清理过期轨迹锚点 %d 个", removed)

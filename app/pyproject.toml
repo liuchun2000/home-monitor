@@ -79,8 +79,11 @@ follow_imports = "silent"
 warn_unused_ignores = true
 exclude = [
     "camwatch/pipeline/",
-    "camwatch/vision/",
-    "camwatch/streaming/",
     "camwatch/api/routes/",
     "tests/",
 ]
+
+# 无 py.typed 的可选重依赖（延迟导入、运行时可缺）：第三方无类型信息，按 Any 处理。
+[[tool.mypy.overrides]]
+module = ["ultralytics.*", "insightface.*", "onnxruntime.*"]
+ignore_missing_imports = true

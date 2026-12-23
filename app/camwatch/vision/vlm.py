@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
 try:
-    import cv2  # type: ignore
+    import cv2
 except ImportError:  # pragma: no cover
     cv2 = None  # type: ignore[assignment]
 
@@ -800,7 +800,7 @@ class StubVlm:
         confidence_key: str = "confidence",
         confidence_threshold: float = 0.6,
         reference_frames: list[Any] | None = None,
-        **_: Any,
+        **_kwargs: Any,
     ) -> VlmVerdict:
         self.calls += 1
         self.frames_seen.append(frames)

@@ -1,7 +1,7 @@
 # camwatch 项目总览与部署指南
 
 > **文档定位**：本文是项目总览、功能现状与部署方式的**唯一现行口径**。
-> 适用代码基线：`2026-12-23`（`camwatch.__version__ = 0.2.0`，单一来源见 `camwatch/__init__.py`），全量测试 `328 collected / 327 passed / 1 skipped`（跳过项为需要真实 MQTT broker 的 `--live` 测试；CI 真装 `examples/camwatch-plugin-demo` 后运行），CI 另含 `ruff check .` 与 `mypy camwatch`。
+> 适用代码基线：`2026-12-23`（`camwatch.__version__ = 0.2.0`，单一来源见 `camwatch/__init__.py`），全量测试 `331 collected / 330 passed / 1 skipped`（跳过项为需要真实 MQTT broker 的 `--live` 测试；CI 真装 `examples/camwatch-plugin-demo` 后运行），CI 另含 `ruff check .`、`mypy camwatch`（覆盖 62 个文件：配置/契约/存储/api/streaming/vision）与前端 `node --check` 语法检查（`scripts/check_js.sh`）。
 >
 > 与 `README.md`、`REAL_MODE_SETUP.md`、`USER_GUIDE.md` 中旧内容冲突时，以**本文 + 当前代码**为准；功能状态、安装与部署运维以本文为准，参数/配置/界面/API 以 `USER_GUIDE.md` 为准，本机脚本与现场操作以 `USAGE.md` 为准，第三方组件扩展以 [PLUGIN_DEVELOPMENT.md](PLUGIN_DEVELOPMENT.md) 为准；`docs/` 下其余文档保留为专题资料。
 > 本文所有"状态"均按代码实际实现标注；"预置默认"与"线上库当前值"分开描述，避免把现场调过的参数当成代码默认。
@@ -195,7 +195,7 @@ flowchart LR
 | `camwatch/web/` | 单页管理界面（`index.html` + `static/modules/*.js` 原生 ES Module + `vendor/hls.min.js`） |
 | `deploy/` | Dockerfile、docker-compose、入口脚本、部署环境变量模板 |
 | `scripts/` | 一键启动/停止、推流、拉流探针、规则同步、人脸阈值标定等 |
-| `tests/` | pytest 用例（48 个测试文件，全部使用 stub/临时目录） |
+| `tests/` | pytest 用例（49 个测试文件，全部使用 stub/临时目录） |
 | `docs/` | 本文 + 专题文档（使用说明、部署、MediaMTX、P1、跟踪、容量、评估等） |
 
 ### 4.1 数据库表（schema v2）
@@ -644,8 +644,9 @@ cd app
 .venv/bin/python -m camwatch.cli --check
 .venv/bin/python -m ruff check .
 .venv/bin/python -m mypy camwatch
+bash scripts/check_js.sh   # 前端 ES module 语法校验（需要 node；vendor 跳过）
 .venv/bin/python -m pytest -q
-# 当前基线（2026-12-23）：328 collected, 327 passed, 1 skipped（MQTT live 用例；示例插件已真装）
+# 当前基线（2026-12-23）：331 collected, 330 passed, 1 skipped（MQTT live 用例；示例插件已真装）
 ```
 
 真实模式链路验收顺序：流可达（测试流/ffprobe）→ 采样帧增长 → YOLO 命中增长 → 触发加密采样 → VLM 调用与事件落库 → 证据图/片段/标注/通知符合配置 → 健康接口无持续告警。准确率建议用「评估与漏报」页记录人工确认与漏报区间后按分层指标实测，不达标不建议作为唯一安全报警器。

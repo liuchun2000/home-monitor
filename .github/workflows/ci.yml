@@ -17,6 +17,12 @@ jobs:
         working-directory: app
       - run: mypy camwatch
         working-directory: app
+      # 前端原生 ES module 无打包器：用 node --check 做语法级把关（vendor 跳过）
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - run: bash scripts/check_js.sh
+        working-directory: app
       # 真装宿主与示例插件：entry_points 发现依赖包元数据，PYTHONPATH 不够；
       # --no-deps 避免联网与重装 requirements-dev.txt 中已锁定的依赖
       - run: pip install --no-deps -e ./app
