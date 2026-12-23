@@ -343,9 +343,32 @@ def test_sampler_triggers_and_binds_recording() -> None:
         db.close()
 
 
+def test_custom_encoder_does_not_require_ffmpeg() -> None:
+    """CI/精简环境没有系统 ffmpeg 时，注入自定义 encoder 的录制仍应正常工作。"""
+    tmp = Path(tempfile.mkdtemp(prefix="camwatch-rec-noffmpeg-"))
+    settings = make_settings(tmp, clip_post_s=0.1, clip_max_s=0.5)
+    db = Database(settings.db_path)
+    manager = RecordingManager(
+        settings, db, encoder_factory=lambda p, w, h, fps: FakeEncoder(p, w, h, fps)
+    )
+    # 模拟环境无 ffmpeg：只有默认编码器才该因此禁用录像
+    manager._ffmpeg_available = lambda: False  # type: ignore[method-assign]
+    try:
+        now = time.monotonic()
+        f = make_frame()
+        handle = manager.start("cam1", "fall", [FrameItem(now, f, [], "main")], lambda: f, trigger_ts=now)
+        assert handle is not None, "注入自定义编码器时不应依赖系统 ffmpeg"
+        handle.thread.join(timeout=3.0)
+        assert handle.finished and not handle.error, handle.error
+    finally:
+        manager.close()
+        db.close()
+
+
 def main() -> None:
     test_recording_flow_and_db_binding()
     test_busy_camera_skips_second_recording()
+    test_custom_encoder_does_not_require_ffmpeg()
     test_http_clip_range_and_delete()
     test_retention_days_and_max_bytes()
     test_sampler_triggers_and_binds_recording()

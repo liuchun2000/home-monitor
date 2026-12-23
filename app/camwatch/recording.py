@@ -172,6 +172,9 @@ class RecordingManager:
         self.db = db
         self.clips_dir = Path(settings.clips_dir)
         self._encoder_factory: EncoderFactory = encoder_factory or self._default_encoder_factory
+        # 只有使用默认 ffmpeg 编码器时才需要系统 ffmpeg；注入自定义 encoder_factory
+        # 的调用方（如测试）自带编码器，不应被环境里有没有 ffmpeg 阻断。
+        self._uses_default_encoder = encoder_factory is None
         self._now_fn = now_fn
         self._mono_fn = mono_fn
         self._lock = threading.RLock()
@@ -246,7 +249,7 @@ class RecordingManager:
         """门控通过时调用：立即开始录制（触发前帧 + 触发后实时帧）。"""
         if not bool(self.settings.clips_enabled):
             return None
-        if not self._ffmpeg_available():
+        if self._uses_default_encoder and not self._ffmpeg_available():
             return None
         now = self._mono_fn()
         with self._lock:
