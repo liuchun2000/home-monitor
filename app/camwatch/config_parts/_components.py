@@ -16,3 +16,7 @@ class ComponentSettings(BaseModel):
     face_impl: str = Field(default_factory=lambda: _env_str("CAMWATCH_FACE_IMPL", ""))
     notifier_impl: str = Field(default_factory=lambda: _env_str("CAMWATCH_NOTIFIER_IMPL", ""))
     face_gate_impl: str = Field(default_factory=lambda: _env_str("CAMWATCH_FACE_GATE_IMPL", ""))
+    # 1.2 结构组件：留空走内置默认（video / yolo / ffmpeg）
+    stream_impl: str = Field(default_factory=lambda: _env_str("CAMWATCH_STREAM_IMPL", ""))
+    tracker_impl: str = Field(default_factory=lambda: _env_str("CAMWATCH_TRACKER_IMPL", ""))
+    clip_encoder_impl: str = Field(default_factory=lambda: _env_str("CAMWATCH_CLIP_ENCODER_IMPL", ""))

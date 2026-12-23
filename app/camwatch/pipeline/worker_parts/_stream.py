@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from ...models import PipelineState, TriggerMode
-from .._worker_common import RuleRuntime, WorkerBase
+from .._worker_common import RuleRuntime, WorkerBase, logger
 
 
 class StreamMixin(WorkerBase):
@@ -24,23 +24,25 @@ class StreamMixin(WorkerBase):
 
 
     def _default_stream(self) -> Any:
-        from ...streaming.source import VideoStream, resolve_url
+        """构造流源：CAMWATCH_STREAM_IMPL 非空时经注册表解析，否则用内置 video。"""
+        from ... import registry
 
-        url = resolve_url(
-            self.camera.pull_url,
-            self.camera.source_type,
-            self.settings.media_rtsp_base,
-            self.camera.ingest_path,
+        impl = (getattr(self.settings, "stream_impl", "") or "").strip().lower()
+        if impl:
+            try:
+                stream, _ = registry.build_component(
+                    "stream", impl, self.settings, self.camera, default="video"
+                )
+                return stream
+            except Exception as exc:  # noqa: BLE001 - 插件不可用退回内置流源
+                logger.warning(
+                    "摄像头 %s 的 stream 实现 %r 不可用，退回内置 video: %s",
+                    self.camera.name, impl, exc,
+                )
+        stream, _ = registry.build_component(
+            "stream", "", self.settings, self.camera, default="video"
         )
-        return VideoStream(
-            url,
-            target_width=self.settings.frame_width,
-            max_age_s=self._stream_max_age_s(),
-            max_consecutive_failures=self.settings.stream_max_consecutive_failures,
-            failure_burst=self.settings.stream_failure_burst,
-            failure_window_s=self.settings.stream_failure_window_s,
-            frozen_timeout_s=self.settings.stream_frozen_timeout_s,
-        )
+        return stream
 
 
     def _tune_stream(self, stream: Any) -> None:

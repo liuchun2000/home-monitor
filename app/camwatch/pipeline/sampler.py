@@ -142,6 +142,28 @@ class CameraWorker(StreamMixin, ScheduleMixin, GateMixin, VlmMixin, EvidenceMixi
         # detector 在开启跟踪时会被静默旁路，破坏组件可替换性。
         self._track_detector: Any = None
         if self.track_enabled:
+            # 1.2：显式 CAMWATCH_TRACKER_IMPL 优先（工厂 (settings, camera) -> 跟踪器）
+            tracker_impl = (getattr(settings, "tracker_impl", "") or "").strip().lower()
+            if tracker_impl:
+                from .. import registry
+
+                try:
+                    candidate, _ = registry.build_component(
+                        "tracker", tracker_impl, settings, camera, default="yolo"
+                    )
+                    if hasattr(candidate, "track"):
+                        self._track_detector = candidate
+                    else:
+                        logger.warning(
+                            "摄像头 %s 的 tracker 实现 %r 返回对象不支持 track()，已忽略",
+                            camera.name, tracker_impl,
+                        )
+                except Exception as exc:  # noqa: BLE001 - 退回下面既有跟踪选择逻辑
+                    logger.warning(
+                        "摄像头 %s 的 tracker 实现 %r 不可用，退回默认跟踪逻辑: %s",
+                        camera.name, tracker_impl, exc,
+                    )
+        if self.track_enabled and self._track_detector is None:
             if detector is not None and hasattr(detector, "track"):
                 self._track_detector = detector
             elif track_factory is not None:

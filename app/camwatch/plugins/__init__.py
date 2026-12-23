@@ -35,6 +35,7 @@ from ..vision.detector import Detection, Detector, TrackableDetector
 from ..vision.face import FaceAssessment, FaceRecognizer
 from ..vision.pose import FallAssessment, PoseEstimator
 from ..vision.vlm import VlmAnalyzer, VlmVerdict
+from .config import PLUGIN_ENV_PREFIX, PluginConfig, plugin_config, plugin_env_key
 from .face import FaceLibrary, supports_face_library
 from .gate import (
     FaceDecision,
@@ -45,12 +46,15 @@ from .gate import (
     decision_from_note,
     decision_from_rt,
 )
+from .structure import ClipEncoder, StreamSource, Tracker
 
 ComponentKind: TypeAlias = Literal[
-    "detector", "vlm", "pose", "face", "notifier", "face_gate"
+    "detector", "vlm", "pose", "face", "notifier", "face_gate",
+    "stream", "tracker", "clip_encoder",
 ]
 COMPONENT_KINDS: tuple[ComponentKind, ...] = (
     "detector", "vlm", "pose", "face", "notifier", "face_gate",
+    "stream", "tracker", "clip_encoder",
 )
 
 __all__ = [
@@ -62,4 +66,6 @@ __all__ = [
     "Notifier",
     "FaceDecision", "FaceGateContext", "FaceGateDecision", "FaceGateLog",
     "FaceGatePolicy", "decision_from_note", "decision_from_rt",
+    "PLUGIN_ENV_PREFIX", "PluginConfig", "plugin_config", "plugin_env_key",
+    "StreamSource", "Tracker", "ClipEncoder",
 ]

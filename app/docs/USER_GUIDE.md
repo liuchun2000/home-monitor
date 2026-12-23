@@ -334,7 +334,7 @@ camwatch --check                       # 与 python -m camwatch.cli --check 等�
 
 `requirements.txt` 是全量运行时依赖锁定（不含 ruff / mypy），`requirements-dev.txt` 是轻量测试与静态检查依赖（含 ruff / mypy，不含运行时，供 CI 使用），二者的版本与 `pyproject.toml` 的 `dev` 组保持一致；版本号统一取自 `camwatch/__init__.py` 的 `__version__`。
 
-替换组件无需修改 `camwatch/api/deps.py`：`camwatch/registry.py` 先查内置实现，再查 `importlib.metadata.entry_points(group="camwatch.components")`，注册名约定为 `<kind>.<name>`。支持 `detector` / `vlm` / `pose` / `face` / `notifier` / `face_gate` 六类，工厂签名统一为 `(settings) -> 组件实例`。其中 `face_gate` 是人脸门控判定策略（`decide(ctx)`，默认 `three_band`），与 `face` 识别器相互独立；策略随 `FaceGateContext` 读取规则级阈值，公开契约见 `camwatch.plugins`（开发指南见 [PLUGIN_DEVELOPMENT.md](PLUGIN_DEVELOPMENT.md)）。第三方包声明：
+替换组件无需修改 `camwatch/api/deps.py`：`camwatch/registry.py` 先查内置实现，再查 `importlib.metadata.entry_points(group="camwatch.components")`，注册名约定为 `<kind>.<name>`。支持 `detector` / `vlm` / `pose` / `face` / `notifier` / `face_gate` 六类算法组件（工厂签名 `(settings) -> 组件实例`）与 `stream` / `tracker` / `clip_encoder` 三类结构组件（工厂签名分别为 `(settings, camera)` 与 `(settings, path, width, height, fps)`，见 `PLUGIN_DEVELOPMENT.md` §3）。其中 `face_gate` 是人脸门控判定策略（`decide(ctx)`，默认 `three_band`），与 `face` 识别器相互独立；策略随 `FaceGateContext` 读取规则级阈值，公开契约见 `camwatch.plugins`（开发指南见 [PLUGIN_DEVELOPMENT.md](PLUGIN_DEVELOPMENT.md)）。第三方包声明：
 
 ```toml
 [project.entry-points."camwatch.components"]
@@ -765,6 +765,9 @@ curl -s localhost:8080/api/faces | python3 -m json.tool
 | `CAMWATCH_FACE_IMPL` | 空（默认 `insightface`） | 组件扩展点：`face.<name>` 注册的人脸识别器名 |
 | `CAMWATCH_NOTIFIER_IMPL` | 空（默认 `mqtt`） | 组件扩展点：`notifier.<name>` 注册的通知器名 |
 | `CAMWATCH_FACE_GATE_IMPL` | 空（默认 `three_band`） | 人脸门控判定策略扩展点：`face_gate.<name>` 注册的策略名（与 `FACE_IMPL` 独立） |
+| `CAMWATCH_STREAM_IMPL` | 空（默认 `video`） | 流源扩展点：`stream.<name>` 注册的实现名，工厂 `(settings, camera)` |
+| `CAMWATCH_TRACKER_IMPL` | 空（默认 `yolo`） | 跟踪器扩展点：`tracker.<name>` 注册的实现名，显式配置时优先于 detector 自带 `track()` |
+| `CAMWATCH_CLIP_ENCODER_IMPL` | 空（默认 `ffmpeg`） | 录像编码器扩展点：`clip_encoder.<name>` 注册的实现名，使用第三方编码器时不检查系统 ffmpeg |
 
 回滚 P1 增强无需改代码：
 
@@ -793,6 +796,7 @@ CAMWATCH_VLM_KEEPALIVE_INTERVAL=0  # P5：VLM 期间不再续帧
 | GET | `/` | 单页管理界面 |
 | GET | `/api/health` | 运行模式 / 健康与组件状态（`components` 含 `contract_version`、实际生效 `impls`、`contracts`、`available`、`capabilities`、`errors`）/ 预览与存储录制状态 / VLM 队列 / 版本 |
 | GET | `/api/health/alerts` | 健康告警（摄像头离线/画面卡死/VLM 不可达/磁盘水位） |
+| GET | `/api/plugins` | 已挂载的第三方插件路由与前端面板清单（`camwatch.routes` entry_points，挂载前缀 `/api/plugins/<name>`） |
 | GET | `/api/status` | 各摄像头运行状态（含 per-rule、VLM 队列、通知策略态） |
 | GET | `/api/meta/defaults` | 新建规则默认 VLM 契约/提示词与预置规则 id 列表（来源 `rule_specs.py`） |
 | GET | `/api/schema/rules` | 规则字段元数据（类型/边界/联动 + 预置规则 + 默认契约） |
@@ -848,7 +852,7 @@ cd app
 .venv/bin/python -m pytest -q
 .venv/bin/python -m ruff check .
 .venv/bin/python -m mypy camwatch
-# 当前基线（2026-12-23）：287 collected, 286 passed, 1 skipped（需要真实 MQTT broker 的 --live 用例；examples 示例插件已真装）
+# 当前基线（2026-12-23）：311 collected, 310 passed, 1 skipped（需要真实 MQTT broker 的 --live 用例；examples 示例插件已真装）
 # 或指定文件：
 .venv/bin/python -m pytest -q tests/test_pipeline.py tests/test_pose_face.py \
   tests/test_prefetch_roi.py tests/test_recording.py tests/test_notify_policy.py \
@@ -911,7 +915,7 @@ cd app
 | `docs/REAL_MODE_SETUP.md` | 真实模式从零部署（安装、RTSP、Ollama、界面初始化、launchd 自启、检查清单） |
 | `docs/MEDIAMTX_GUIDE.md` | MediaMTX 推流/拉流、账号权限、Docker、录像、排错 |
 | `docs/OVERVIEW_AND_DEPLOY.md` | **统一项目总览、功能状态、部署与运维（现行口径）** |
-| `docs/PLUGIN_DEVELOPMENT.md` | 插件开发指南：公开契约与版本、六类扩展点、生命周期与许可 |
+| `docs/PLUGIN_DEVELOPMENT.md` | 插件开发指南：公开契约与版本、九类扩展点、生命周期与许可 |
 | `docs/USAGE.md` | 本机操作速查：启停脚本、本地视频推流、emqx 告警订阅 |
 
 > 说明：早期文档中的"预置规则参数"为示例值，与代码略有出入；代码初始默认值以 `camwatch/rule_specs.py` 的 `PRESET_RULES` 为唯一事实来源（`camwatch/db.py` 的 `_default_rules()` 仅负责载入，见本文 [6.6](#66-预置的-5-类规则代码实际默认值)）。

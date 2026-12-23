@@ -85,12 +85,10 @@ class AppState:
         from ..registry import CONTRACT_VERSION, DEFAULT_IMPL, available
 
         declared: dict[str, str] = {
-            "detector": (self.settings.detector_impl or DEFAULT_IMPL["detector"]).strip().lower(),
-            "vlm": (self.settings.vlm_impl or DEFAULT_IMPL["vlm"]).strip().lower(),
-            "pose": (self.settings.pose_impl or DEFAULT_IMPL["pose"]).strip().lower(),
-            "face": (self.settings.face_impl or DEFAULT_IMPL["face"]).strip().lower(),
-            "notifier": (self.settings.notifier_impl or DEFAULT_IMPL["notifier"]).strip().lower(),
-            "face_gate": (self.settings.face_gate_impl or DEFAULT_IMPL["face_gate"]).strip().lower(),
+            kind: (
+                getattr(self.settings, f"{kind}_impl", "") or DEFAULT_IMPL[kind]
+            ).strip().lower()
+            for kind in COMPONENT_KINDS
         }
         if self.stub:
             for kind in ("detector", "vlm", "pose", "face"):
@@ -231,6 +229,36 @@ def build_state(settings: Settings | None = None) -> AppState:
             component_contracts[kind] = None
             return None
 
+    def _resolve_lazy(kind: str, name: str) -> None:
+        """解析并校验「延迟构造」类实现（stream/tracker/clip_encoder），不构造实例。
+
+        这三类在 worker / recorder 内部按摄像头或片段构造（工厂带上下文参数），
+        此处只做解析与契约校验并写入可观测字段；构造期再次经 registry 校验，
+        插件不可用会在实际使用点退回到内置默认并告警。
+        """
+        default = DEFAULT_IMPL[kind]
+        chosen = (name or "").strip().lower() or default
+        try:
+            factory = resolve_component(kind, name, default=default)
+            declared = contract_of(factory)
+            ok, reason = check_contract(declared)
+            if not ok:
+                raise PluginContractError(f"{kind} 实现 {chosen!r} 契约不兼容: {reason}")
+            if declared is None:
+                logger.warning(
+                    "%s 实现 %r 未声明 camwatch_contract（1.x 期间按兼容处理，2.0 起拒绝）",
+                    kind, chosen,
+                )
+                component_contracts[kind] = "undeclared"
+            else:
+                component_contracts[kind] = declared
+            effective_impls[kind] = chosen
+        except Exception as exc:  # noqa: BLE001
+            component_errors[kind] = str(exc)
+            logger.warning("%s 实现 %r 不可用，使用默认 %s: %s", kind, name, default, exc)
+            effective_impls[kind] = default
+            component_contracts[kind] = CONTRACT_VERSION
+
     if stub:
         # 第一帧空、之后一直"有人"：演示时能稳定走到姿态确认 → 加密采样 → VLM
         detector: Detector | None = StubDetector([[], ["person"]])
@@ -273,6 +301,11 @@ def build_state(settings: Settings | None = None) -> AppState:
 
     # 门控策略与视觉组件解耦：演示模式也允许替换判定策略（默认 ThreeBandPolicy）
     face_gate_policy = _resolve("face_gate", s.face_gate_impl, fallback_to_default=True)
+
+    # 1.2 结构组件：只做解析与契约校验，实例由 worker/recorder 按上下文延迟构造
+    _resolve_lazy("stream", s.stream_impl)
+    _resolve_lazy("tracker", s.tracker_impl)
+    _resolve_lazy("clip_encoder", s.clip_encoder_impl)
 
     # C3：用全局调度器包装 VLM（默认透传，行为不变）。所有 worker 共享这一个实例，
     # 由它统一做优先级排队 + 并发限流 + 有界队列，避免多路并发压垮 Ollama。

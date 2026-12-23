@@ -17,5 +17,9 @@ jobs:
         working-directory: app
       - run: mypy camwatch
         working-directory: app
+      # 真装宿主与示例插件：entry_points 发现依赖包元数据，PYTHONPATH 不够；
+      # --no-deps 避免联网与重装 requirements-dev.txt 中已锁定的依赖
+      - run: pip install --no-deps -e ./app
+      - run: pip install --no-deps ./examples/camwatch-plugin-demo
       - run: pytest -q --durations=15
         working-directory: app
