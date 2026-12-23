@@ -91,72 +91,35 @@ def configure_logging(settings: Settings) -> None:
         logging.getLogger(__name__).warning("文件日志初始化失败 %s: %s", log_file, exc)
 
 
-def create_app(settings: Settings | None = None, *, db: Storage | None = None) -> FastAPI:
-    @asynccontextmanager
-    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        s = settings or Settings.load()
-        configure_logging(s)
-        from .bootstrap import build_state
-
-        state = build_state(s, db=db)
-        set_state(state)
-        logger.info(
-            "camwatch 启动: stub=%s db=%s evidence=%s",
-            state.stub,
-            state.settings.db_path,
-            state.settings.evidence_dir,
-        )
-        state.supervisor.sync()
+def _page_html(filename: str, *assets: tuple[str, str]) -> HTMLResponse:
+    """读取前端 HTML 并为指定资源 URL 追加 ?v=<mtime>（no-cache，便于越过旧缓存）。"""
+    html = (WEB_DIR / filename).read_text(encoding="utf-8")
+    for url, rel in assets:
         try:
-            yield
-        finally:
-            state.shutdown()
-            set_state(None)
-            logger.info("camwatch 已停止")
+            ver = int((WEB_DIR / rel).stat().st_mtime)
+        except OSError:
+            ver = 0
+        html = html.replace(f'"{url}"', f'"{url}?v={ver}"')
+    return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
 
-    app = FastAPI(title="camwatch", version=__version__, lifespan=lifespan)
-    app.include_router(api_router)
-    # P1-3：第三方插件 REST 路由（camwatch.routes entry_points），统一挂到 /api/plugins/<name>
-    app.include_router(discover_plugin_routes())
 
-    # 登录鉴权（方案 A）：浏览器 Session Cookie + 服务令牌 Bearer 双通道。
-    # 保护全部 /api（白名单：/api/health、/api/auth/login|me|logout）与 API 文档；
-    # 页面层：未登录访问 / 重定向到独立登录页 /login（已登录访问 /login 回首页）。
-    # CAMWATCH_AUTH_ENABLED=0 仅用于测试/排障关闭。
-    auth_settings = settings or Settings.load()
-    if auth_settings.auth_enabled:
-        from .authn import make_auth_guard
+def _page_ctx(request: Request, auth_settings: Settings) -> Any:
+    from .authn import resolve_auth
 
-        app.middleware("http")(make_auth_guard(auth_settings))
+    return resolve_auth(request, auth_settings, get_state().db)
 
-    # 证据图目录仍由 worker 写盘，但只通过 /api/incidents/{id}/frame 鉴权后读取
-    evidence_dir = Path((settings or Settings.load()).evidence_dir)
-    evidence_dir.mkdir(parents=True, exist_ok=True)
 
+def _register_page_routes(app: FastAPI, auth_settings: Settings) -> None:
+    """注册管理页 / 登录页 / favicon 路由。"""
     # 首页与前端资源一律 no-cache（每次用 ETag 重校验），并给入口资源加 ?v=<mtime>：
     # 阶段4 把 app.js 从经典脚本改成 ES module，若浏览器还留着旧的 app.js（旧响应带
     # max-age=86400，不会重校验），新 HTML 以 type=module 加载旧脚本会因作用域变化导致
     # 所有内联 onclick 失效；?v= 变化可强制越过这类旧缓存。
-    def _page_html(filename: str, *assets: tuple[str, str]) -> HTMLResponse:
-        html = (WEB_DIR / filename).read_text(encoding="utf-8")
-        for url, rel in assets:
-            try:
-                ver = int((WEB_DIR / rel).stat().st_mtime)
-            except OSError:
-                ver = 0
-            html = html.replace(f'"{url}"', f'"{url}?v={ver}"')
-        return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
-
-    def _page_ctx(request: Request) -> Any:
-        from .authn import resolve_auth
-
-        return resolve_auth(request, auth_settings, get_state().db)
-
     @app.get("/", include_in_schema=False)
     def index(request: Request) -> Response:
         """管理页：启用鉴权时未登录跳转 /login；首登未改密也先回登录页改密。"""
         if auth_settings.auth_enabled:
-            ctx = _page_ctx(request)
+            ctx = _page_ctx(request, auth_settings)
             if not ctx.authenticated:
                 return RedirectResponse("/login", status_code=302)
             if ctx.user is not None and ctx.user.must_change_password:
@@ -172,7 +135,7 @@ def create_app(settings: Settings | None = None, *, db: Storage | None = None) -
         """独立登录 / 改密页；已正常登录访问则回首页，?change=1 时允许已登录用户改密。"""
         if not auth_settings.auth_enabled:
             return RedirectResponse("/", status_code=302)
-        ctx = _page_ctx(request)
+        ctx = _page_ctx(request, auth_settings)
         if ctx.authenticated:
             must_change = ctx.user is not None and ctx.user.must_change_password
             if not must_change and change != "1":
@@ -191,6 +154,9 @@ def create_app(settings: Settings | None = None, *, db: Storage | None = None) -
             headers={"Cache-Control": "no-cache"},
         )
 
+
+def _register_static_routes(app: FastAPI) -> None:
+    """注册静态资源路由（固定文件映射 + 单层 modules + vendor，不放行任意路径）。"""
     # 阶段1：前端 CSS/JS 从单页拆出为独立文件，显式路由 serve（与 vendor 同风格、无 StaticFiles
     # 依赖）。固定文件名映射，不接受路径参数，避免任意文件读取；静态资源不含数据，放行鉴权。
     @app.get("/static/style.css", include_in_schema=False)
@@ -248,6 +214,51 @@ def create_app(settings: Settings | None = None, *, db: Storage | None = None) -
             headers={"Cache-Control": "public, max-age=86400"},
         )
 
+
+def create_app(settings: Settings | None = None, *, db: Storage | None = None) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        s = settings or Settings.load()
+        configure_logging(s)
+        from .bootstrap import build_state
+
+        state = build_state(s, db=db)
+        set_state(state)
+        logger.info(
+            "camwatch 启动: stub=%s db=%s evidence=%s",
+            state.stub,
+            state.settings.db_path,
+            state.settings.evidence_dir,
+        )
+        state.supervisor.sync()
+        try:
+            yield
+        finally:
+            state.shutdown()
+            set_state(None)
+            logger.info("camwatch 已停止")
+
+    app = FastAPI(title="camwatch", version=__version__, lifespan=lifespan)
+    app.include_router(api_router)
+    # P1-3：第三方插件 REST 路由（camwatch.routes entry_points），统一挂到 /api/plugins/<name>
+    app.include_router(discover_plugin_routes())
+
+    # 登录鉴权（方案 A）：浏览器 Session Cookie + 服务令牌 Bearer 双通道。
+    # 保护全部 /api（白名单：/api/health、/api/auth/login|me|logout）与 API 文档；
+    # 页面层：未登录访问 / 重定向到独立登录页 /login（已登录访问 /login 回首页）。
+    # CAMWATCH_AUTH_ENABLED=0 仅用于测试/排障关闭。
+    auth_settings = settings or Settings.load()
+    if auth_settings.auth_enabled:
+        from .authn import make_auth_guard
+
+        app.middleware("http")(make_auth_guard(auth_settings))
+
+    # 证据图目录仍由 worker 写盘，但只通过 /api/incidents/{id}/frame 鉴权后读取
+    evidence_dir = Path((settings or Settings.load()).evidence_dir)
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+
+    _register_page_routes(app, auth_settings)
+    _register_static_routes(app)
     return app
 
 

@@ -1,7 +1,7 @@
 # camwatch 项目总览与部署指南
 
 > **文档定位**：本文是项目总览、功能现状与部署方式的**唯一现行口径**。
-> 适用代码基线：`2026-12-23`（`camwatch.__version__ = 0.2.0`，单一来源见 `camwatch/__init__.py`），全量测试 `422 collected / 421 passed / 1 skipped`（跳过项为需要真实 MQTT broker 的 `--live` 测试；CI 真装 `examples/camwatch-plugin-demo` 后运行），CI（`.github/workflows/ci.yml`）分三类 job：`lint`（ruff + mypy + 前端 `node --check`，覆盖 104 个文件，并校验 `requirements-*.lock` 与 `pyproject.toml` 一致）、`test` 矩阵（Ubuntu Python 3.11/3.12 + macOS 3.12 smoke，按 `--require-hashes` 锁文件安装）、`package`（构建 wheel 校验 PEP 639 许可元数据与 `project.urls`，干净环境安装后跑 `camwatch --check`）；覆盖率门禁 `--cov-fail-under=79` 仅在 Ubuntu + 3.12 主环境启用（当前基线 79.1%–79.9%，见 §13.3）。
+> 适用代码基线：`2026-12-24`（`camwatch.__version__ = 0.2.0`，单一来源见 `camwatch/__init__.py`），全量测试 `431 collected / 430 passed / 1 skipped`（跳过项为需要真实 MQTT broker 的 `--live` 测试；CI 真装 `examples/camwatch-plugin-demo` 后运行），CI（`.github/workflows/ci.yml`）分三类 job：`lint`（ruff + mypy + 前端 `node --check`，覆盖 104 个文件，并校验 `requirements-*.lock` 与 `pyproject.toml` 一致）、`test` 矩阵（Ubuntu Python 3.11/3.12 + macOS 3.12 smoke，按 `--require-hashes` 锁文件安装）、`package`（构建 wheel 校验 PEP 639 许可元数据与 `project.urls`，干净环境安装后跑 `camwatch --check`）；覆盖率门禁 `--cov-fail-under=79` 仅在 Ubuntu + 3.12 主环境启用（当前基线 80.6%，见 §13.3）。
 >
 > 与 `README.md`、`REAL_MODE_SETUP.md`、`USER_GUIDE.md` 中旧内容冲突时，以**本文 + 当前代码**为准；功能状态、安装与部署运维以本文为准，参数/配置/界面/API 以 `USER_GUIDE.md` 为准，本机脚本与现场操作以 `USAGE.md` 为准，第三方组件扩展以 [PLUGIN_DEVELOPMENT.md](PLUGIN_DEVELOPMENT.md) 为准；`docs/` 下其余文档保留为专题资料。
 > 本文所有"状态"均按代码实际实现标注；"预置默认"与"线上库当前值"分开描述，避免把现场调过的参数当成代码默认。
@@ -103,7 +103,8 @@ OpenCV 拉流取帧 → YOLO 关联物检测 → 确定性初筛（姿态 / 人�
 | 评估 | 漏报/负样本区间标记 | 已实现 | `miss_reports` 表；类型 `missed` / `no_event_interval`；接口增删查 |
 | 评估 | 汇总指标与导出 | 已实现 | `/api/evaluation/summary` 按摄像头/规则分层输出标注分布、召回率、误报率、延迟统计；`/api/evaluation/export` 支持 CSV/JSONL |
 | 扩展 | 第三方插件路由与前端面板 | 已实现 | `camwatch.routes` entry_points 挂载到 `/api/plugins/<name>`（统一鉴权、契约校验、失败隔离），`GET /api/plugins` 清单 + 前端导航动态挂载 `ui.js`；示例插件内置「示例面板」 |
-| 健康 | 组件真实可用性与 VLM 探测 | 已实现 | `/api/health` 区分声明启用与 `pose_ready/face_ready/detector_ready`、`vlm_reachable`、存储与录制统计；`components` 暴露 `contract_version`、`impls`（实际生效实现名，未装配为 `null`）、`contracts`（每类实际生效实现声明的契约版本，含 `"undeclared"`）、`available`、`capabilities`（如 `face_library`）与 `errors` |
+| 扩展 | 第三方事件订阅 | 已实现 | `camwatch.events` entry_points（`<event>.<name>`，如 `incident.demo`）在事件落库后经进程内事件总线 `EventBus` 派发；`camwatch_contract` 契约校验、`camwatch_priority` 排序（宿主通知策略 100）、失败隔离记入 `plugins.event_errors`、`/api/health` 暴露 `plugins.event_subscribers`；`--check` 预检 |
+| 健康 | 组件真实可用性与 VLM 探测 | 已实现 | `/api/health` 区分声明启用与 `pose_ready/face_ready/detector_ready`、`vlm_reachable`、存储与录制统计；`components` 暴露 `contract_version`、`impls`（实际生效实现名，未装配为 `null`）、`contracts`（每类实际生效实现声明的契约版本，含 `"undeclared"`）、`available`、`capabilities`（如 `face_library`）与 `errors`；`plugins` 暴露第三方路由与事件订阅者清单及失败原因 |
 | 健康 | 系统健康告警接口 | 已实现（接口） | `/api/health/alerts`：摄像头离线、画面卡死、VLM 不可达、磁盘水位（80% warning / 95% critical），需持续 `CAMWATCH_HEALTH_SUSTAIN_S` 秒；**只提供接口，无页面展示/无主动推送** |
 | 运维 | 时区、日志文件与轮转 | 已实现 | `CAMWATCH_TIMEZONE` 默认 `Asia/Shanghai`；单文件 10MB 轮转、最多 5 个备份、总量 50MB 上限 |
 | 安全 | 登录鉴权（方案 A） | 已实现 | 默认账号 `admin/admin` 首登强制改密；浏览器 Session Cookie（HttpOnly/SameSite=Lax）+ 写请求 `X-CSRF-Token`；保护全部 `/api`（白名单：`/api/health`、`/api/auth/login\|me\|logout`）与 `/docs`、`/redoc`、`/openapi.json` |
@@ -167,9 +168,11 @@ flowchart LR
     GATE --> WIN[加密采样 + 时序窗口]
     WIN --> VLM[VLM 全局队列 → OpenAI 兼容服务]
     VLM --> DB[(SQLite camwatch.db)]
+    DB --> BUS[事件总线 EventBus D2]
+    BUS --> NOTI[通知策略 → MQTT]
+    BUS --> PLUG[第三方事件订阅 camwatch.events]
     DB --> WEB[管理页面 / REST API]
     DB --> REC[事件片段 ffmpeg]
-    DB --> NOTI[通知策略 → MQTT]
     WEB --> EVAL[标注 / 漏报 / 评估导出]
 ```
 
@@ -180,12 +183,13 @@ flowchart LR
 | `camwatch/models.py` | 空间/摄像头/规则/事件/标注/漏报/通知策略/状态模型与字段校验 |
 | `camwatch/rule_specs.py` | 预置规则、默认 VLM 契约/prompt、规则字段 schema 单一来源 |
 | `camwatch/db.py` | 兼容入口：re-export `camwatch.storage` 的 `Database` 等（旧导入路径仍可用） |
-| `camwatch/storage/` | 分域存储协议（`protocols.py`）+ SQLite 实现（`sqlite/` 按域 mixin 组合 `Database`，schema v3，幂等迁移） |
+| `camwatch/storage/` | 分域存储协议（`protocols.py`）+ 后端装配与协议校验（`factory.py`：`build_storage` / `validate_storage`，注入点 D1）+ SQLite 实现（`sqlite/` 按域 mixin 组合 `Database`，schema v3，幂等迁移） |
 | `camwatch/streaming/` | `VideoStream`（TCP/低缓冲/重连/健康判定）、`SyntheticStream`（演示） |
+| `camwatch/events.py` | 进程内事件总线 `EventBus`（D2：优先级派发、异常隔离、sync/queue 双模式）与事件订阅扩展点 `camwatch.events`（契约 1.4，`discover_event_subscribers` / `probe_event_subscriber`） |
 | `camwatch/vision/` | 检测器、姿态、人脸、ROI、VLM 客户端、全局队列、跨帧身份跟踪 |
 | `camwatch/pipeline/` | `FrameRing`、`CameraWorker`（`worker_parts/` 按门控/调度/流/证据/VLM 拆分，VLM 降级与探测在 `_vlm_fallback.py`）、`Supervisor` |
 | `camwatch/recording/` | 事件录像子包：`manager.py`（录制/绑定/取消/保留清理/Range 回放）、`encoder.py`（ffmpeg 编码器）、`handle.py`（句柄与片段路径解析）；旧 `camwatch.recording` 导入路径不变 |
-| `camwatch/notify.py` | 通知编排层（`PolicyNotifier`）与 MQTT/Noop 发布 |
+| `camwatch/notify.py` | 通知编排层（`PolicyNotifier` 通知策略外挂层、`CompositeNotifier` 多通道 fan-out、`parse_notifier_impls`）与 MQTT/Noop 发布 |
 | `camwatch/notify_policy.py` | 通知策略契约与默认实现（`NotifyDecision` / `NotifyPolicy` / `DefaultNotifyPolicy`） |
 | `camwatch/health.py` | 健康条件持续评估 |
 | `camwatch/evaluation.py` | 评估累加器、汇总、CSV/JSONL 导出纯函数 |
@@ -195,7 +199,7 @@ flowchart LR
 | `camwatch/web/` | 单页管理界面（`index.html` + `static/modules/*.js` 原生 ES Module + `vendor/hls.min.js`） |
 | `deploy/` | Dockerfile、docker-compose、入口脚本、部署环境变量模板 |
 | `scripts/` | 一键启动/停止、推流、拉流探针、规则同步、人脸阈值标定等 |
-| `tests/` | pytest 用例（51 个测试文件，全部使用 stub/临时目录） |
+| `tests/` | pytest 用例（60 个测试文件，全部使用 stub/临时目录） |
 | `docs/` | 本文 + 专题文档（使用说明、部署、MediaMTX、P1、跟踪、容量、评估等） |
 
 ### 4.1 数据库表（schema v3）
@@ -328,6 +332,33 @@ face_gate.acme = "acme_camwatch:build_face_gate"
 ```
 
 公开契约的单一定义源为 `camwatch.contracts`（`camwatch.plugins` re-export，内部实现反向依赖），工厂参数注解使用只读视图 `SettingsView` / `CameraView`，`Notifier` / `NotifyPolicy` 的 `publish` / `bind` / `decide` / `describe` 方法签名使用 `IncidentView` / `NotificationPolicyView`，第三方无需导入内部模型；详见 [PLUGIN_DEVELOPMENT.md](PLUGIN_DEVELOPMENT.md)。然后在 `.env` 设置对应的 `CAMWATCH_<KIND>_IMPL=acme`。装配期先校验 `camwatch_contract` 版本协商，构造后再按 kind 校验必需契约成员（`registry.check_shape`；成员清单由 `contracts.contract_methods` 从 `contracts.CONTRACT_PROTOCOLS` 自动派生；`stream.health` 兼容方法或 `@property`）与**宽松签名**（按宿主调用形式试绑定，兼容 `*args`/`**kwargs`），形状或签名不兼容时调用可选 `close()` 后拒绝；异常均记录到 `component_errors`：关键组件（detector/vlm/notifier/face_gate/notify_policy）退回默认实现，默认实现亦不可用时关闭该组件而不阻断启动；可选初筛（pose/face）置 None 退回 P0 行为。`camwatch --check` 默认不构造实例只校验契约版本，`--check --deep` 额外构造组件校验形状与签名并释放资源。演示模式（`CAMWATCH_STUB=1`）固定使用 Stub 视觉组件与合成流（健康接口 `impls.stream=synthetic`），`*_impl` 仅对 `notifier` / `face_gate` / `notify_policy` / `tracker` / `clip_encoder` 生效。验收用例见 `tests/test_registry.py`、`tests/test_gate_policy.py`、`tests/test_review_fixes.py`、`tests/test_preflight_deep.py`。
+
+#### 事件订阅扩展点（camwatch.events，契约 1.4）
+
+事件落库后，宿主经进程内事件总线 `camwatch/events.py::EventBus` 派发 `incident` 事件：先执行宿主 `PolicyNotifier`（优先级 100，通知策略裁决并写回 `evidence.notify_decision`、放行时发布），再执行第三方订阅者（默认优先级 0；`camwatch_priority` 可调，`>100` 可先于通知策略）。第三方通过 entry_points 组 `camwatch.events` 注册，入口名 `<event>.<name>`，入口值指向可调用 handler：
+
+```toml
+[project.entry-points."camwatch.events"]
+incident.acme = "acme_camwatch.events:on_incident"
+```
+
+```python
+# acme_camwatch/events.py
+from camwatch.plugins import IncidentView
+
+camwatch_contract = "1.4"      # 可写在模块或 handler 上（handler 优先）
+camwatch_priority = 0          # 可选整数，默认 0（宿主 PolicyNotifier 为 100）
+
+def on_incident(incident: IncidentView) -> None: ...
+```
+
+装配期（`api/bootstrap.py::assemble_notify`）由 `events.discover_event_subscribers` 加载并校验：导入失败、入口非可调用、名称非法、契约不兼容的订阅被跳过并记入 `/api/health` 的 `plugins.event_errors`（键为 `<event>.<name>`）；已订阅的 `{event, name, label, priority, contract}` 在 `plugins.event_subscribers` 可见；`camwatch --check` 输出「事件订阅（camwatch.events）」段落（不实际订阅、不执行 handler）。处理器抛异常由总线逐个隔离，不影响落库、其它订阅者与通知；同步派发在落库链路上执行，处理器应尽快返回，重活自行转后台线程/队列。演示模式下同样加载。开发指南见 [PLUGIN_DEVELOPMENT.md §6](PLUGIN_DEVELOPMENT.md)；官方示例 `incident.demo` 与验收用例 `tests/test_event_subscribers.py`。
+
+#### 存储后端选择与注入（D1）
+
+- 生产路径：`api/bootstrap.py::build_state` 经 `storage.factory.build_storage(settings)` 按 `CAMWATCH_STORAGE_BACKEND` 选择后端（当前内置仅 `sqlite`；未知值在启动与 `camwatch --check` 显式报 `StorageConfigError`，不静默降级），构造后经 `validate_storage` 校验 `Storage` 协议（58 个公开方法的成员存在性与宽松签名绑定）。
+- 注入路径（测试/嵌入）：`build_state(settings, db=...)` / `create_app(settings, db=...)` 直接传入 `Storage` 实现，同样经 `validate_storage` 校验；所有权移交 `AppState` 并在 `shutdown()` 关闭。
+- `camwatch --check` 输出存储段落（`[可用] 存储后端 sqlite (schema v3)`，schema 版本不匹配报错并返回退出码 1）。验收见 `tests/test_storage_injection.py`。
 
 #### REST 路由扩展（自动发现）
 
@@ -569,6 +600,7 @@ ffprobe -v error -rtsp_transport tcp \
 | `CAMWATCH_COOLDOWN_PERSIST` | `0` | 启动时是否从 SQLite 恢复未到期冷却（写入始终进行） |
 | `CAMWATCH_MQTT_ENABLED` / `HOST` / `PORT` / `TOPIC_PREFIX` / `QOS` | `0` / `127.0.0.1` / `1883` / `camwatch/incident` / `1` | MQTT 发布（可选用户名/密码） |
 | `CAMWATCH_NOTIFY_DEDUP_S` / `CAMWATCH_NOTIFY_SUMMARY` | `0` / `0` | 全局默认通知策略（摄像头 `notify_policy` 优先） |
+| `CAMWATCH_NOTIFIER_IMPL` / `CAMWATCH_NOTIFIER_IMPLS` | 空（默认 `mqtt`） / 空 | 通知器单实现与多通道广播（D3，逗号分隔有序列表，如 `mqtt,acme`）；两者互斥，冲突/空项/重复项启动与 `--check` 显式报错；多通道先经通知策略裁决一次再 fan-out |
 | `CAMWATCH_HEALTH_SUSTAIN_S` / `DISK_WARN` / `DISK_CRITICAL` | `60` / `0.8` / `0.95` | 健康告警阈值 |
 | `CAMWATCH_ONVIF_NETWORK` / `PORTS` / `TIMEOUT` / `CONCURRENCY` / `MAX_HOSTS` | 本机网段 `/24` / `80` / `1.5` / `32` / `4096` | ONVIF 发现 |
 | `CAMWATCH_LOG_LEVEL` / `LOG_FILE` | `INFO` / `data/camwatch.log` | 日志级别与文件（留空关闭文件日志） |
@@ -647,6 +679,7 @@ WantedBy=multi-user.target
 - 宠物丢失跨摄像头状态机未实现；当前只有 `pet_appear` 出现检测。
 - 窗户/漏水仅为 schedule + VLM + 静帧门控，没有空间级 ROI、独立状态持久化服务、水浸传感器/MQTT 输入融合。
 - 无内置 7×24 连续录像；无邮件/推送/HA 原生通知（MQTT 可外接）；健康告警只有接口无页面/主动推送。
+- 扩展点为**安装期发现**（`entry_points`）+ 装配期校验，不是运行时热插拔：改 `CAMWATCH_*_IMPL`、安装/卸载插件或事件订阅者后需重启生效（规则/摄像头等业务配置可热更新）；事件总线为进程内同步派发（`EventBus` 支持 queue 模式但装配默认 sync）、不持久化不跨进程（跨进程仍用 MQTT 等组件）；每类组件仍单选实现（仅 `notifier` 支持多通道组合 `CAMWATCH_NOTIFIER_IMPLS`）；存储后端注入点已具备但内置仅 SQLite。
 - 无多角色/HTTPS/凭据加密/活体检测；登录鉴权为单管理员（admin），可配服务级 Bearer 令牌。
 - 真实摄像头与真实 VLM 场景的误报率/漏报率/端到端延迟尚未由仓库内测试证明；本地测试全部使用 stub 与合成流，`test_mqtt_notify.py` 的 live broker 用例默认跳过。
 
@@ -660,7 +693,7 @@ cd app
 bash scripts/check_js.sh   # 前端 ES module 语法校验（需要 node；vendor 跳过）
 .venv/bin/python -m pytest -q
 .venv/bin/python -m pytest -q --cov --cov-report=term-missing   # 覆盖率（CI 门禁 --cov-fail-under=79）
-# 当前基线（2026-12-23）：422 collected, 421 passed, 1 skipped（MQTT live 用例；示例插件已真装）
+# 当前基线（2026-12-24）：431 collected, 430 passed, 1 skipped（MQTT live 用例；示例插件已真装）
 ```
 
 真实模式链路验收顺序：流可达（测试流/ffprobe）→ 采样帧增长 → YOLO 命中增长 → 触发加密采样 → VLM 调用与事件落库 → 证据图/片段/标注/通知符合配置 → 健康接口无持续告警。准确率建议用「评估与漏报」页记录人工确认与漏报区间后按分层指标实测，不达标不建议作为唯一安全报警器。
@@ -668,10 +701,11 @@ bash scripts/check_js.sh   # 前端 ES module 语法校验（需要 node；vendo
 ### 13.3 覆盖率基线与门禁
 
 - 配置：`pyproject.toml` 的 `[tool.coverage.run]`（`source=["camwatch"]`、`branch=true`，`omit` 排除 `camwatch/web/*` 与 `__main__.py`）；本地默认 `pytest` 不加载覆盖率，只有显式 `--cov` 或 CI 才统计。
-- 测量方式（2026-12-23 裸基线）：`cd app && .venv/bin/python -m pytest -q --cov --cov-report=term-missing`，结果 **总覆盖率 79.1%–79.9%**（约 8962 语句；多次全量运行间有约 0.8 个百分点的分支覆盖抖动，源于后台线程路径的时序差异，明细见 `term-missing`）。
+- 测量方式（2026-12-24 基线）：`cd app && .venv/bin/python -m pytest -q --cov --cov-report=term-missing`，结果 **总覆盖率 80.6%**（9531 语句；多次全量运行间存在约 0.5–0.8 个百分点的分支覆盖抖动，源于后台线程路径的时序差异，明细见 `term-missing`）。
 - CI 门禁：仅在 Ubuntu + 3.12 主环境（`test` 矩阵中的一个组合）运行 `--cov --cov-report=term-missing --cov-fail-under=79`（阈值比基线低 1 个百分点作缓冲，只拦回退，不强制新代码追高）；3.11 与 macOS 任务只跑功能用例。依赖 `pytest-cov==7.1.0` / `coverage==7.18.0` 已锁定在 `requirements-dev.lock` 与 `pyproject.toml` dev extras，不进入运行时依赖。
-- 低覆盖模块清单（2026-12-23 快照，< 70%；仅供后续补测排序，本轮不补测业务逻辑）：`recording/encoder.py` 18.6%、`vision/face/skimage_compat.py` 26.9%、`cli.py` 33.8%、`vision/detector.py` 36.5%、`api/routes/rules.py` 48.6%、`vision/pose.py` 52.9%、`discovery.py` 55.7%、`vision/face/recognizer.py` 55.7%、`notify.py` 58.2%、`api/routes/cameras.py` 58.6%、`api/routes/system.py` 64.9%、`vision/roi.py` 65.2%、`api/routes/spaces.py` 69.6%。共性原因是真实模式重依赖分支（YOLO/InsightFace/FFmpeg 编码器、ONVIF 探测）与 CLI 启动参数路径未被 stub 测试覆盖。
-- 一致性由 `tests/test_coverage_gate.py` 守护（配置 / 依赖锁定 / CI 阈值 / 文档基线）。
+- 低覆盖模块清单（2026-12-24 快照，< 70%；仅供后续补测排序，本轮不补测业务逻辑）：`recording/encoder.py` 18.6%、`vision/face/skimage_compat.py` 26.9%、`vision/detector.py` 36.5%、`api/routes/rules.py` 48.6%、`cli.py` 52.2%、`vision/pose.py` 52.9%、`discovery.py` 55.7%、`vision/face/recognizer.py` 57.6%、`api/routes/cameras.py` 58.6%、`api/routes/system.py` 64.9%、`vision/roi.py` 65.2%、`notify.py` 66.1%、`api/routes/spaces.py` 69.6%。共性原因是真实模式重依赖分支（YOLO/InsightFace/FFmpeg 编码器、ONVIF 探测）与 CLI 启动参数路径未被 stub 测试覆盖。
+- 函数长度守卫：`tests/test_function_length_guard.py` 用 AST 检查 `camwatch/` 生产代码全部函数/方法 ≤120 行（无白名单）；D4.3 已以行为保持重构拆分 `recognize` / `ThreeBandPolicy.decide` / `_step_rule` / `VlmClient.analyze` / `_finish_vlm` / `CameraWorker.__init__` / `build_state` / `create_app` 与 `RecordingManager._run`（拆后最大 117 行）。
+- 一致性由 `tests/test_coverage_gate.py` 与 `tests/test_function_length_guard.py` 守护（配置 / 依赖锁定 / CI 阈值 / 文档基线 / 函数长度）。
 
 ### 13.4 部署完成检查清单
 

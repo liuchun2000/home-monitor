@@ -13,7 +13,7 @@
     from camwatch.plugins import Detector, Detection, SettingsView
     def build_detector(settings: SettingsView) -> Detector:
         return MyDetector(...)
-    build_detector.camwatch_contract = "1.3"   # 也可声明在组件类上
+    build_detector.camwatch_contract = "1.4"   # 也可声明在组件类上
 
 工厂签名为 ``(settings, ...) -> component``；参数类型注解使用 ``SettingsView`` /
 ``CameraView`` 等只读视图协议（宿主实际传入的内部对象结构化满足这些视图），

@@ -75,13 +75,14 @@ class PlainDetector:
 
 def test_check_contract_matrix() -> None:
     host = registry.CONTRACT_VERSION
-    assert host == PLUGIN_CONTRACT_VERSION == "1.3"
+    assert host == PLUGIN_CONTRACT_VERSION == "1.4"
     assert registry.check_contract("1.0")[0] is True
     assert registry.check_contract("1.1")[0] is True
     assert registry.check_contract("1.1.2")[0] is True
     assert registry.check_contract("1.2")[0] is True
     assert registry.check_contract("1.3")[0] is True
-    ok, reason = registry.check_contract("1.4")
+    assert registry.check_contract("1.4")[0] is True
+    ok, reason = registry.check_contract("1.5")
     assert ok is False and "升级 camwatch" in reason
     for declared in ("2.0", "0.9", "9.0"):
         ok, reason = registry.check_contract(declared)
@@ -125,7 +126,7 @@ def test_preflight_does_not_construct(use_factory: Any) -> None:
     assert "主版本不兼容" in info["reason"]
 
     ok_info = registry.preflight("detector", "yolo")
-    assert ok_info["compatible"] is True and ok_info["contract"] == "1.3"
+    assert ok_info["compatible"] is True and ok_info["contract"] == "1.4"
     assert calls == []
 
 
@@ -156,7 +157,7 @@ def test_compatible_declared_factory_assembles(use_factory: Any) -> None:
         assert type(state.detector).__name__ == "AcmeDetector"
         assert state.component_contracts["detector"] == "1.0"
         assert state.component_status()["contracts"]["detector"] == "1.0"
-        assert state.component_status()["contract_version"] == "1.3"
+        assert state.component_status()["contract_version"] == "1.4"
         comp = TestClient(create_app(s)).get("/api/health").json()["components"]
         assert comp["impls"]["detector"] == "__contract_10__"
         assert comp["contracts"]["detector"] == "1.0"
@@ -185,7 +186,7 @@ def test_incompatible_factory_rejected_before_construct(use_factory: Any) -> Non
         assert "主版本不兼容" in state.component_errors["detector"]
         assert isinstance(state.detector, YoloDetector), "关键组件退回内置默认"
         assert state.component_status()["impls"]["detector"] == "yolo"
-        assert state.component_contracts["detector"] == "1.3"
+        assert state.component_contracts["detector"] == "1.4"
     finally:
         state.shutdown()
         shutil.rmtree(tmp, ignore_errors=True)
@@ -234,7 +235,7 @@ def test_class_declared_contract_and_close_on_reject(use_factory: Any) -> None:
         assert "detector" in state_bad.component_errors
         assert "主版本不兼容" in state_bad.component_errors["detector"]
         assert isinstance(state_bad.detector, YoloDetector)
-        assert state_bad.component_contracts["detector"] == "1.3"
+        assert state_bad.component_contracts["detector"] == "1.4"
     finally:
         state_bad.shutdown()
         shutil.rmtree(tmp, ignore_errors=True)
@@ -296,7 +297,7 @@ def test_cli_check_reports_incompatible_contract(use_factory: Any) -> None:
         assert f"插件契约: {registry.CONTRACT_VERSION}" in text
         assert "[不兼容] detector=__cli_bad__ (契约 2.0)" in text
         assert "主版本不兼容" in text
-        assert "[可用] face_gate=three_band (契约 1.3)" in text
+        assert "[可用] face_gate=three_band (契约 1.4)" in text
 
         # 兼容场景全部通过；stub 模式跳过视觉四类
         s_ok = _settings(tmp, detector_impl="yolo")

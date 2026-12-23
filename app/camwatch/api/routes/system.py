@@ -78,8 +78,12 @@ def _health_payload(st: AppState) -> dict[str, Any]:
             "capabilities": comp["capabilities"],
             "errors": comp["errors"],
         },
-        # P1-3 插件可观测性：已挂载的插件路由清单与加载失败原因
-        "plugins": plugin_snapshot(),
+        # 插件可观测性：已挂载的插件路由 + 第三方事件订阅者（camwatch.events）及各自失败原因
+        "plugins": {
+            **plugin_snapshot(),
+            "event_subscribers": list(st.event_subscribers),
+            "event_errors": dict(st.event_subscriber_errors),
+        },
         # G 组：前端实时预览配置（auto/hls/snapshot + HLS 基地址）
         "preview": {
             "mode": mode,

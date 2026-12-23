@@ -70,7 +70,7 @@ class AppState:
     component_errors: dict[str, str] = field(default_factory=dict)
     # 真实生效实现名（各类齐全；None=未装配/已关闭），由 build_state 装配时写入
     effective_impls: dict[str, str | None] = field(default_factory=dict)
-    # 实际生效实现声明的契约版本（"1.3" / "undeclared" / None=未装配），供 /api/health 暴露
+    # 实际生效实现声明的契约版本（"1.4" / "undeclared" / None=未装配），供 /api/health 暴露
     component_contracts: dict[str, str | None] = field(default_factory=dict)
     # D3：每类组件实际生效的实现名列表（notifier 可多通道，其余单实现）
     component_members: dict[str, list[str]] = field(default_factory=dict)
@@ -80,6 +80,9 @@ class AppState:
     health_monitor: HealthMonitor | None = None
     # D2：进程内事件总线（事件落库后经 on_incident 派发，默认同步模式）
     event_bus: EventBus | None = None
+    # 1.4：已订阅的第三方事件处理器元信息与加载/契约错误（camwatch.events entry_points）
+    event_subscribers: list[dict[str, Any]] = field(default_factory=list)
+    event_subscriber_errors: dict[str, str] = field(default_factory=dict)
 
     def component_status(self) -> dict[str, Any]:
         """真实可用性 + 插件可观测性：impls 反映实际生效实现，失败原因写进 errors。"""

@@ -86,6 +86,20 @@ class CameraWorker(StreamMixin, ScheduleMixin, GateMixin, VlmMixin, EvidenceMixi
         self.on_incident = on_incident
         # D1：事件触发录像管理器（None=不录制，兼容旧测试与手写 worker）
         self.recorder = recorder
+        self._init_buffers(rules, settings)
+        self._init_transport(camera, settings, stream_factory)
+        self._init_identity(settings)
+        # 阶段1：跟踪检测器必须每路独立——ByteTrack 的 persist 状态在模型实例内，
+        # 全局共享会导致 camera 间 track_id 串号。
+        self._track_detector: Any = None
+        if self.track_enabled:
+            self._init_tracker_impl(camera, settings)
+        if self.track_enabled and self._track_detector is None:
+            self._init_tracker_fallback(camera, detector, track_factory)
+        self._init_status(camera, rules)
+
+    def _init_buffers(self, rules: list[EventRule], settings: Settings) -> None:
+        """初始化规则运行时、帧缓冲与预取配置。"""
         self.runtimes: dict[str, RuleRuntime] = {r.id: RuleRuntime(r) for r in rules}
         # C1：仅当存在 motion 模式规则且全局开关开启时才算帧差，零多余开销。
         motion_rules = [r for r in rules if r.trigger_mode == TriggerMode.MOTION]
@@ -99,6 +113,14 @@ class CameraWorker(StreamMixin, ScheduleMixin, GateMixin, VlmMixin, EvidenceMixi
         self.prefetch_fps = max(1.0, float(settings.prefetch_fps))
         self.prefetch_width = max(80, int(settings.prefetch_width))
         self.thumb_ring = FrameRing(settings.ring_max_frames)
+
+    def _init_transport(
+        self,
+        camera: Camera,
+        settings: Settings,
+        stream_factory: Callable[[], Any] | None,
+    ) -> None:
+        """初始化单路流、线程池与共享帧源（预取/运动检测挂在其上）。"""
         # 单 RTSP 连接：唯一取帧线程拥有 VideoCapture，主循环与预取共享它发布的帧。
         self._stream = (stream_factory() if stream_factory else self._default_stream())
         self._tune_stream(self._stream)
@@ -111,6 +133,7 @@ class CameraWorker(StreamMixin, ScheduleMixin, GateMixin, VlmMixin, EvidenceMixi
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         from ..streaming.shared import SharedFrameSource
+        motion_rules = self.motion_rules
         self._frame_source = SharedFrameSource(
             self._stream,
             thumb_ring=self.thumb_ring if self.prefetch_enabled else None,
@@ -125,6 +148,9 @@ class CameraWorker(StreamMixin, ScheduleMixin, GateMixin, VlmMixin, EvidenceMixi
             motion_threshold=max((r.motion_threshold for r in motion_rules), default=0.02),
             motion_hold_s=max((r.motion_hold_s for r in motion_rules), default=8.0),
         )
+
+    def _init_identity(self, settings: Settings) -> None:
+        """初始化每摄像头独立的身份跟踪器与跟踪开关。"""
         # 阶段1：每摄像头一个身份跟踪器（跨本摄像头规则共享，按 track_id 隔离，绝不跨摄像头）。
         # track_enabled=0 时构造出来但不会被门控调用，零开销、行为完全等同旧版。
         self.identity = IdentityTracker(
@@ -135,59 +161,65 @@ class CameraWorker(StreamMixin, ScheduleMixin, GateMixin, VlmMixin, EvidenceMixi
             grace_s=float(settings.track_grace_s),
         )
         self.track_enabled = resolve_track_enabled(self.camera, settings)
-        # 阶段1：跟踪检测器必须每路独立——ByteTrack 的 persist 状态在模型实例内，
-        # 全局共享会导致 camera 间 track_id 串号。
+
+    def _init_tracker_impl(self, camera: Camera, settings: Settings) -> None:
+        """优先按 CAMWATCH_TRACKER_IMPL 构建显式跟踪器组件。"""
         # 注入的 detector 若自带 track()（如 StubDetector）则复用；否则仅使用显式注入的
         # track_factory 构造独立实例。绝不在此硬编码回退到 YoloDetector：否则第三方
         # detector 在开启跟踪时会被静默旁路，破坏组件可替换性。
-        self._track_detector: Any = None
-        if self.track_enabled:
-            # 1.2：显式 CAMWATCH_TRACKER_IMPL 优先（工厂 (settings, camera) -> 跟踪器）
-            tracker_impl = (getattr(settings, "tracker_impl", "") or "").strip().lower()
-            if tracker_impl:
-                from .. import registry
+        # 1.2：显式 CAMWATCH_TRACKER_IMPL 优先（工厂 (settings, camera) -> 跟踪器）
+        tracker_impl = (getattr(settings, "tracker_impl", "") or "").strip().lower()
+        if tracker_impl:
+            from .. import registry
 
-                try:
-                    candidate, _ = registry.build_component(
-                        "tracker", tracker_impl, settings, camera, default="yolo"
-                    )
-                    if hasattr(candidate, "track"):
-                        self._track_detector = candidate
-                    else:
-                        logger.warning(
-                            "摄像头 %s 的 tracker 实现 %r 返回对象不支持 track()，已忽略",
-                            camera.name, tracker_impl,
-                        )
-                except Exception as exc:  # noqa: BLE001 - 退回下面既有跟踪选择逻辑
-                    logger.warning(
-                        "摄像头 %s 的 tracker 实现 %r 不可用，退回默认跟踪逻辑: %s",
-                        camera.name, tracker_impl, exc,
-                    )
-        if self.track_enabled and self._track_detector is None:
-            if detector is not None and hasattr(detector, "track"):
-                self._track_detector = detector
-            elif track_factory is not None:
-                try:
-                    candidate = track_factory()
-                    if hasattr(candidate, "track"):
-                        self._track_detector = candidate
-                    else:
-                        self.track_enabled = False
-                        logger.warning(
-                            "摄像头 %s 的 track_factory 返回对象不支持 track()，已关闭跟踪",
-                            camera.name,
-                        )
-                except Exception as exc:  # noqa: BLE001 - 建跟踪实例失败则退回普通 detect()
-                    logger.warning("摄像头 %s 跟踪检测器创建失败，退回 detect(): %s",
-                                   camera.name, exc)
-                    self._track_detector = None
-            else:
-                self.track_enabled = False
-                logger.warning(
-                    "摄像头 %s 启用了跟踪，但 detector(%s) 不支持 track() 且未注入 track_factory，"
-                    "已关闭跟踪（不会静默回退到 YoloDetector）",
-                    camera.name, type(detector).__name__ if detector is not None else "None",
+            try:
+                candidate, _ = registry.build_component(
+                    "tracker", tracker_impl, settings, camera, default="yolo"
                 )
+                if hasattr(candidate, "track"):
+                    self._track_detector = candidate
+                else:
+                    logger.warning(
+                        "摄像头 %s 的 tracker 实现 %r 返回对象不支持 track()，已忽略",
+                        camera.name, tracker_impl,
+                    )
+            except Exception as exc:  # noqa: BLE001 - 退回下面既有跟踪选择逻辑
+                logger.warning(
+                    "摄像头 %s 的 tracker 实现 %r 不可用，退回默认跟踪逻辑: %s",
+                    camera.name, tracker_impl, exc,
+                )
+
+    def _init_tracker_fallback(
+        self, camera: Camera, detector: Detector | None, track_factory: Callable[[], Any] | None
+    ) -> None:
+        """未解析到显式 tracker 时，按 detector.track() / track_factory 选择，均不可用则关闭跟踪。"""
+        if detector is not None and hasattr(detector, "track"):
+            self._track_detector = detector
+        elif track_factory is not None:
+            try:
+                candidate = track_factory()
+                if hasattr(candidate, "track"):
+                    self._track_detector = candidate
+                else:
+                    self.track_enabled = False
+                    logger.warning(
+                        "摄像头 %s 的 track_factory 返回对象不支持 track()，已关闭跟踪",
+                        camera.name,
+                    )
+            except Exception as exc:  # noqa: BLE001 - 建跟踪实例失败则退回普通 detect()
+                logger.warning("摄像头 %s 跟踪检测器创建失败，退回 detect(): %s",
+                               camera.name, exc)
+                self._track_detector = None
+        else:
+            self.track_enabled = False
+            logger.warning(
+                "摄像头 %s 启用了跟踪，但 detector(%s) 不支持 track() 且未注入 track_factory，"
+                "已关闭跟踪（不会静默回退到 YoloDetector）",
+                camera.name, type(detector).__name__ if detector is not None else "None",
+            )
+
+    def _init_status(self, camera: Camera, rules: list[EventRule]) -> None:
+        """初始化状态锁与初始 CameraStatus（含 per-rule 占位条目）。"""
         self._status_lock = threading.Lock()
         # 冷却字段同时被主循环与 API（手动重置）访问，用可重入锁保证组合操作原子性。
         self._cooldown_lock = threading.RLock()
@@ -215,7 +247,6 @@ class CameraWorker(StreamMixin, ScheduleMixin, GateMixin, VlmMixin, EvidenceMixi
                 for r in rules
             ],
         )
-
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():

@@ -124,6 +124,133 @@ class VlmClient:
             raise RuntimeError("帧编码失败")
         return base64.b64encode(buf.tobytes()).decode("ascii")
 
+    def _build_payload(
+        self,
+        *,
+        prompt: str,
+        schema: dict[str, Any],
+        used: list[Any],
+        refs: list[Any],
+        verdict_key: str,
+        verdict_value: Any,
+        confidence_key: str,
+        temperature: float,
+    ) -> dict[str, Any]:
+        """拼装 OpenAI 兼容 chat/completions 请求体（参考照 + 监控帧 + 格式指令）。"""
+        header = (
+            f"{prompt}\n\n"
+            "只输出一个 JSON 对象，不要任何解释文字。字段名用英文，"
+            f"必须包含 {verdict_key} 和 {confidence_key}。\n"
+            "每个字段直接给出【值本身】（true/false、数字或文字字符串），"
+            "不要写成 {\"type\":..., \"value\":...} 这种带类型包装的结构，"
+            "也不要回显字段的定义/说明。\n"
+            f"输出示例（仅示意结构，值按你的判断填写）：{_flat_example(schema, verdict_key, verdict_value, confidence_key)}"
+        )
+        if refs:
+            header += f"\n\n以下为家人库参考照片（共 {len(refs)} 张，用于与监控帧中的人脸比对）："
+        content: list[dict[str, Any]] = [{"type": "text", "text": header}]
+        for idx, ref in enumerate(refs, 1):
+            content.append({"type": "text", "text": f"[家人参考照 {idx}/{len(refs)}]"})
+            content.append(
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/jpeg;base64,{self._encode(ref)}"},
+                }
+            )
+        content.append(
+            {"type": "text", "text": f"以下为按时间顺序排列的连续帧（共 {len(used)} 帧）："}
+        )
+        for idx, frame in enumerate(used, 1):
+            content.append({"type": "text", "text": f"[帧 {idx}/{len(used)}]"})
+            content.append(
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/jpeg;base64,{self._encode(frame)}"},
+                }
+            )
+
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": [{"role": "user", "content": content}],
+            "temperature": temperature,
+        }
+        # 默认不发送 response_format：TokenHub 等网关回 400006 不支持该参数；
+        # 解析侧已有宽松 JSON + 字段别名 + Schema 校验兜底，不依赖强制 JSON 模式。
+        if self.response_format:
+            payload["response_format"] = {"type": "json_object"}
+        return payload
+
+    def _parse_response(
+        self,
+        resp: Any,
+        *,
+        schema: dict[str, Any],
+        verdict_key: str,
+        verdict_value: Any,
+        confidence_key: str,
+        confidence_threshold: float,
+        started: float,
+        used: list[Any],
+        dropped: int,
+    ) -> VlmVerdict:
+        """解析模型响应、校验契约并生成 VlmVerdict（异常交由 analyze 统一分类）。"""
+        data = resp.json()
+        text = data["choices"][0]["message"]["content"]
+        raw = _extract_json(text, verdict_key)
+        verdict_obj = _find_verdict_object(raw, verdict_key)
+        # 模型把 Schema 当模板回填时，叶子值会是 {"type":..., "value":...}；
+        # 统一解成裸值再校验/判定/记日志。raw 仍保留原文供审计。
+        verdict_obj = _unwrap_verdict_obj(verdict_obj)
+
+        try:
+            raw_json = json.dumps(raw, ensure_ascii=False)
+        except (TypeError, ValueError):  # pragma: no cover - raw 已是 dict
+            raw_json = repr(raw)
+
+        # P2：契约不匹配 ≠ 模型判未命中。前者是 Schema/提示词配置问题，
+        # 必须显性报错而不是静默走"未命中"，否则永远查不出为什么不告警。
+        problems = validate_response_contract(
+            verdict_obj, schema, verdict_key=verdict_key, confidence_key=confidence_key
+        )
+        if problems:
+            detail = "；".join(problems)
+            logger.warning("VLM 返回契约不匹配: %s；raw=%s", detail, raw_json)
+            return VlmVerdict(
+                False, 0.0, "", raw, elapsed_s=time.monotonic() - started,
+                error=f"VLM 返回契约不匹配: {detail}",
+                retryable=False, error_class="contract_mismatch", contract_ok=False,
+                frames_used=len(used), frames_dropped=dropped,
+                inference_s=time.monotonic() - started,
+            )
+
+        is_event, conf, reason, description = interpret_verdict(
+            verdict_obj,
+            verdict_key=verdict_key, verdict_value=verdict_value,
+            confidence_key=confidence_key, confidence_threshold=confidence_threshold,
+        )
+        # 无论命中与否都打印模型原始判定：之前只有 HTTP 200 OK 没有结果正文，
+        # 排查"放行 VLM 后为什么没告警"时看不到模型到底判了什么。这里把完整 JSON
+        # （含 description / reason）打出来，便于审计多帧综合结论与身份线索。
+        elapsed = time.monotonic() - started
+        logger.info(
+            "VLM 判定结果: %s=%s（期望 %s），%s=%.2f（阈值 %.2f）→ %s；"
+            "reason=%s；description=%s；raw=%s",
+            verdict_key, verdict_obj.get(verdict_key), verdict_value,
+            confidence_key, conf, confidence_threshold,
+            "命中" if is_event else "未命中",
+            reason or "(空)", description or "(空)", raw_json,
+        )
+        return VlmVerdict(
+            is_event=is_event,
+            confidence=conf,
+            reason=reason,
+            raw=raw,
+            elapsed_s=elapsed,
+            frames_used=len(used),
+            frames_dropped=dropped,
+            inference_s=elapsed,
+        )
+
     def analyze(
         self,
         frames: list[Any],
@@ -157,47 +284,11 @@ class VlmClient:
         status_code: int | None = None
         try:
             for attempt in range(self.context_overflow_retries + 1):
-                header = (
-                    f"{prompt}\n\n"
-                    "只输出一个 JSON 对象，不要任何解释文字。字段名用英文，"
-                    f"必须包含 {verdict_key} 和 {confidence_key}。\n"
-                    "每个字段直接给出【值本身】（true/false、数字或文字字符串），"
-                    "不要写成 {\"type\":..., \"value\":...} 这种带类型包装的结构，"
-                    "也不要回显字段的定义/说明。\n"
-                    f"输出示例（仅示意结构，值按你的判断填写）：{_flat_example(schema, verdict_key, verdict_value, confidence_key)}"
+                payload = self._build_payload(
+                    prompt=prompt, schema=schema, used=used, refs=refs,
+                    verdict_key=verdict_key, verdict_value=verdict_value,
+                    confidence_key=confidence_key, temperature=temperature,
                 )
-                if refs:
-                    header += f"\n\n以下为家人库参考照片（共 {len(refs)} 张，用于与监控帧中的人脸比对）："
-                content: list[dict[str, Any]] = [{"type": "text", "text": header}]
-                for idx, ref in enumerate(refs, 1):
-                    content.append({"type": "text", "text": f"[家人参考照 {idx}/{len(refs)}]"})
-                    content.append(
-                        {
-                            "type": "image_url",
-                            "image_url": {"url": f"data:image/jpeg;base64,{self._encode(ref)}"},
-                        }
-                    )
-                content.append(
-                    {"type": "text", "text": f"以下为按时间顺序排列的连续帧（共 {len(used)} 帧）："}
-                )
-                for idx, frame in enumerate(used, 1):
-                    content.append({"type": "text", "text": f"[帧 {idx}/{len(used)}]"})
-                    content.append(
-                        {
-                            "type": "image_url",
-                            "image_url": {"url": f"data:image/jpeg;base64,{self._encode(frame)}"},
-                        }
-                    )
-
-                payload = {
-                    "model": self.model,
-                    "messages": [{"role": "user", "content": content}],
-                    "temperature": temperature,
-                }
-                # 默认不发送 response_format：TokenHub 等网关回 400006 不支持该参数；
-                # 解析侧已有宽松 JSON + 字段别名 + Schema 校验兜底，不依赖强制 JSON 模式。
-                if self.response_format:
-                    payload["response_format"] = {"type": "json_object"}
                 resp = self._http().post("/chat/completions", json=payload)
                 status_code = resp.status_code
                 if resp.status_code < 400:
@@ -223,61 +314,11 @@ class VlmClient:
                 # 把服务端错误正文带出来（如 "exceeds the available context size"），
                 # 否则 raise_for_status 只剩 "400 Bad Request"，无法定位原因。
                 raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:300]}")
-            data = resp.json()
-            text = data["choices"][0]["message"]["content"]
-            raw = _extract_json(text, verdict_key)
-            verdict_obj = _find_verdict_object(raw, verdict_key)
-            # 模型把 Schema 当模板回填时，叶子值会是 {"type":..., "value":...}；
-            # 统一解成裸值再校验/判定/记日志。raw 仍保留原文供审计。
-            verdict_obj = _unwrap_verdict_obj(verdict_obj)
-
-            try:
-                raw_json = json.dumps(raw, ensure_ascii=False)
-            except (TypeError, ValueError):  # pragma: no cover - raw 已是 dict
-                raw_json = repr(raw)
-
-            # P2：契约不匹配 ≠ 模型判未命中。前者是 Schema/提示词配置问题，
-            # 必须显性报错而不是静默走"未命中"，否则永远查不出为什么不告警。
-            problems = validate_response_contract(
-                verdict_obj, schema, verdict_key=verdict_key, confidence_key=confidence_key
-            )
-            if problems:
-                detail = "；".join(problems)
-                logger.warning("VLM 返回契约不匹配: %s；raw=%s", detail, raw_json)
-                return VlmVerdict(
-                    False, 0.0, "", raw, elapsed_s=time.monotonic() - started,
-                    error=f"VLM 返回契约不匹配: {detail}",
-                    retryable=False, error_class="contract_mismatch", contract_ok=False,
-                    frames_used=len(used), frames_dropped=dropped,
-                    inference_s=time.monotonic() - started,
-                )
-
-            is_event, conf, reason, description = interpret_verdict(
-                verdict_obj,
-                verdict_key=verdict_key, verdict_value=verdict_value,
+            return self._parse_response(
+                resp,
+                schema=schema, verdict_key=verdict_key, verdict_value=verdict_value,
                 confidence_key=confidence_key, confidence_threshold=confidence_threshold,
-            )
-            # 无论命中与否都打印模型原始判定：之前只有 HTTP 200 OK 没有结果正文，
-            # 排查"放行 VLM 后为什么没告警"时看不到模型到底判了什么。这里把完整 JSON
-            # （含 description / reason）打出来，便于审计多帧综合结论与身份线索。
-            elapsed = time.monotonic() - started
-            logger.info(
-                "VLM 判定结果: %s=%s（期望 %s），%s=%.2f（阈值 %.2f）→ %s；"
-                "reason=%s；description=%s；raw=%s",
-                verdict_key, verdict_obj.get(verdict_key), verdict_value,
-                confidence_key, conf, confidence_threshold,
-                "命中" if is_event else "未命中",
-                reason or "(空)", description or "(空)", raw_json,
-            )
-            return VlmVerdict(
-                is_event=is_event,
-                confidence=conf,
-                reason=reason,
-                raw=raw,
-                elapsed_s=elapsed,
-                frames_used=len(used),
-                frames_dropped=dropped,
-                inference_s=elapsed,
+                started=started, used=used, dropped=dropped,
             )
         except Exception as exc:  # noqa: BLE001
             retryable, error_class = classify_vlm_error(str(exc), status_code)

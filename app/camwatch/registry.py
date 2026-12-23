@@ -48,8 +48,9 @@ logger = logging.getLogger(__name__)
 
 # 公开契约版本单一定义源（camwatch.plugins 从此 re-export，避免循环导入）
 # 1.0 初始契约；1.1 拆 FaceLibrary 能力；1.2 结构组件 stream/tracker/clip_encoder；
-# 1.3 通知策略 notify_policy（决定事件是否发布，与 notifier 发布通道正交）。
-CONTRACT_VERSION = "1.3"
+# 1.3 通知策略 notify_policy（决定事件是否发布，与 notifier 发布通道正交）；
+# 1.4 事件订阅扩展点 camwatch.events（事件落库后回调第三方 handler）。
+CONTRACT_VERSION = "1.4"
 
 ENTRY_POINT_GROUP = "camwatch.components"
 Factory = Callable[..., Any]  # (settings, ...) -> 组件实例；参数随 kind 而定

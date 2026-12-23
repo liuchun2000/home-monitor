@@ -195,7 +195,7 @@ def test_recognize_only_plugin_routes_return_501(
         # 组件能力在 /api/health 可见
         comp = client.get("/api/health").json()["components"]
         assert comp["capabilities"]["face_library"] is False
-        assert comp["contract_version"] == "1.3"
+        assert comp["contract_version"] == "1.4"
 
         # 删照片只删文件 + 目录统计，不要求 FaceLibrary
         photo = tmp / "faces" / "爸爸" / "1.jpg"

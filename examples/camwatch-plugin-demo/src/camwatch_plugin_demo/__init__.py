@@ -1,6 +1,7 @@
 """camwatch 官方示例插件包。
 
-演示三个 entry_points 扩展点（detector / notifier / face_gate）与契约版本声明。
+演示四类 entry_points 扩展点（detector / notifier / face_gate 组件、camwatch.routes
+路由面板、camwatch.events 事件订阅）与契约版本声明。
 所有工厂签名为 ``(settings) -> component``，并在工厂函数上声明
 ``camwatch_contract = "1.1"``；组件类上同样标注，便于第三方按需选择声明位置。
 """
@@ -10,6 +11,7 @@ from __future__ import annotations
 from typing import Any
 
 from .detector import FrameDeltaDetector
+from .events import on_incident
 from .face_gate import PassThroughGate
 from .notifier import JsonlNotifier
 
@@ -23,6 +25,7 @@ __all__ = [
     "build_detector",
     "build_face_gate",
     "build_notifier",
+    "on_incident",
 ]
 
 

@@ -3,12 +3,60 @@
 from __future__ import annotations
 
 import threading
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from .gallery import _IMG_EXT, _top_reference_photos, valid_face_name
 from .models import FaceAssessment, logger
 from .skimage_compat import _patch_skimage_similarity_estimate
+
+_UsableFace = tuple[
+    Any,
+    tuple[float, float, float, float],
+    list[tuple[tuple[int, int], float]],
+    dict[str, Any],
+]
+
+
+def _face_side(face: Any) -> float:
+    x1, y1, x2, y2 = (float(v) for v in face.bbox)
+    return min(x2 - x1, y2 - y1)
+
+
+def _face_score(face: Any) -> float:
+    return float(getattr(face, "det_score", 1.0))
+
+
+def _face_quality(face: Any, boosted: bool) -> dict[str, Any]:
+    return {"face_px": _face_side(face), "det_score": _face_score(face), "boosted": boosted}
+
+
+def _map_bbox(
+    bbox: tuple[float, float, float, float],
+    transforms: list[tuple[tuple[int, int], float]],
+) -> tuple[float, float, float, float]:
+    from ..roi import map_box_scaled
+
+    mapped = bbox
+    for off, sc in transforms:
+        mapped = map_box_scaled(mapped, off, sc)
+    return mapped
+
+
+@dataclass
+class _MatchResult:
+    """逐张脸比对结果（recognize 的中间聚合，字段语义与原局部变量一致）。"""
+
+    per_face: list[dict[str, Any]] = field(default_factory=list)
+    embeddings: list[Any] = field(default_factory=list)
+    best_name: str = ""
+    best_sim: float = -1.0
+    best_emb: Any = None
+    best_bbox: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+    best_transforms: list[tuple[tuple[int, int], float]] = field(default_factory=list)
+    best_quality: dict[str, Any] = field(default_factory=lambda: {"face_px": 0.0, "det_score": 0.0, "boosted": False})
+    low_sim_dropped: list[float] = field(default_factory=list)
 
 
 class InsightFaceRecognizer:
@@ -259,26 +307,10 @@ class InsightFaceRecognizer:
             return dict(self._counts)
 
     # ---------------------------------------------------------------- recognize
-    def recognize(
-        self, frame: Any, boxes: Any = None, *, threshold: float | None = None,
-        reference_top_k: int = 0, min_face_px: int | None = None,
-    ) -> FaceAssessment:
-        # D4：门控把规则级 face_threshold 传进来，识别器不再自行用全局阈值判 known。
-        thr = float(self.threshold if threshold is None else threshold)
-        # 人脸短边下限三级覆盖：全局 CAMWATCH_FACE_MIN_PX → 规则 face_min_px → 摄像头 overrides，
-        # 逐级以更精确的一层为准（摄像头覆盖规则、规则覆盖全局）。supervisor 已把摄像头
-        # overrides 合并进规则对象，故这里收到的 min_face_px 已是"摄像头 > 规则"的最终值：
-        # 非 None 直接采用（哪怕低于全局，让小像素机位能设低门槛、大像素机位设高门槛滤远景），
-        # 只有 None（各级均未设置）才沿用全局值。
-        mpx = int(self.min_face_px if min_face_px is None else int(min_face_px))
-        # 家人库人数必须在所有返回分支前就确定：早期返回（检测失败/未检出人脸/
-        # 人脸过小）过去没带 gallery_size，用了默认 0，被门控误判成"家人库为空"。
-        with self._lock:
-            gallery = dict(self._gallery)
-        gallery_size = len(gallery)
-        # P1-4：人框很小时先裁 ROI 并放大再检测，让远处人脸像素变大、达到 min_face_px。
-        # 放大倍数记下来，min_face_px 与最终 bbox 都按放大后的图处理，
-        # bbox 再映射回原帧（仅证据展示用，比对只用 embedding）。
+    def _prepare_infer_frame(
+        self, frame: Any, boxes: Any
+    ) -> tuple[Any, dict[str, Any] | None, tuple[int, int], float]:
+        """按需裁 ROI 并放大，返回 (推理帧, roi_info, 偏移, 放大倍数)。"""
         roi_info: dict[str, Any] | None = None
         scale = 1.0
         offset = (0, 0)
@@ -293,61 +325,40 @@ class InsightFaceRecognizer:
             )
             if prep is not None:
                 infer_frame, offset, scale, roi_info = prep
+        return infer_frame, roi_info, offset, scale
 
-        try:
-            import numpy as np
-
-            app = self._ensure_app()
-            faces = app.get(infer_frame)
-        except Exception as exc:  # noqa: BLE001
-            return FaceAssessment(reason=f"人脸检测失败: {exc}", gallery_size=gallery_size)
-
-        if not faces:
-            return FaceAssessment(faces=0, reason="未检出人脸", gallery_size=gallery_size)
-
+    def _collect_usable_faces(
+        self,
+        faces: list[Any],
+        infer_frame: Any,
+        app: Any,
+        mpx: int,
+        base_transforms: list[tuple[tuple[int, int], float]],
+    ) -> tuple[list[_UsableFace], int, float]:
+        """过滤小脸并做二次紧裁放大，返回 (可用脸列表, 尝试放大的脸数, 放大后最大短边)。"""
         # 每张可用脸带一条坐标映射链 [(offset, scale), ...]，按序调用 map_box_scaled
         # 可从"检测所在图"的坐标一路映射回原帧。第一层来自人框 ROI；二次放大再追加一层。
-        # 阶段1：usable 第 4 项为该脸在"检测所在图"上的质量（短边/det_score/是否二次放大），
-        # 供建锚判定；语义与 insightface 实际提 embedding 的那张脸一致。
-        base_transforms: list[tuple[tuple[int, int], float]] = []
-        if roi_info is not None:
-            base_transforms.append((offset, scale))
-
-        def _side(face: Any) -> float:
-            x1, y1, x2, y2 = (float(v) for v in face.bbox)
-            return min(x2 - x1, y2 - y1)
-
-        def _score(face: Any) -> float:
-            return float(getattr(face, "det_score", 1.0))
-
-        def _quality(face: Any, boosted: bool) -> dict[str, Any]:
-            return {"face_px": _side(face), "det_score": _score(face), "boosted": boosted}
-
-        # 过滤太小/太模糊的脸，避免远处路人也参与比对。
-        # 开启二次增强时，偏小（< trigger_px）的脸不在这一层用，交给下面的紧裁放大重新检测。
-        usable: list[tuple[Any, tuple[float, float, float, float],
-                           list[tuple[tuple[int, int], float]], dict[str, Any]]] = []
+        usable: list[_UsableFace] = []
         for f in faces:
-            if _side(f) >= mpx and _score(f) >= self.det_threshold:
+            if _face_side(f) >= mpx and _face_score(f) >= self.det_threshold:
                 x1, y1, x2, y2 = (float(v) for v in f.bbox)
-                usable.append((f, (x1, y1, x2, y2), list(base_transforms), _quality(f, False)))
+                usable.append((f, (x1, y1, x2, y2), list(base_transforms), _face_quality(f, False)))
 
         # 二次增强：对检出的小脸（含 < min_face_px 被上层丢掉的）紧裁 ROI 再放大检测，
         # 让远处人脸的像素达到 min_face_px。放大只发生在 ROI 内，不改送 VLM 的全幅窗口。
         boost_attempted = 0
         boost_after_side = 0.0
-        boosted_usable: list[tuple[Any, tuple[float, float, float, float],
-                                   list[tuple[tuple[int, int], float]], dict[str, Any]]] = []
+        boosted_usable: list[_UsableFace] = []
         boosted_source_ids: set[int] = set()
         if self.roi_face_boost:
             from ..roi import _resize, crop, expand_box
 
-            small = sorted((f for f in faces if _side(f) < self.roi_face_boost_trigger_px),
-                           key=_side, reverse=True)[:6]
+            small = sorted((f for f in faces if _face_side(f) < self.roi_face_boost_trigger_px),
+                           key=_face_side, reverse=True)[:6]
             boost_attempted = len(small)
             for f in small:
                 x1, y1, x2, y2 = (float(v) for v in f.bbox)
-                face_side = max(1.0, _side(f))
+                face_side = max(1.0, _face_side(f))
                 tight = expand_box((x1, y1, x2, y2), infer_frame.shape, pad=1.8)
                 sub, off2 = crop(infer_frame, tight)
                 sc2 = max(1.0, min(self.roi_face_boost_max_scale,
@@ -359,56 +370,33 @@ class InsightFaceRecognizer:
                     logger.warning("二次放大后检测失败，跳过该脸: %s", exc)
                     continue
                 for f2 in faces2:
-                    boost_after_side = max(boost_after_side, _side(f2))
-                    if _side(f2) >= mpx and _score(f2) >= self.det_threshold:
+                    boost_after_side = max(boost_after_side, _face_side(f2))
+                    if _face_side(f2) >= mpx and _face_score(f2) >= self.det_threshold:
                         a, b, c, d = (float(v) for v in f2.bbox)
                         boosted_usable.append((f2, (a, b, c, d),
-                                               [(off2, sc2)] + list(base_transforms), _quality(f2, True)))
+                                               [(off2, sc2)] + list(base_transforms), _face_quality(f2, True)))
                         boosted_source_ids.add(id(f))
             # 逐脸回退：哪张脸放大成功才替换哪张脸；放大失败/无有效脸时保留原图结果。
             # 否则原本已达标的 32~96px 正脸会被二次放大失败静默丢弃。
             if boosted_source_ids:
                 usable = [item for item in usable if id(item[0]) not in boosted_source_ids]
                 usable.extend(boosted_usable)
+        return usable, boost_attempted, boost_after_side
 
-        if not usable:
-            max_side = max((_side(f) for f in faces), default=0.0)
-            boost_note = (
-                f"，已二次放大 {boost_attempted} 张（放大后最大短边 {boost_after_side:.0f}px）"
-                if boost_attempted else ""
-            )
-            return FaceAssessment(
-                faces=0,  # 无可信脸：门控见 0 走跳过分支；检出数仍写在 reason 里供诊断
-                reason=(f"人脸过小或不够清晰，跳过比对（检出 {len(faces)} 张，"
-                        f"最大短边 {max_side:.0f}px < {mpx}px "
-                        f"或检测分 < {self.det_threshold}；ROI 放大 {scale:.1f}x"
-                        f"{boost_note}）"),
-                roi=roi_info,
-                gallery_size=gallery_size,
-            )
-
-        def _map_bbox(
-            bbox: tuple[float, float, float, float],
-            transforms: list[tuple[tuple[int, int], float]],
-        ) -> tuple[float, float, float, float]:
-            from ..roi import map_box_scaled
-
-            mapped = bbox
-            for off, sc in transforms:
-                mapped = map_box_scaled(mapped, off, sc)
-            return mapped
-
+    def _match_faces(
+        self, usable: list[_UsableFace], gallery: dict[str, Any], mpx: int, thr: float, np: Any
+    ) -> _MatchResult:
+        """逐张脸与家人库比对并汇总最优脸；被相似度地板过滤的脸只记入 low_sim_dropped。"""
         # D5：逐张脸比对，per_face 保留每张脸的相似度/最相似家人/是否家人。
         # 聚合字段仍取"最像家人"的那张，保持 FaceAssessment 既有语义。
-        per_face: list[dict[str, Any]] = []
-        embeddings: list[Any] = []  # 阶段1：与 per_face 一一对应，供 identity 建锚/EMA
-        best_name, best_sim = "", -1.0
-        best_emb: Any = None
-        best_bbox, best_transforms, best_quality = usable[0][1], usable[0][2], usable[0][3]
+        result = _MatchResult(
+            best_bbox=usable[0][1],
+            best_transforms=usable[0][2],
+            best_quality=usable[0][3],
+        )
         # 相似度地板过滤掉的"疑似非人脸纹理"：insightface 对杂物/花纹也会硬挤出
         # 一张脸和 embedding，这种向量与家人库几乎正交（现场实测 0.01~0.04），
         # 门控原本只看"是否低于阈值"，越低越判陌生，于是画面无人的误检被当成铁证。
-        low_sim_dropped: list[float] = []
         for face, bbox, transforms, quality in usable:
             emb = np.asarray(face.normed_embedding, dtype="float32")
             face_name, face_sim = "", -1.0
@@ -435,15 +423,15 @@ class InsightFaceRecognizer:
                 gallery and sim_floor > 0 and face_sim < sim_floor
                 and original_side < mpx
             ):
-                low_sim_dropped.append(max(0.0, face_sim))
+                result.low_sim_dropped.append(max(0.0, face_sim))
                 continue
-            embeddings.append(emb)
-            if face_sim > best_sim:
-                best_name, best_sim = face_name, face_sim
-                best_emb = emb
-                best_bbox, best_transforms, best_quality = bbox, transforms, quality
+            result.embeddings.append(emb)
+            if face_sim > result.best_sim:
+                result.best_name, result.best_sim = face_name, face_sim
+                result.best_emb = emb
+                result.best_bbox, result.best_transforms, result.best_quality = bbox, transforms, quality
             mapped = _map_bbox(bbox, transforms)
-            per_face.append({
+            result.per_face.append({
                 "similarity": round(max(0.0, face_sim), 3),
                 "best_name": face_name,
                 "known": bool(gallery) and face_sim >= thr,
@@ -453,24 +441,76 @@ class InsightFaceRecognizer:
                 "det_score": round(float(quality["det_score"]), 3),
                 "boosted": bool(quality["boosted"]),
             })
+        return result
+
+    def recognize(
+        self, frame: Any, boxes: Any = None, *, threshold: float | None = None,
+        reference_top_k: int = 0, min_face_px: int | None = None,
+    ) -> FaceAssessment:
+        # D4：门控把规则级 face_threshold 传进来，识别器不再自行用全局阈值判 known。
+        thr = float(self.threshold if threshold is None else threshold)
+        # 人脸短边下限逐级覆盖：全局 CAMWATCH_FACE_MIN_PX → 规则 face_min_px → 摄像头 overrides，
+        # supervisor 已把摄像头 overrides 合并进规则对象，故非 None 直接采用，只有 None 才沿用全局值。
+        mpx = int(self.min_face_px if min_face_px is None else int(min_face_px))
+        # 家人库人数必须在所有返回分支前就确定：早期返回也要带 gallery_size，避免被门控误判成库为空。
+        with self._lock:
+            gallery = dict(self._gallery)
+        gallery_size = len(gallery)
+        # P1-4：人框很小时先裁 ROI 并放大再检测；放大倍数与偏移用于把 bbox 映射回原帧。
+        infer_frame, roi_info, offset, scale = self._prepare_infer_frame(frame, boxes)
+
+        try:
+            import numpy as np
+
+            app = self._ensure_app()
+            faces = app.get(infer_frame)
+        except Exception as exc:  # noqa: BLE001
+            return FaceAssessment(reason=f"人脸检测失败: {exc}", gallery_size=gallery_size)
+
+        if not faces:
+            return FaceAssessment(faces=0, reason="未检出人脸", gallery_size=gallery_size)
+
+        # 阶段1：usable 第 4 项为该脸在"检测所在图"上的质量，供建锚判定。
+        base_transforms: list[tuple[tuple[int, int], float]] = []
+        if roi_info is not None:
+            base_transforms.append((offset, scale))
+        usable, boost_attempted, boost_after_side = self._collect_usable_faces(
+            faces, infer_frame, app, mpx, base_transforms
+        )
+
+        if not usable:
+            max_side = max((_face_side(f) for f in faces), default=0.0)
+            boost_note = (
+                f"，已二次放大 {boost_attempted} 张（放大后最大短边 {boost_after_side:.0f}px）"
+                if boost_attempted else ""
+            )
+            return FaceAssessment(
+                faces=0,  # 无可信脸：门控见 0 走跳过分支；检出数仍写在 reason 里供诊断
+                reason=(f"人脸过小或不够清晰，跳过比对（检出 {len(faces)} 张，"
+                        f"最大短边 {max_side:.0f}px < {mpx}px "
+                        f"或检测分 < {self.det_threshold}；ROI 放大 {scale:.1f}x"
+                        f"{boost_note}）"),
+                roi=roi_info,
+                gallery_size=gallery_size,
+            )
+
+        matched = self._match_faces(usable, gallery, mpx, thr, np)
 
         # 全部检出脸都被相似度地板判为"疑似非人脸纹理误检"：按"无可信人脸"返回。
-        # 门控见 faces=0 会走跳过分支，不再把极低相似度的误检当成铁证陌生人。
-        if low_sim_dropped and not per_face:
+        if matched.low_sim_dropped and not matched.per_face:
             return FaceAssessment(
                 faces=0,
                 reason=(
-                    f"检出 {len(low_sim_dropped)} 张脸但相似度均低于可信下限 "
-                    f"{getattr(self, 'min_similarity', 0.10):.2f}（最高 {max(low_sim_dropped):.3f}），"
+                    f"检出 {len(matched.low_sim_dropped)} 张脸但相似度均低于可信下限 "
+                    f"{getattr(self, 'min_similarity', 0.10):.2f}（最高 {max(matched.low_sim_dropped):.3f}），"
                     f"疑似非人脸纹理误检，跳过比对"
                 ),
                 roi=roi_info,
                 gallery_size=gallery_size,
             )
 
-        best_bbox = _map_bbox(best_bbox, best_transforms)
-        # 聚合质量：face_px 取 best face 映射回原帧后的短边（与证据图/基线同一尺度），
-        # det_score / boosted 取实际提 embedding 那张脸（best_quality）的检测信号。
+        best_bbox = _map_bbox(matched.best_bbox, matched.best_transforms)
+        # 聚合质量：face_px 取 best face 映射回原帧后的短边，det_score/boosted 取实际提 embedding 那张脸。
         best_face_px = min(best_bbox[2] - best_bbox[0], best_bbox[3] - best_bbox[1])
 
         if not gallery:
@@ -481,39 +521,39 @@ class InsightFaceRecognizer:
                 reason="家人库为空，无法确认身份",
                 bbox=best_bbox,
                 roi=roi_info,
-                per_face=per_face,
+                per_face=matched.per_face,
                 gallery_size=0,
                 face_px=best_face_px,
-                det_score=float(best_quality["det_score"]),
-                boosted=bool(best_quality["boosted"]),
-                embeddings=embeddings,
+                det_score=float(matched.best_quality["det_score"]),
+                boosted=bool(matched.best_quality["boosted"]),
+                embeddings=matched.embeddings,
             )
 
         # 不确定带辅助：用"最像家人的那张脸"的向量，与家人库逐张原始 photo 向量比对，
         # 取全局 top-K（姓名/相似度/图片路径），供不确定带连同监控帧一起送 VLM 辅助比对。
-        reference_photos = _top_reference_photos(best_emb, gallery, reference_top_k)
+        reference_photos = _top_reference_photos(matched.best_emb, gallery, reference_top_k)
 
-        known = best_sim >= thr
-        strangers = [p for p in per_face if not p["known"]]
+        known = matched.best_sim >= thr
+        strangers = [p for p in matched.per_face if not p["known"]]
         return FaceAssessment(
             known=known,
             unknown=bool(strangers),
-            best_name=best_name,
-            similarity=max(0.0, best_sim),
-            faces=len(per_face),  # 通过相似度地板的可信脸数（被判误检的不计入）
+            best_name=matched.best_name,
+            similarity=max(0.0, matched.best_sim),
+            faces=len(matched.per_face),  # 通过相似度地板的可信脸数（被判误检的不计入）
             reason=(
-                f"最像家人的脸匹配 {best_name}（sim={best_sim:.2f}）"
+                f"最像家人的脸匹配 {matched.best_name}（sim={matched.best_sim:.2f}）"
                 + (f"，另有 {len(strangers)} 张脸低于阈值 {thr:.2f}" if strangers else "")
                 if known
-                else f"最高相似度 {best_sim:.2f} < 阈值 {thr:.2f}，判为陌生人"
+                else f"最高相似度 {matched.best_sim:.2f} < 阈值 {thr:.2f}，判为陌生人"
             ),
             bbox=best_bbox,
             roi=roi_info,
-            per_face=per_face,
+            per_face=matched.per_face,
             reference_photos=reference_photos,
             gallery_size=len(gallery),
             face_px=best_face_px,
-            det_score=float(best_quality["det_score"]),
-            boosted=bool(best_quality["boosted"]),
-            embeddings=embeddings,
+            det_score=float(matched.best_quality["det_score"]),
+            boosted=bool(matched.best_quality["boosted"]),
+            embeddings=matched.embeddings,
         )
