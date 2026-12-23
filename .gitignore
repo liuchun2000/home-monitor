@@ -7,6 +7,9 @@ app/data/
 __pycache__/
 *.py[cod]
 .venv/
+build/
+dist/
+*.egg-info/
 .workbuddy
 .idea
 # 模型权重

@@ -22,7 +22,7 @@
 
 ## 1. 前置条件
 
-- 一台常开的 macOS / Linux 主机，Python 3.10+。
+- 一台常开的 macOS / Linux 主机，Python 3.11 或 3.12（`pyproject.toml` 约束 `>=3.11,<3.13`）。
 - 建议 16 GB 内存：YOLO 较小，但本地 VLM（7B 视觉模型）比较吃内存。
 - 摄像头与主机网络可达，最好同一局域网。
 - 提前拿到摄像头的 **RTSP 地址、账号、密码**。
@@ -44,7 +44,7 @@
 
 ```bash
 cd /你的路径/home-monitor/app
-python3 -m venv .venv
+python3.12 -m venv .venv   # 需 Python 3.11/3.12，勿用 3.13
 source .venv/bin/activate
 python -m pip install --upgrade pip
 pip install -r requirements.txt
@@ -52,6 +52,8 @@ cp .env.example .env
 ```
 
 依赖版本固定在 `requirements.txt`：fastapi 0.115.6、uvicorn 0.34.0、pydantic 2.10.4、opencv-python-headless 4.10.0.84、numpy 1.26.4、ultralytics 8.3.70、httpx 0.28.1。
+
+> 二次开发可用标准包安装：`pip install -e .`（核心）或 `pip install -e ".[vision,notify]"` / `".[face]"` / `".[dev]"`，之后直接运行 `camwatch --check`。组件扩展（替换 detector 等）见 `camwatch/registry.py` 与 [`OVERVIEW_AND_DEPLOY.md` §6.1](OVERVIEW_AND_DEPLOY.md#61-安装)。
 
 > 如果主机有 NVIDIA GPU：建议**先按 PyTorch 官方指引装好 CUDA 版 torch/torchvision，再执行上面的 pip install**，避免被 requirements 覆盖成 CPU 版。Apple Silicon 目前先用 `CAMWATCH_YOLO_DEVICE=cpu`。
 

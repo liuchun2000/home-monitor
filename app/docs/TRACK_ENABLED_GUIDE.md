@@ -1,7 +1,7 @@
 # `track_enabled` 用法说明：锚点式跨帧身份跟踪开关
 
 > 本文说明 `CAMWATCH_TRACK_ENABLED` 及相关参数的**配置位置、作用域、生效链路、运行时行为和回退方式**。
-> 它是人员识别优化方案（见 `PERSON_RECOGNITION_PLAN.md` 阶段 1）的总开关，代码对应 `camwatch/vision/identity.py` 与 `pipeline/sampler.py`。
+> 它是人员识别优化方案（阶段 1）的总开关，代码对应 `camwatch/vision/identity.py` 与 `pipeline/sampler.py`。
 >
 > 一句话结论：**全局配置，一路开=全开；但锚点状态严格按摄像头隔离，绝不跨路共享。**
 > 日期：2026-12-18
@@ -82,7 +82,7 @@ CAMWATCH_TRACK_ENABLED=1    # 改为 1 开启，0 关闭
 
 > 注意：环境变量名里 top_k 是 `_TOPK`（无下划线），代码字段是 `track_anchor_top_k`，两者拼写不同，改配置时按上表对应。
 
-**为什么 `MIN_PX=96` 这么高**：基线实测（`face_baseline_report.md`）现场证据帧人脸仅 21~30px，远景单帧根本达不到建锚门槛——这是**刻意设计**：只有走近的清晰帧才建锚，其余帧靠继承。现场可用 `scripts/calibrate_face_threshold.py` 重新标定后再调整。
+**为什么 `MIN_PX=96` 这么高**：基线实测现场证据帧人脸仅 21~30px，远景单帧根本达不到建锚门槛——这是**刻意设计**：只有走近的清晰帧才建锚，其余帧靠继承。现场可用 `scripts/calibrate_face_threshold.py` 重新标定后再调整。
 
 ---
 
@@ -174,7 +174,7 @@ cd app
 
 1. **⚠️ 5 秒巡检节奏下 ByteTrack 轨迹必断**：当前主循环仍是低频取帧，只有触发后的加密窗口内 track 连续。要吃到"覆盖率大幅提升"的完整收益，需把跟踪挂到 prefetch 高频节拍（方案 §2.4 后续项）。仅打开开关只能拿到部分收益。
 2. **单路覆盖默认关闭**：`Camera.track_enabled` 默认 `None`（沿用全局），不会自动开；需在该路「高级配置」里显式选「强制开启」才生效。全局与单路的优先级见 §2.2。
-3. **算力开销**：开启后每路加载独立 YoloDetector 实例（多一份模型内存），person 检测频率提高；详见 `CAPACITY_ASSESSMENT.md` 与方案 §2.4。N100/16GB 这类低功耗机 4~6 路会吃紧。
+3. **算力开销**：开启后每路加载独立 YoloDetector 实例（多一份模型内存），person 检测频率提高；N100/16GB 这类低功耗机 4~6 路会吃紧。
 4. **仍然零新增模型**：阶段 1 只加 ultralytics 内置的 ByteTrack（算法，非模型），人脸比对模型 `buffalo_l` 不变。
 5. **投票逻辑未改**：`_face_vote_step` 保留原全局票作兜底；建锚本身已是 top-K 确认，二者叠加不冲突（见方案 §9 实现注记）。
 
@@ -201,7 +201,6 @@ A：不会。锚点是短时轨迹级缓存，`MAX_AGE_S`/`GRACE_S` 到期即销
 
 ## 9. 相关文档
 
-- `PERSON_RECOGNITION_PLAN.md`：方案全文（§2.4 模型算力、§2.5 时间边界、§2.6 多路隔离、§6 验收、§9 实施追踪）
-- `face_baseline_report.md`：阶段 0 基线，建锚阈值的标定依据
-- `CAPACITY_ASSESSMENT.md`：算力容量评估
+- [OVERVIEW_AND_DEPLOY.md](OVERVIEW_AND_DEPLOY.md)：功能状态、部署与运维（现行口径）
+- [USER_GUIDE.md](USER_GUIDE.md)：完整配置表与参数说明
 - `.env.example`：全部开关的模板注释

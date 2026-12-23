@@ -1,6 +1,6 @@
 # camwatch 一键部署（Docker Compose）
 
-> 完整功能现状、部署选项与运维说明见 [`../docs/OVERVIEW_AND_DEPLOY.md`](../docs/OVERVIEW_AND_DEPLOY.md)（现行口径）。本文只保留 Compose 速查。
+> 完整功能现状、部署选项与运维说明见 [`../docs/OVERVIEW_AND_DEPLOY.md`](../docs/OVERVIEW_AND_DEPLOY.md)（现行口径）。本文只保留 Compose 速查；二次开发的包安装与组件扩展接缝见 [`../README.md`](../README.md) 与 [`../docs/OVERVIEW_AND_DEPLOY.md` §6.1](../docs/OVERVIEW_AND_DEPLOY.md#61-安装)。
 
 三步把 camwatch 跑起来：应用 + 媒体网关 + Ollama VLM（+ 可选 MQTT）。
 
