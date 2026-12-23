@@ -553,7 +553,7 @@ face_gate.acme = "acme_camwatch:build_face_gate"
 
 **块① VLM 错误分类重试** — 只对瞬态错误重试，确定性错误直接判失败：
 
-- 错误按来源分类（`vision/vlm.py:classify_vlm_error`）：HTTP `429/5xx/408`、网络超时/连接失败 → **瞬态，可重试**；`400/401/403/404`、缺依赖、JSON 解析失败 → **确定性，不重试**；未知错误保守仍走有限重试（由 `CAMWATCH_VLM_MAX_RETRIES` 兜底，默认 2 次）。
+- 错误按来源分类（`vision/vlm/errors.py:classify_vlm_error`）：HTTP `429/5xx/408`、网络超时/连接失败 → **瞬态，可重试**；`400/401/403/404`、缺依赖、JSON 解析失败 → **确定性，不重试**；未知错误保守仍走有限重试（由 `CAMWATCH_VLM_MAX_RETRIES` 兜底，默认 2 次）。
 - 瞬态失败 → 短冷却后**对同一帧窗口重提交 VLM**（复用缓存帧，不重走门控、不重发候选）；确定性失败或重试耗尽 → 硬失败：先在发的候选标 `failed`、回巡检（不永久静默）。
 - 配置：`CAMWATCH_VLM_ERROR_CLASSIFY`（默认 1 开启分类）、`CAMWATCH_VLM_MAX_RETRIES`（默认 2）、`CAMWATCH_VLM_ERROR_RETRY_S`（默认 2.0s）。计数：`vlm_retries` / `vlm_hard_failures`。
 
@@ -568,7 +568,7 @@ face_gate.acme = "acme_camwatch:build_face_gate"
 > C1/C2/C3 对应 VLM 延迟改造路线的三个阶段（C1→C2→C3 顺序评估）。C1/C2 仍是规则/全局可选开关；C3 现默认开启，可按部署规模关闭。
 
 **本轮 1–5 项增强（可观测性 / 契约 / 人脸 / 时间 / 并发）**：
-- **VLM JSON 契约**：`vision/vlm.py` 对字符串布尔、数字/百分号置信度、中文/别名字段、数组包裹、markdown 与并列多 JSON 对象统一归一化；按 `vlm_schema` 校验；"契约不匹配"独立为 `contract_mismatch`（确定性、不重试、显性日志 + 降级态），不再与"模型判未命中"混在一起。管理页高级配置新增「判定命中值」「置信字段」「VLM 输出 Schema」，保存时做联动校验；后端 `EventRule` 同样校验字段必须在 `properties` 中。
+- **VLM JSON 契约**：`vision/vlm/`（parsing/contract）对字符串布尔、数字/百分号置信度、中文/别名字段、数组包裹、markdown 与并列多 JSON 对象统一归一化；按 `vlm_schema` 校验；"契约不匹配"独立为 `contract_mismatch`（确定性、不重试、显性日志 + 降级态），不再与"模型判未命中"混在一起。管理页高级配置新增「判定命中值」「置信字段」「VLM 输出 Schema」，保存时做联动校验；后端 `EventRule` 同样校验字段必须在 `properties` 中。
 - **人脸链路**：陌生人规则不再依赖 YOLO person 框（insightface 自带人脸检测）；`CAMWATCH_FACE_UNKNOWN_BAND`（默认 0.24，现场标定值）把 `[阈值-带宽, 阈值)` 判为"不确定"、`CAMWATCH_FACE_VOTE_FRAMES`（默认 2，现场 2）+ `CAMWATCH_FACE_VOTE_WINDOW_S`（默认 8s）做跨帧投票；规则级 `face_authoritative` 决定不确定带是"人脸为准不告警"还是"附参考照交 VLM 仲裁"（后者未命中会冷却退避）；ROI 多人时取所有框并集；证据里写 `face_vlm_agreement` 记录人脸门控与 VLM 结论是否一致，`gates.face.reference_photos.path` 只存文件名不暴露本机绝对路径。现场标定用 `scripts/calibrate_face_threshold.py`；**同一人的多角度照片必须放在同一个姓名目录下**（每人建议 3～5 张）。
 - **时间语义**：`Incident.ts`/`event_ts` 改由窗口首帧墙钟推算，`created_ts` 单独记落库时刻；证据新增 `analysis_delay_s`、`vlm_queue_wait_s`、`vlm_inference_s`、`evidence_frame.frame_wall_ts`。`vlm_inflight` 让在途请求可见（`vlm_calls` 仍只在完成后 +1）。
 - **并发结构**：`CameraStatus.rules` 是 per-rule 状态数组；全部规则在 VLM 时仍按 `CAMWATCH_VLM_KEEPALIVE_INTERVAL`（默认 1.0s）低频入环（不跑 YOLO/不计采样数）；VLM 期不再阻止流重建；证据选帧/存图移到单线程后台，完成后回填 `frame_path`。
@@ -852,7 +852,7 @@ cd app
 .venv/bin/python -m pytest -q
 .venv/bin/python -m ruff check .
 .venv/bin/python -m mypy camwatch
-.venv/bin/python -m pytest -q --cov --cov-report=term-missing   # 覆盖率基线 80.1%，CI 门禁 --cov-fail-under=79
+.venv/bin/python -m pytest -q --cov --cov-report=term-missing   # 覆盖率基线 80.2%，CI 门禁 --cov-fail-under=79
 # 当前基线（2026-12-23）：336 collected, 335 passed, 1 skipped（需要真实 MQTT broker 的 --live 用例；examples 示例插件已真装；本机无 node 时前端语法用例会额外跳过）
 # 或指定文件：
 .venv/bin/python -m pytest -q tests/test_pipeline.py tests/test_pose_face.py \

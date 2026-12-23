@@ -1,159 +1,22 @@
-"""D 组：事件触发录像（D1/D2）与保留策略。
-
-为什么做在应用侧而不是 mediamtx 的 ``record: yes``：
-  用户明确只要「事件触发片段」，不要 7×24 连续录像；事件语义只有应用知道。
-
-生命周期：
-  1. 门控通过（``sampler.py``）立即 ``start()``：此时还没送 VLM（排队/推理可达 15–120s），
-     等事件落库再录已经晚了；
-  2. 触发前 ``clip_pre_s`` 秒取自主环 ``FrameRing``（主环全尺寸帧，默认 640px 宽），
-     不足/不可用时用 worker 共享帧源补；
-  3. 触发后按 ``clip_fps`` 从 worker 共享帧源取最新帧，录到触发后 ``clip_post_s`` 秒；
-     事件落库 ``bind()`` 后再补 ``clip_tail_s`` 秒提前收尾，最长 ``clip_max_s`` 秒；
-  4. ffmpeg rawvideo pipe → libx264（ultrafast/crf28）→ mp4 临时文件；
-  5. 绑定事件并编码完成后改名为 ``<clips_dir>/<camera_id>/<incident_id>.mp4``，
-     回填 ``Incident.clip_path``（相对 clips_dir）与 ``clip_meta``；
-  6. 保留策略：超过 ``clips_retention_days`` 或总量超过 ``clips_max_bytes`` 时
-     按最旧优先清理，并清空对应事件的 clip_path。
-
-回退：``clips_enabled=False`` 或找不到 ffmpeg 时不录制，纯透传（旧行为）；任何录制异常
-都只记日志，绝不影响识别/告警主链路。
-"""
+"""RecordingManager：事件触发录像生命周期、绑定回填与配额清理。"""
 
 from __future__ import annotations
 
 import logging
 import os
 import shutil
-import subprocess
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from .config import Settings
-from .timeutil import epoch_to_local_iso
+from ..config import Settings
+from ..timeutil import epoch_to_local_iso
+from .encoder import EncoderFactory, FfmpegClipEncoder
+from .handle import RecordingHandle
 
-logger = logging.getLogger(__name__)
-
-
-# --------------------------------------------------------------------------- 编码器
-class FfmpegClipEncoder:
-    """rawvideo(BGR) → libx264 mp4 的流式编码器。"""
-
-    def __init__(
-        self,
-        path: Path,
-        width: int,
-        height: int,
-        fps: int,
-        *,
-        ffmpeg_bin: str = "ffmpeg",
-        crf: int = 28,
-        preset: str = "ultrafast",
-    ) -> None:
-        self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        cmd = [
-            ffmpeg_bin,
-            "-y",
-            "-loglevel", "error",
-            "-f", "rawvideo",
-            "-pix_fmt", "bgr24",
-            "-s", f"{width}x{height}",
-            "-r", str(max(1, int(fps))),
-            "-i", "pipe:0",
-            "-an",
-            "-c:v", "libx264",
-            "-preset", preset,
-            "-crf", str(crf),
-            "-pix_fmt", "yuv420p",
-            "-movflags", "+faststart",
-            str(self.path),
-        ]
-        self._proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-        )
-        self._closed = False
-
-    def write(self, frame: Any) -> None:
-        if self._closed or self._proc.stdin is None:
-            return
-        data = frame
-        try:
-            import numpy as np
-
-            data = np.ascontiguousarray(frame)
-        except Exception:  # noqa: BLE001 - 缺 numpy 时直接尝试写 bytes
-            pass
-        raw = data.tobytes() if hasattr(data, "tobytes") else bytes(data)
-        self._proc.stdin.write(raw)
-
-    def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        try:
-            if self._proc.stdin is not None:
-                self._proc.stdin.close()
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            self._proc.wait(timeout=15)
-        except Exception:  # noqa: BLE001
-            try:
-                self._proc.kill()
-            except Exception:
-                pass
-        err = b""
-        try:
-            if self._proc.stderr is not None:
-                err = self._proc.stderr.read() or b""
-        except Exception:  # noqa: BLE001
-            pass
-        if err:
-            logger.warning("ffmpeg 录像编码告警 (%s): %s", self.path.name, err.decode("utf-8", "replace")[:300])
-
-
-EncoderFactory = Callable[[Path, int, int, int], Any]
-
-
-# --------------------------------------------------------------------------- 句柄
-@dataclass
-class RecordingHandle:
-    rec_id: str
-    camera_id: str
-    rule_id: str
-    trigger_ts: float
-    tmp_path: Path
-    clip_path: str = ""
-    incident_id: str = ""
-    bind_ts: float = 0.0
-    finished: bool = False
-    finalized: bool = False
-    cancelled: bool = False
-    meta: dict[str, Any] = field(default_factory=dict)
-    error: str = ""
-    stop_event: threading.Event = field(default_factory=threading.Event)
-    thread: threading.Thread | None = None
-
-
-def resolve_clip_path(clips_dir: str | os.PathLike[str], clip_path: str) -> Path | None:
-    """把 DB 里的相对 clip_path 解析到 clips_dir 内；非法/越界返回 None。"""
-    if not clip_path:
-        return None
-    try:
-        base = Path(clips_dir).resolve()
-        target = (base / clip_path).resolve()
-        target.relative_to(base)
-        return target
-    except Exception:  # noqa: BLE001 - 路径异常按不存在处理
-        return None
+logger = logging.getLogger("camwatch.recording")
 
 
 class RecordingManager:
@@ -233,7 +96,7 @@ class RecordingManager:
         impl = (getattr(settings, "clip_encoder_impl", "") or "").strip().lower()
         if not impl or impl == "ffmpeg":
             return None
-        from . import registry
+        from .. import registry
 
         def factory(path: Path, width: int, height: int, fps: int) -> Any:
             comp, _ = registry.build_component(
