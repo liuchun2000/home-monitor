@@ -15,6 +15,10 @@ class ComponentSettings(BaseModel):
     pose_impl: str = Field(default_factory=lambda: _env_str("CAMWATCH_POSE_IMPL", ""))
     face_impl: str = Field(default_factory=lambda: _env_str("CAMWATCH_FACE_IMPL", ""))
     notifier_impl: str = Field(default_factory=lambda: _env_str("CAMWATCH_NOTIFIER_IMPL", ""))
+    # D3：notifier 多通道广播（逗号分隔有序列表）；与 notifier_impl 互斥
+    notifier_impls: str = Field(
+        default_factory=lambda: _env_str("CAMWATCH_NOTIFIER_IMPLS", "")
+    )
     face_gate_impl: str = Field(default_factory=lambda: _env_str("CAMWATCH_FACE_GATE_IMPL", ""))
     # 1.3 通知策略：发不发的裁决（留空走内置 default 策略：静默/去重/摘要）
     notify_policy_impl: str = Field(

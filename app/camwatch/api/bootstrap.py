@@ -22,12 +22,18 @@ import os
 from typing import Any, Callable
 
 from ..config import Settings
+from ..events import INCIDENT_EVENT, EventBus
 from ..health import HealthMonitor
 from ..models import NotificationPolicy
-from ..notify import Notifier, PolicyNotifier
+from ..notify import (
+    CompositeNotifier,
+    Notifier,
+    PolicyNotifier,
+    parse_notifier_impls,
+)
 from ..pipeline.supervisor import Supervisor
 from ..recording import RecordingManager
-from ..storage import Database
+from ..storage import Storage, build_storage, validate_storage
 from ..streaming.synthetic import SyntheticStream
 from ..vision.detector import Detector, StubDetector
 from ..vision.face import StubFaceRecognizer
@@ -39,10 +45,18 @@ from .state import AppState
 logger = logging.getLogger(__name__)
 
 
-def build_state(settings: Settings | None = None) -> AppState:
-    """按配置装配完整应用状态（存储、组件、管道、通知、录像、健康监控）。"""
+def build_state(settings: Settings | None = None, *, db: Storage | None = None) -> AppState:
+    """按配置装配完整应用状态（存储、组件、管道、通知、录像、健康监控）。
+
+    ``db`` 为 None 时经 ``storage.build_storage(settings)`` 按配置构造后端（默认 SQLite）；
+    传入时直接使用该 ``Storage`` 实现并先做协议校验（成员 + 宽松签名）。注入的存储
+    实例所有权移交 ``AppState``，由 ``shutdown()`` 统一 ``close()``。
+    """
     s = settings or Settings.load()
-    db = Database(s.db_path)
+    if db is None:
+        db = build_storage(s)
+    else:
+        validate_storage(db)
     stub = os.getenv("CAMWATCH_STUB", "0") == "1"
 
     stream_factory: Callable[[], Any] | None = None
@@ -118,6 +132,37 @@ def build_state(settings: Settings | None = None) -> AppState:
             logger.warning("%s 实现 %r 不可用，使用默认 %s: %s", kind, name, default, exc)
             effective_impls[kind] = default
             component_contracts[kind] = CONTRACT_VERSION
+
+    def _resolve_notifier_chain(names: list[str]) -> tuple[Notifier, list[str]]:
+        """D3：按配置顺序构造多通知通道（fan-out）；失败成员记错误并跳过。
+
+        每个成员经 ``build_component_info`` 走完整契约协商 + 形状/签名校验；
+        成员失败记入 ``component_errors["notifier:<name>"]``；全部失败时退回默认通知器。
+        """
+        members: list[Notifier] = []
+        resolved: list[str] = []
+        for name in names:
+            try:
+                comp, declared, resolved_name = build_component_info(
+                    "notifier", name, s, default=DEFAULT_IMPL["notifier"]
+                )
+            except Exception as exc:  # noqa: BLE001 - 单个通道失败不阻断其它通道
+                component_errors[f"notifier:{name}"] = str(exc)
+                logger.warning("通知通道 %r 不可用，已跳过: %s", name, exc)
+                continue
+            members.append(comp)
+            resolved.append(resolved_name)
+            if not component_contracts.get("notifier"):
+                component_contracts["notifier"] = declared or "undeclared"
+        if not members:
+            logger.warning("notifier_impls=%r 均不可用，退回默认通知器", names)
+            fallback = _resolve("notifier", "", fallback_to_default=True)
+            fallback_name = effective_impls.get("notifier") or DEFAULT_IMPL["notifier"]
+            return fallback, [str(fallback_name)]
+        effective_impls["notifier"] = resolved[0] if len(resolved) == 1 else ",".join(resolved)
+        if len(members) == 1:
+            return members[0], resolved
+        return CompositeNotifier(members), resolved
 
     if stub:
         # 第一帧空、之后一直"有人"：演示时能稳定走到姿态确认 → 加密采样 → VLM
@@ -196,7 +241,16 @@ def build_state(settings: Settings | None = None) -> AppState:
 
     # P2：MQTT 通知。on_incident 在事件落库后被调用，把事件发布到 emqx 等总线。
     # 演示模式默认不发到真实 broker，除非显式开启 CAMWATCH_MQTT_ENABLED=1。
-    base_notifier = _resolve("notifier", s.notifier_impl, fallback_to_default=True)
+    # D3：notifier 支持多通道广播（CAMWATCH_NOTIFIER_IMPLS，fan-out）；其余 kind 仅单实现。
+    # 通知策略层始终在最外层：先裁决一次，再把放行的事件发给各通道。
+    notifier_names = parse_notifier_impls(s)
+    notifier_members: list[str]
+    if notifier_names:
+        base_notifier, notifier_members = _resolve_notifier_chain(notifier_names)
+    else:
+        base_notifier = _resolve("notifier", s.notifier_impl, fallback_to_default=True)
+        current = effective_impls.get("notifier")
+        notifier_members = [str(current)] if current else []
 
     # A 组：通知策略外挂层（静默/去重/critical 穿透）。策略为空时透传，行为同改造前。
     # 全局默认策略：静默窗口留空（不静默），去重窗口取 settings.notify_dedup_s（默认 0=不去重）。
@@ -216,13 +270,25 @@ def build_state(settings: Settings | None = None) -> AppState:
         engine=notify_policy_engine,
     )
     notifier: Notifier = policy_notifier
-    on_incident = notifier.publish
+
+    # D2：事件总线。通知策略订阅者优先级最高（裁决只做一次且先于其它副作用），
+    # on_incident 适配为总线派发，Supervisor/Sampler/worker 无需感知总线存在。
+    event_bus = EventBus()
+    event_bus.subscribe(INCIDENT_EVENT, policy_notifier.publish, priority=100)
+    on_incident = event_bus.emit_incident
 
     # D 组：事件触发录像（门控通过即录片段）+ 保留策略；ffmpeg 缺失时自动降级为不录制。
     recorder = RecordingManager(s, db)
     recorder.start_background()
     # E 组：健康告警（接口按需评估，不在此启动后台线程/推送）
     health_monitor = HealthMonitor(s)
+
+    component_members: dict[str, list[str]] = {
+        kind: ([name] if (name := effective_impls.get(kind)) else [])
+        for kind in DEFAULT_IMPL
+    }
+    if notifier_members:
+        component_members["notifier"] = list(notifier_members)
 
     supervisor = Supervisor(
         s, db, detector, vlm_for_workers, stream_factory=stream_factory,
@@ -239,4 +305,6 @@ def build_state(settings: Settings | None = None) -> AppState:
         component_contracts=component_contracts,
         recorder=recorder,
         health_monitor=health_monitor,
+        event_bus=event_bus,
+        component_members=component_members,
     )

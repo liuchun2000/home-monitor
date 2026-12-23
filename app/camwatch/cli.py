@@ -39,27 +39,70 @@ def _deep_preflight_args(kind: str, settings: Settings) -> tuple[Any, ...]:
 def _check_plugins(settings: Settings, stub: bool, lines: list[str], *, deep: bool = False) -> bool:
     """插件契约预检段落：默认不构造实例，deep=True 时构造并校验形状。"""
     from . import registry
+    from .notify import NotifierConfigError, parse_notifier_impls
     from .plugins import COMPONENT_KINDS
 
     lines.append(f"插件契约: {registry.CONTRACT_VERSION}" + ("（深预检）" if deep else ""))
     ok = True
+    notifier_multi: list[str] = []
+    try:
+        notifier_multi = parse_notifier_impls(settings)
+    except NotifierConfigError as exc:
+        lines.append(f"[配置错误] 通知器多通道: {exc}")
+        ok = False
     for kind in COMPONENT_KINDS:
         if stub and kind in ("detector", "vlm", "pose", "face"):
             continue  # 演示模式视觉四类是固定 stub，*_impl 不生效
-        name = getattr(settings, f"{kind}_impl", "") or registry.DEFAULT_IMPL[kind]
-        args = _deep_preflight_args(kind, settings) if deep else ()
-        try:
-            result = registry.preflight(kind, name, deep=deep, args=args)
-        finally:
-            if deep and kind == "clip_encoder":
-                Path(args[1]).unlink(missing_ok=True)  # 清理深预检产生的临时片段文件
-        status = "[可用]" if result["compatible"] else "[不兼容]"
-        contract = result["contract"] or "未声明"
-        lines.append(f"{status} {kind}={result['name']} (契约 {contract})")
-        if not result["compatible"]:
-            ok = False
-            lines.append(f"    {result['reason']}")
+        if kind == "notifier" and notifier_multi:
+            names = notifier_multi
+        else:
+            names = [getattr(settings, f"{kind}_impl", "") or registry.DEFAULT_IMPL[kind]]
+        for name in names:
+            args = _deep_preflight_args(kind, settings) if deep else ()
+            try:
+                result = registry.preflight(kind, name, deep=deep, args=args)
+            finally:
+                if deep and kind == "clip_encoder":
+                    Path(args[1]).unlink(missing_ok=True)  # 清理深预检产生的临时片段文件
+            status = "[可用]" if result["compatible"] else "[不兼容]"
+            contract = result["contract"] or "未声明"
+            label = f"{kind}[{name}]" if kind == "notifier" and notifier_multi else f"{kind}={result['name']}"
+            lines.append(f"{status} {label} (契约 {contract})")
+            if not result["compatible"]:
+                ok = False
+                lines.append(f"    {result['reason']}")
     return ok
+
+
+def _check_storage(settings: Settings, lines: list[str]) -> bool:
+    """存储后端校验段落：后端可解析、协议校验通过、schema 版本匹配。"""
+    from .storage import SCHEMA_VERSION, StorageConfigError, available_backends, build_storage
+
+    backend = (settings.storage_backend or "sqlite").strip().lower()
+    choices = ", ".join(available_backends())
+    lines.append(f"存储后端: {backend}（可选: {choices}）")
+    try:
+        db = build_storage(settings)
+    except StorageConfigError as exc:
+        lines.append(f"[不可用] 存储后端 {backend}: {exc}")
+        return False
+    except Exception as exc:  # noqa: BLE001 - 自检要把任何打开失败报出来而非崩溃
+        lines.append(f"[不可用] 存储后端 {backend} 打开失败: {exc}")
+        return False
+    try:
+        version = getattr(db, "schema_version", None)
+        if version is None:
+            lines.append(f"[可用] 存储后端 {backend}")
+            return True
+        if version != SCHEMA_VERSION:
+            lines.append(f"[不兼容] 数据库 schema v{version}，期望 v{SCHEMA_VERSION}")
+            return False
+        lines.append(f"[可用] 存储后端 {backend} (schema v{version})")
+        return True
+    finally:
+        close = getattr(db, "close", None)
+        if callable(close):
+            close()
 
 
 def _check(settings: Settings, *, deep: bool = False) -> int:
@@ -74,6 +117,9 @@ def _check(settings: Settings, *, deep: bool = False) -> int:
     lines.append(f"YOLO: {settings.yolo_model} device={settings.yolo_device} conf={settings.yolo_conf}")
     lines.append(f"VLM: {settings.vlm_model} @ {settings.vlm_base_url}")
     lines.append(f"监听: {settings.host}:{settings.port}")
+
+    if not _check_storage(settings, lines):
+        ok = False
 
     if not stub:
         try:
