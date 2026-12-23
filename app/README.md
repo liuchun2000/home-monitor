@@ -103,7 +103,7 @@ app/
 ├── README.md                本入口
 ├── pyproject.toml           可安装包定义与可选依赖组（core/vision/face/notify/dev）
 ├── requirements.txt         全量运行时依赖锁定（Python 3.11/3.12）
-├── requirements-dev.txt     轻量测试依赖（CI 使用）
+├── requirements-dev.txt     轻量测试与静态检查依赖（含 ruff / mypy，CI 使用）
 ├── .env.example             全量配置模板（含注释）
 ├── mediamtx.yml             MediaMTX 示例配置（RTSP + HLS）
 ├── docs/                    统一总览与部署（OVERVIEW_AND_DEPLOY.md）及专题文档
@@ -127,7 +127,7 @@ cd app
 .venv/bin/python -m pytest -q
 .venv/bin/python -m ruff check .
 .venv/bin/python -m mypy camwatch
-# 当前基线（2026-12-23）：255 collected, 254 passed, 1 skipped（需要真实 MQTT broker 的 --live 用例）
+# 当前基线（2026-12-23）：256 collected, 255 passed, 1 skipped（需要真实 MQTT broker 的 --live 用例）
 
 # 有本机 MQTT broker 时手动补跑 --live 回环（默认 127.0.0.1:60102，可用 CAMWATCH_MQTT_HOST/PORT 覆盖）
 .venv/bin/python tests/test_mqtt_notify.py --live

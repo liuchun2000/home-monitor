@@ -166,7 +166,7 @@ python -c "import cv2, fastapi, pydantic, ultralytics, httpx; print('deps ok')"
 ```
 
 > 有 NVIDIA GPU 时，先按 PyTorch 官方指引装好 CUDA 版 torch/torchvision，再执行 pip install，避免被覆盖为 CPU 版。Apple Silicon 目前用 `CAMWATCH_YOLO_DEVICE=cpu`。
-> 仅跑测试/CI 可改用 `pip install -r requirements-dev.txt`（轻量依赖，不含 torch / ultralytics / insightface）；二次开发与扩展组件见 [4.6](#46-二次开发可安装包与组件扩展)。
+> 仅跑测试/CI 可改用 `pip install -r requirements-dev.txt`（轻量依赖，含 ruff / mypy 静态检查，不含 torch / ultralytics / insightface）；二次开发与扩展组件见 [4.6](#46-二次开发可安装包与组件扩展)。
 
 ### 4.2 配置 `.env`
 
@@ -328,11 +328,11 @@ python3.12 -m venv .venv && source .venv/bin/activate
 pip install -e .                       # 核心依赖，演示模式开箱即用
 pip install -e ".[vision,notify]"      # 真实模式：YOLO + ByteTrack 跟踪 + MQTT
 pip install -e ".[face]"               # 可选：人脸比对（insightface / onnxruntime）
-pip install -e ".[dev]"                # 可选：pytest 等测试依赖
+pip install -e ".[dev]"                # 可选：pytest / ruff / mypy 等开发与 CI 依赖
 camwatch --check                       # 与 python -m camwatch.cli --check 等价
 ```
 
-`requirements.txt` 是全量运行时依赖锁定，`requirements-dev.txt` 是轻量测试依赖（供 CI 使用），两者的版本与 `pyproject.toml` 分组保持一致；版本号统一取自 `camwatch/__init__.py` 的 `__version__`。
+`requirements.txt` 是全量运行时依赖锁定（不含 ruff / mypy），`requirements-dev.txt` 是轻量测试与静态检查依赖（含 ruff / mypy，不含运行时，供 CI 使用），二者的版本与 `pyproject.toml` 的 `dev` 组保持一致；版本号统一取自 `camwatch/__init__.py` 的 `__version__`。
 
 替换组件无需修改 `camwatch/api/deps.py`：`camwatch/registry.py` 先查内置实现，再查 `importlib.metadata.entry_points(group="camwatch.components")`，注册名约定为 `<kind>.<name>`。支持 `detector` / `vlm` / `pose` / `face` / `notifier` / `face_gate` 六类，工厂签名统一为 `(settings) -> 组件实例`。其中 `face_gate` 是人脸门控判定策略（`decide(ctx)`，默认 `three_band`），与 `face` 识别器相互独立；策略随 `FaceGateContext` 读取规则级阈值，公开契约见 `camwatch.plugins`（开发指南见 [PLUGIN_DEVELOPMENT.md](PLUGIN_DEVELOPMENT.md)）。第三方包声明：
 
@@ -349,7 +349,7 @@ face_gate.acme = "acme_camwatch:build_face_gate"
 
 ## 5. 管理界面使用
 
-界面左侧共 6 个页面，右上角显示运行模式标签（"真实模式" / "演示模式 (stub)"）与"刷新"按钮。运行状态每 2 秒自动刷新，事件记录每 5 秒自动刷新。
+界面左侧共 8 个页面（运行状态、综合监控看板、空间管理、摄像头、事件规则、事件记录、评估与漏报、家人库），本节重点说明配置与日常操作相关的 6 个页面；右上角显示运行模式标签（"真实模式" / "演示模式 (stub)"）与"刷新"按钮。运行状态每 2 秒自动刷新，事件记录每 5 秒自动刷新。
 
 ### 5.1 运行状态
 
@@ -580,7 +580,7 @@ face_gate.acme = "acme_camwatch:build_face_gate"
 
 ### 6.6 预置的 5 类规则（代码实际默认值）
 
-首次启动写入，均可在界面修改。以下参数取自 `camwatch/db.py` 的 `_default_rules()`：
+首次启动写入，均可在界面修改。以下参数取自 `camwatch/rule_specs.py` 的 `PRESET_RULES`（由 `camwatch/db.py` 的 `_default_rules()` 载入）：
 
 | 规则 ID | 名称 | 触发 | 关联物 | 巡检/加密/窗口 | 送 VLM 帧数 | 冷却 | 级别 | 初筛 |
 |---|---|---|---|---|---:|---:|---|---|
@@ -788,36 +788,50 @@ CAMWATCH_VLM_KEEPALIVE_INTERVAL=0  # P5：VLM 期间不再续帧
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/api/health` | 运行模式 / 已装配组件 / 版本 |
+| GET | `/` | 单页管理界面 |
+| GET | `/api/health` | 运行模式 / 健康与组件状态（`components` 含 `contract_version`、实际生效 `impls`、`available`、`errors`）/ 预览与存储录制状态 / VLM 队列 / 版本 |
+| GET | `/api/health/alerts` | 健康告警（摄像头离线/画面卡死/VLM 不可达/磁盘水位） |
+| GET | `/api/status` | 各摄像头运行状态（含 per-rule、VLM 队列、通知策略态） |
+| GET | `/api/meta/defaults` | 新建规则默认 VLM 契约/提示词与预置规则 id 列表（来源 `rule_specs.py`） |
+| GET | `/api/schema/rules` | 规则字段元数据（类型/边界/联动 + 预置规则 + 默认契约） |
+| GET / PUT | `/api/dashboard` | 综合监控看板摄像头列表（最多 9 路）/ 保存 |
+| POST | `/api/pipeline/sync` | 手动同步配置 |
 | GET / POST | `/api/spaces` | 空间列表 / 创建 |
 | PUT / DELETE | `/api/spaces/{id}` | 更新 / 删除空间（仍有关联摄像头时返回 400） |
 | GET / POST | `/api/cameras` | 摄像头列表 / 创建 |
 | PUT / DELETE | `/api/cameras/{id}` | 更新 / 删除摄像头（删除级联清理事件/标注/漏报/证据图/片段/冷却） |
 | POST | `/api/cameras/{id}/probe` | 测试拉流（返回宽高/帧率） |
+| GET | `/api/cameras/{id}/snapshot` | 实时预览快照（JPEG） |
 | POST | `/api/cameras/{id}/start` | 启动管道 |
 | POST | `/api/cameras/{id}/stop` | 停止管道 |
+| POST | `/api/cameras/{id}/reset-cooldown` | 重置该摄像头全部规则冷却 |
 | POST | `/api/cameras/{id}/rules/{rule_id}/reset-cooldown` | 立即重置指定事件冷却（清内存与库记录，回到巡检） |
+| POST | `/api/onvif/discover` | 匿名扫描网段内 ONVIF 设备 |
+| POST | `/api/onvif/device-info` | 带鉴权读取并缓存 ONVIF 设备信息 |
+| POST | `/api/onvif/stream-uri` | 鉴权获取指定 ONVIF 设备的 RTSP 流地址 |
 | GET / POST | `/api/rules` | 规则列表 / 创建 |
 | PUT / DELETE | `/api/rules/{id}` | 更新 / 删除规则 |
 | GET | `/api/incidents?camera_id=&limit=200` | 事件列表（`limit` 1～1000） |
 | GET | `/api/incidents/search` | 事件分页筛选（摄像头/空间/规则/类型/级别/标注/复核态/时间范围） |
-| POST | `/api/incidents/{id}/annotation` | 人工标注（确认/误报/忽略/待复核，带历史时间线） |
+| GET | `/api/incidents/export.csv` | 事件导出（CSV） |
+| PATCH | `/api/incidents/{id}/note` | 更新事件备注 |
+| PATCH | `/api/incidents/{id}/annotation` | 人工标注（确认/误报/忽略/待复核，带历史时间线） |
+| GET | `/api/incidents/{id}/annotations` | 标注历史时间线 |
 | GET | `/api/incidents/{id}/frame` | 事件证据图（JPEG） |
 | GET | `/api/incidents/{id}/clip` | 事件录像片段（支持 Range 206 回放） |
+| POST | `/api/incidents/batch-annotate` | 批量标注 |
+| POST | `/api/incidents/batch-delete` | 按 id 批量删除并清理证据图/片段 |
 | DELETE | `/api/incidents` | 清空全部事件（清理证据图及 clips_dir 下全部回放片段） |
 | DELETE | `/api/incidents/{id}` | 删除事件（同步清理证据图/片段/标注） |
-| GET | `/api/incidents/export.csv` | 事件导出（CSV） |
-| POST / GET / DELETE | `/api/evaluation/miss-reports` | 漏报/负样本区间报告 |
+| POST / GET | `/api/evaluation/miss-reports` | 新增 / 查询漏报与负样本区间报告 |
+| DELETE | `/api/evaluation/miss-reports/{report_id}` | 删除指定漏报报告 |
 | GET | `/api/evaluation/summary` | 分层评估汇总（流式遍历，不一次性载入全部事件） |
 | GET | `/api/evaluation/export` | 评估集导出（csv/jsonl） |
-| GET | `/api/status` | 各摄像头运行状态（含 per-rule、VLM 队列、通知策略态） |
-| GET | `/api/health` | 健康检查（含 preview/storage/recording 状态） |
-| GET | `/api/health/alerts` | 健康告警（摄像头离线/画面卡死/VLM 不可达/磁盘水位） |
-| POST | `/api/pipeline/sync` | 手动同步配置 |
-| GET | `/api/faces` | 家人库（姓名 → 有效照片数） |
-| POST | `/api/faces` | 录入家人（JSON：`name` + `image_b64`） |
+| GET / POST | `/api/faces` | 家人库（姓名 → 有效照片数）/ 录入家人（JSON：`name` + `image_b64`） |
+| GET / DELETE | `/api/faces/photo/{name}/{filename}` | 读取 / 删除家人照片 |
 | POST | `/api/faces/reload` | 从目录重建人脸索引 |
-| GET | `/` | 单页管理界面 |
+| PUT | `/api/faces/rename` | 重命名家人 |
+| DELETE | `/api/faces/person/{name}` | 删除家人及其照片 |
 
 `PUT` 为局部更新：只覆盖请求中出现的字段，`id`、`created_at` 不可修改。
 
@@ -830,6 +844,9 @@ CAMWATCH_VLM_KEEPALIVE_INTERVAL=0  # P5：VLM 期间不再续帧
 ```bash
 cd app
 .venv/bin/python -m pytest -q
+.venv/bin/python -m ruff check .
+.venv/bin/python -m mypy camwatch
+# 当前基线（2026-12-23）：256 collected, 255 passed, 1 skipped（需要真实 MQTT broker 的 --live 用例）
 # 或指定文件：
 .venv/bin/python -m pytest -q tests/test_pipeline.py tests/test_pose_face.py \
   tests/test_prefetch_roi.py tests/test_recording.py tests/test_notify_policy.py \
@@ -888,10 +905,11 @@ cd app
 
 | 文档 | 内容 |
 |---|---|
-| `README.md` | 项目总览、快速开始、参数速查、目录结构、API 速查 |
+| `README.md` | 精简入口页：快速开始、功能与边界速览、目录结构、文档索引 |
 | `docs/REAL_MODE_SETUP.md` | 真实模式从零部署（安装、RTSP、Ollama、界面初始化、launchd 自启、检查清单） |
 | `docs/MEDIAMTX_GUIDE.md` | MediaMTX 推流/拉流、账号权限、Docker、录像、排错 |
 | `docs/OVERVIEW_AND_DEPLOY.md` | **统一项目总览、功能状态、部署与运维（现行口径）** |
+| `docs/PLUGIN_DEVELOPMENT.md` | 插件开发指南：公开契约与版本、六类扩展点、生命周期与许可 |
 | `docs/USAGE.md` | 本机操作速查：启停脚本、本地视频推流、emqx 告警订阅 |
 
-> 说明：早期文档中的"预置规则参数"为示例值，与代码略有出入；实际生效值以 `camwatch/db.py` 的 `_default_rules()` 为准（见本文 [6.6](#66-预置的-5-类规则代码实际默认值)）。
+> 说明：早期文档中的"预置规则参数"为示例值，与代码略有出入；代码初始默认值以 `camwatch/rule_specs.py` 的 `PRESET_RULES` 为唯一事实来源（`camwatch/db.py` 的 `_default_rules()` 仅负责载入，见本文 [6.6](#66-预置的-5-类规则代码实际默认值)）。
