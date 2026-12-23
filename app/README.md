@@ -12,7 +12,7 @@ OpenCV 拉流取帧 → YOLO 关联物检测 → 确定性初筛（姿态 / 人�
 
 - **平时低频巡检，命中后加密采样**：周期、窗口、送 VLM 帧数全部可在界面配置，保存即热更新。
 - **确定性初筛**：摔倒先用 `yolov8n-pose` 姿态几何确认倒地并持续确认；陌生人先与家人库人脸比对（需可选安装 insightface/onnxruntime），避免"有人就调 VLM"。
-- **本地优先**：VLM 走 OpenAI 兼容接口（推荐本地 Ollama `qwen2.5vl:7b`）；可启用预触发小图、ROI 裁剪、跨帧身份跟踪（默认关）、C1 运动触发、C2 候选先行（默认关）、C3 全局 VLM 队列（默认开）。
+- **本地优先**：VLM 走 OpenAI 兼容接口（推荐本地 Ollama `qwen2.5vl:7b`）；可启用预触发小图、ROI 裁剪、跨帧身份跟踪（默认关）、C1 运动触发（默认开）、C2 候选先行（默认关）、C3 全局 VLM 队列（默认开）。
 - **事件闭环**：事件检索/分页/CSV 导出、人工标注与批量标注、证据图、事件片段录像（ffmpeg，默认开）、通知策略（静默时段/去重/摘要）与 MQTT 发布、评估与漏报汇总、系统健康告警接口。
 - **8 个管理页面**：运行状态、综合监控看板（最多 9 路）、空间管理、摄像头（含 ONVIF 发现与实时预览）、事件规则、事件记录、评估与漏报、家人库。
 
@@ -30,14 +30,20 @@ OpenCV 拉流取帧 → YOLO 关联物检测 → 确定性初筛（姿态 / 人�
 
 完整状态表见 [docs/OVERVIEW_AND_DEPLOY.md §2](docs/OVERVIEW_AND_DEPLOY.md)。
 
+## 安全边界（使用前必读）
+
+- 默认只监听 `127.0.0.1`（`CAMWATCH_HOST`）；需要局域网访问时必须显式改监听地址，**并务必设置 `CAMWATCH_API_TOKEN`**，建议置于反向代理 + HTTPS 之后。
+- 应用**无多用户/角色体系、无 HTTPS 与 CSRF 防护**，`CAMWATCH_API_TOKEN` 是单一共享令牌；RTSP / VLM / MQTT 凭据以明文保存在 `.env` 中。
+- **仅适合本机或可信内网使用**，请勿直接暴露到公网。
+
 ## 快速开始
 
 ### 演示模式（无需摄像头与模型）
 
 ```bash
 cd app
-python3.11 -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
+python3.12 -m venv .venv && source .venv/bin/activate   # 需 Python 3.11/3.12，勿用系统默认 3.13
+pip install -e .                                      # 核心依赖，演示模式无需 YOLO/torch
 cp .env.example .env
 CAMWATCH_STUB=1 python -m camwatch.cli
 ```
@@ -55,6 +61,20 @@ python -m camwatch.cli --port 8080       # 默认只监听 127.0.0.1
 ```
 
 最小 `.env` 与摄像头/模型准备见 [docs/OVERVIEW_AND_DEPLOY.md §6、§9](docs/OVERVIEW_AND_DEPLOY.md)。
+
+### 以可安装包方式运行（二次开发 / 扩展组件）
+
+```bash
+cd app
+python3.12 -m venv .venv && source .venv/bin/activate   # 需 Python 3.11/3.12，勿用系统默认 3.13
+pip install -e .                       # 核心依赖，演示模式开箱即用
+pip install -e ".[vision,notify]"      # 真实模式：YOLO + ByteTrack 跟踪 + MQTT
+pip install -e ".[face]"               # 可选：人脸比对（insightface / onnxruntime）
+camwatch --check                       # 与 python -m camwatch.cli --check 等价
+camwatch
+```
+
+`requirements.txt` 保留为全量运行时依赖锁定，`requirements-dev.txt` 为轻量测试依赖；`pyproject.toml` 的可选依赖组与二者对齐。扩展组件见 `camwatch/registry.py`。
 
 ### 一键部署（Docker Compose：应用 + MediaMTX + Ollama + 可选 MQTT）
 
@@ -81,13 +101,15 @@ docker compose -f deploy/docker-compose.yml --env-file .env up -d --build
 ```
 app/
 ├── README.md                本入口
-├── requirements.txt         固定依赖（Python 3.11/3.12 推荐）
+├── pyproject.toml           可安装包定义与可选依赖组（core/vision/face/notify/dev）
+├── requirements.txt         全量运行时依赖锁定（Python 3.11/3.12）
+├── requirements-dev.txt     轻量测试依赖（CI 使用）
 ├── .env.example             全量配置模板（含注释）
 ├── mediamtx.yml             MediaMTX 示例配置（RTSP + HLS）
 ├── docs/                    统一总览与部署（OVERVIEW_AND_DEPLOY.md）及专题文档
 ├── deploy/                  Dockerfile / Compose / 部署环境变量模板
 ├── scripts/                 一键启动/停止、推流、探针、规则同步、人脸标定
-├── tests/                   pytest 测试（stub/合成流/临时目录，无需真实硬件）
+├── tests/                   pytest 测试（stub/合成流/临时目录，无需真实硬件；--live 除外）
 └── camwatch/
     ├── config.py + config_parts/   配置聚合与分片
     ├── models.py / db.py / rule_specs.py   领域模型、SQLite schema v2、规则单一来源
@@ -103,17 +125,19 @@ app/
 ```bash
 cd app
 .venv/bin/python -m pytest -q
-# 当前基线（2026-12-21）：220 collected, 219 passed, 1 skipped（需要真实 MQTT broker 的 --live 用例）
+# 当前基线（2026-12-23）：230 collected, 229 passed, 1 skipped（需要真实 MQTT broker 的 --live 用例）
+
+# 有本机 MQTT broker 时手动补跑 --live 回环（默认 127.0.0.1:60102，可用 CAMWATCH_MQTT_HOST/PORT 覆盖）
+.venv/bin/python tests/test_mqtt_notify.py --live
 ```
 
 ## 相关文档
 
 - **[docs/OVERVIEW_AND_DEPLOY.md](docs/OVERVIEW_AND_DEPLOY.md)** — 统一项目总览、功能状态、部署/配置/运维/安全与验收（现行口径）
 - [docs/USER_GUIDE.md](docs/USER_GUIDE.md) — 使用手册：界面、规则参数、完整配置、REST API、排查
-- [docs/P1_POSE_FACE.md](docs/P1_POSE_FACE.md) — 姿态/人脸初筛原理与验证
 - [docs/TRACK_ENABLED_GUIDE.md](docs/TRACK_ENABLED_GUIDE.md) — 跨帧身份跟踪开关说明
 - [docs/MEDIAMTX_GUIDE.md](docs/MEDIAMTX_GUIDE.md) — MediaMTX 推流/拉流/认证/录像指南
-- [docs/CAPACITY_ASSESSMENT.md](docs/CAPACITY_ASSESSMENT.md) — 容量评估
+- [docs/USAGE.md](docs/USAGE.md) — 本机操作速查：启停脚本、本地视频推流、emqx 告警订阅
 - [deploy/README.md](deploy/README.md) — Docker Compose 部署速查
 
-> 历史文档（`docs/PROJECT_SUMMARY.md`、`docs/USAGE.md`、`docs/REAL_MODE_SETUP.md` 等）仅作背景参考；与代码冲突时以统一文档和代码为准。
+> 旧版真实模式部署步骤见 `docs/REAL_MODE_SETUP.md`；与代码冲突时以 `docs/OVERVIEW_AND_DEPLOY.md` 和代码为准。

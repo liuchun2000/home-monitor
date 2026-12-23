@@ -220,9 +220,9 @@ def stranger_uncertain_prompt(
 # 通过 GET /api/schema/rules 暴露给前端/新客户端，作为「一个事件类型有哪些可配字段、
 # 各自类型/边界/联动」的权威来源。与 models.EventRule 的字段一一对应。
 #
-# 说明：当前前端 app.js 仍保留等价的硬编码（RULE_FIELDS / RULE_FIELD_LIMITS /
-# GATED_FIELDS），本 schema 是第一步——先建立权威端点，前端可渐进迁移；
-# 现在切换前端渲染会有回归风险，故保持一致但不改动前端。
+# 说明：前端 web/static/modules/rules.js 已在启动时通过 loadRuleDefaults()
+# 请求本端点，派生 RULE_FIELDS / RULE_FIELD_LIMITS / GATED_FIELDS / GATE_CONTROLS /
+# RULE_HINTS；本 schema 即规则字段元数据的单一事实来源。
 #
 # 每项：field=字段名，label=中文标签，type=控件类型，section=common/advanced，
 # limit=数值边界(可选)，gate=依赖开关/下拉(可选)。

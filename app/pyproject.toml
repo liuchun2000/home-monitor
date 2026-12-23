@@ -1,0 +1,54 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "camwatch"
+dynamic = ["version"]
+description = "自托管家庭监控应用：动态采样管道 + VLM 事件判定"
+readme = "README.md"
+# numpy==1.26.4 / opencv-python-headless==4.10.0.84 无 Python 3.13 的预编译 wheel，
+# 在 3.13 上会退化为源码编译并失败，因此显式限制上限
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "fastapi==0.115.6",
+    "uvicorn[standard]==0.34.0",
+    "pydantic==2.10.4",
+    "tzdata==2024.2",
+    "opencv-python-headless==4.10.0.84",
+    "numpy==1.26.4",
+    "httpx==0.28.1",
+    "pillow-heif==1.9.0",
+]
+
+[project.optional-dependencies]
+# 真实模式所需的 YOLO 检测/姿态与 ByteTrack 跟踪（AGPL-3.0 上游依赖）
+vision = ["ultralytics==8.3.70", "lapx==0.13.1"]
+# 可选人脸比对（模型许可需单独确认）
+face = ["insightface==0.7.3", "onnxruntime==1.20.1"]
+# 可选 MQTT 告警发布
+notify = ["paho-mqtt==2.1.0"]
+# 开发与测试（与 requirements-dev.txt 保持一致；核心依赖已随主包安装）
+dev = [
+    "pytest==9.2.0",
+    "pillow==13.0.0",
+    "pillow-heif==1.9.0",
+    "paho-mqtt==2.1.0",
+]
+
+[project.scripts]
+camwatch = "camwatch.cli:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "camwatch.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["camwatch*"]
+
+[tool.setuptools.package-data]
+camwatch = [
+    "web/index.html",
+    "web/static/*",
+    "web/static/modules/*",
+    "web/vendor/*",
+]

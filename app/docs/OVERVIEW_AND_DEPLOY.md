@@ -1,9 +1,9 @@
 # camwatch 项目总览与部署指南
 
 > **文档定位**：本文是项目总览、功能现状与部署方式的**唯一现行口径**。
-> 适用代码基线：`2026-12-21`（`camwatch.__version__ = 0.2.0`），全量测试 `220 collected / 219 passed / 1 skipped`（跳过项为需要真实 MQTT broker 的 `--live` 测试）。
+> 适用代码基线：`2026-12-23`（`camwatch.__version__ = 0.2.0`，单一来源见 `camwatch/__init__.py`），全量测试 `230 collected / 229 passed / 1 skipped`（跳过项为需要真实 MQTT broker 的 `--live` 测试）。
 >
-> 与 `README.md`、`PROJECT_SUMMARY.md`、`USAGE.md`、`REAL_MODE_SETUP.md`、`USER_GUIDE.md` 中旧内容冲突时，以**本文 + 当前代码**为准；`docs/` 下其余文档保留为专题/历史资料。
+> 与 `README.md`、`REAL_MODE_SETUP.md`、`USER_GUIDE.md` 中旧内容冲突时，以**本文 + 当前代码**为准；功能状态、安装与部署运维以本文为准，参数/配置/界面/API 以 `USER_GUIDE.md` 为准，本机脚本与现场操作以 `USAGE.md` 为准；`docs/` 下其余文档保留为专题资料。
 > 本文所有"状态"均按代码实际实现标注；"预置默认"与"线上库当前值"分开描述，避免把现场调过的参数当成代码默认。
 
 ---
@@ -212,12 +212,12 @@ flowchart LR
 | 项目 | 要求 / 建议 |
 |---|---|
 | 操作系统 | macOS / Linux（Docker 方式任意支持 Compose 的系统） |
-| Python | **建议 3.11 或 3.12**（当前自测环境 3.12.8；依赖固定 `numpy==1.26.4` 等，不建议 3.13） |
+| Python | **3.11 或 3.12**（`pyproject.toml` 约束 `>=3.11,<3.13`；当前自测环境 3.12.8；`numpy==1.26.4` 无 Python 3.13 预编译 wheel，3.13 下会源码编译失败） |
 | 内存 | 建议 ≥16 GB（本地 7B 视觉模型较吃内存） |
 | 存储 | 预留 DB、证据图、片段（默认上限 10GB）、家人库、模型权重、Ollama 模型空间 |
 | 外部命令 | `ffmpeg` 用于事件片段录像与本地推流脚本（缺失时录像自动停用，不影响主链路） |
 | 可选服务 | MediaMTX（推流中转/HLS 预览）、Ollama 或任意 OpenAI 兼容 VLM、MQTT broker（如 EMQX） |
-| 可选 Python 包 | `insightface==0.7.3` + `onnxruntime==1.20.1`（陌生人家人库比对）；`pillow-heif` 已在 requirements 中 |
+| 可选 Python 包 | `insightface==0.7.3` + `onnxruntime==1.20.1`（陌生人家人库比对）；`pillow-heif` 已在 requirements / `pyproject.toml` core 依赖中 |
 
 ### 5.2 端口约定
 
@@ -255,7 +255,7 @@ Docker Compose 中宿主机 `app/data/` 整体挂载到容器 `/app/data`，模�
 
 ```bash
 cd app
-python3.11 -m venv .venv
+python3.12 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
 pip install -r requirements.txt
@@ -269,6 +269,33 @@ pip install insightface==0.7.3 onnxruntime==1.20.1
 ```
 
 > 有 NVIDIA GPU 时先按 PyTorch 官方指引安装对应 CUDA 版 torch/torchvision，再装 requirements，避免被覆盖为 CPU 版；Apple Silicon 使用 `CAMWATCH_YOLO_DEVICE=cpu`。
+
+#### 可安装包方式（二次开发 / 扩展组件）
+
+`app/pyproject.toml` 提供标准包元数据、`camwatch` 命令行入口与分组依赖，与 `requirements.txt` / `requirements-dev.txt` 对齐：
+
+```bash
+cd app
+python3.12 -m venv .venv && source .venv/bin/activate
+pip install -e .                       # 核心依赖，演示模式开箱即用
+pip install -e ".[vision,notify]"      # 真实模式：YOLO + ByteTrack 跟踪 + MQTT
+pip install -e ".[face]"               # 可选：人脸比对（insightface / onnxruntime）
+pip install -e ".[dev]"                # 可选：pytest 等测试依赖
+camwatch --check                       # 与 python -m camwatch.cli --check 等价
+```
+
+`requirements.txt` 保留为全量运行时依赖锁定，`requirements-dev.txt` 为轻量测试依赖（不含 torch / ultralytics / insightface，供 CI 使用）。
+
+#### 组件扩展点（entry_points）
+
+`camwatch/registry.py` 提供 `register / resolve / available`：先查内置实现，再查 `importlib.metadata.entry_points(group="camwatch.components")`，注册名约定为 `<kind>.<name>`。第三方替换检测器只需在自己的包中声明：
+
+```toml
+[project.entry-points."camwatch.components"]
+detector.acme = "acme_camwatch:build_detector"
+```
+
+然后在 `.env` 设置 `CAMWATCH_DETECTOR_IMPL=acme`（工厂签名 `(settings) -> Detector`），无需修改 `camwatch/api/deps.py`。`CAMWATCH_VLM_IMPL` / `CAMWATCH_POSE_IMPL` / `CAMWATCH_FACE_IMPL` / `CAMWATCH_NOTIFIER_IMPL` 已同步到 `.env.example` 作为预留，当前版本仅 `detector_impl` 生效；装配异常会记录到 `component_errors` 并退回默认实现。
 
 ### 6.2 演示模式（无需摄像头/模型，约 5 分钟）
 
@@ -463,7 +490,7 @@ ffprobe -v error -rtsp_transport tcp \
 
 ## 10. 关键配置速查（代码默认值）
 
-完整清单见 `app/.env.example`（每项带注释）与 `docs/USER_GUIDE.md §8`。`.env` **只在同名环境变量未设置时生效**；相对路径基于启动工作目录（统一在 `app/` 下启动，即相对 `app/`，如 `data/camwatch.db` → `app/data/camwatch.db`）。以下为**代码内默认值**，与 `.env.example` 模板不同处已单独标注：
+完整清单见 `app/.env.example`（每项带注释）与 `docs/USER_GUIDE.md §8`；组件实现选择 `CAMWATCH_*_IMPL` 见 [§6.1 组件扩展点](#61-安装)。`.env` **只在同名环境变量未设置时生效**；相对路径基于启动工作目录（统一在 `app/` 下启动，即相对 `app/`，如 `data/camwatch.db` → `app/data/camwatch.db`）。以下为**代码内默认值**，与 `.env.example` 模板不同处已单独标注：
 
 | 配置 | 默认值 | 说明 |
 |---|---|---|
@@ -587,7 +614,7 @@ WantedBy=multi-user.target
 cd app
 .venv/bin/python -m camwatch.cli --check
 .venv/bin/python -m pytest -q
-# 当前基线（2026-12-21）：220 collected, 219 passed, 1 skipped（MQTT live 用例）
+# 当前基线（2026-12-23）：230 collected, 229 passed, 1 skipped（MQTT live 用例）
 ```
 
 真实模式链路验收顺序：流可达（测试流/ffprobe）→ 采样帧增长 → YOLO 命中增长 → 触发加密采样 → VLM 调用与事件落库 → 证据图/片段/标注/通知符合配置 → 健康接口无持续告警。准确率建议用「评估与漏报」页记录人工确认与漏报区间后按分层指标实测，不达标不建议作为唯一安全报警器。
@@ -615,12 +642,10 @@ cd app
 | **`docs/OVERVIEW_AND_DEPLOY.md`（本文）** | **唯一现行总览 + 功能状态 + 部署/运维口径** |
 | `README.md` | 精简入口页，指向本文与专题文档 |
 | `docs/USER_GUIDE.md` | 使用手册：界面、规则参数、完整配置表、REST API、排查 |
-| `docs/P1_POSE_FACE.md` | 姿态/人脸初筛原理、参数、验证与已知限制 |
 | `docs/TRACK_ENABLED_GUIDE.md` | 跨帧身份跟踪开关、作用域、参数与回退 |
 | `docs/MEDIAMTX_GUIDE.md` | MediaMTX 推流/拉流、认证、Docker、录像与排错 |
-| `docs/CAPACITY_ASSESSMENT.md` | 容量与硬件评估参考 |
-| `docs/REAL_MODE_SETUP.md`、`docs/USAGE.md` | 历史照做版部署/操作文档（部分内容已过时，以本文和代码为准） |
-| `docs/PROJECT_SUMMARY.md` | 已归档的历史方案摘要，指向本文 |
-| `docs/PERSON_RECOGNITION_PLAN.md`、`docs/face_baseline_report.md`、`docs/ASSESSMENT_2026-12-13.md` | 专题方案/评估记录（历史上下文） |
+| `docs/REAL_MODE_SETUP.md` | 真实模式部署专题（照做版，部分内容可能滞后，安装口径以本文 §6.1 为准） |
+| `docs/USAGE.md` | 本机操作速查：启停脚本、本地视频推流、emqx 告警订阅（安装/参数/排错见本文与 `USER_GUIDE.md`） |
+| `deploy/README.md` | Docker Compose 部署速查 |
 
 **维护规则**：代码改动影响功能状态、默认配置、接口、部署步骤时，同步更新本文；如与旧文档冲突，优先修本文并在旧文档标注/收敛，不新增并行口径。

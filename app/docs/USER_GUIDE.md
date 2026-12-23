@@ -1,6 +1,6 @@
 # camwatch 使用文档
 
-> 适用版本：camwatch 0.2.0（见 `camwatch/api/main.py` 中 `FastAPI(version=...)`）。
+> 适用版本：camwatch 0.2.0（单一来源见 `camwatch/__init__.py` 的 `__version__`，`FastAPI` 与 `/api/system` 均引用它）。
 > 本文按**项目代码**与现有文档整理，配置项、规则字段、预置规则参数、API 路径均与代码一致。
 > 若与早期文档中的示例值冲突，以本文（及 `camwatch/config.py`、`camwatch/db.py`、`camwatch/rule_specs.py`）为准；
 > 项目总览、功能状态与部署以 [`OVERVIEW_AND_DEPLOY.md`](OVERVIEW_AND_DEPLOY.md) 为准。
@@ -13,6 +13,7 @@
 2. [核心工作原理](#2-核心工作原理)
 3. [快速开始](#3-快速开始)
 4. [安装与部署](#4-安装与部署)
+   - [4.6 二次开发：可安装包与组件扩展](#46-二次开发可安装包与组件扩展)
 5. [管理界面使用](#5-管理界面使用)
 6. [事件规则与采样参数](#6-事件规则与采样参数)
 7. [家人库（陌生人判定）](#7-家人库陌生人判定)
@@ -115,7 +116,7 @@ flowchart LR
 
 ```bash
 cd app
-python3 -m venv .venv && source .venv/bin/activate
+python3.12 -m venv .venv && source .venv/bin/activate   # 需 Python 3.11/3.12，勿用 3.13
 pip install -r requirements.txt
 cp .env.example .env
 CAMWATCH_STUB=1 python -m camwatch.cli
@@ -139,9 +140,9 @@ CAMWATCH_STUB=1 python -m camwatch.cli
 
 ### 4.1 环境与依赖
 
-- 常开的 macOS / Linux 主机，Python 3.10+；建议 16 GB 内存（本地 7B 视觉模型较吃内存）。
+- 常开的 macOS / Linux 主机，Python **3.11 或 3.12**（`pyproject.toml` 约束 `>=3.11,<3.13`；`numpy==1.26.4` 无 3.13 预编译 wheel，勿用系统默认 3.13）；建议 16 GB 内存（本地 7B 视觉模型较吃内存）。
 - 摄像头与主机网络可达，优先 H.264 编码。
-- 依赖固定在 `requirements.txt`：
+- 依赖固定在 `requirements.txt`（同时也登记在 `pyproject.toml` 的 `core` / `vision` / `face` / `notify` / `dev` 分组中）：
 
 | 包 | 版本 | 用途 |
 |---|---|---|
@@ -157,7 +158,7 @@ CAMWATCH_STUB=1 python -m camwatch.cli
 
 ```bash
 cd app
-python3 -m venv .venv && source .venv/bin/activate
+python3.12 -m venv .venv && source .venv/bin/activate
 python -m pip install --upgrade pip
 pip install -r requirements.txt
 cp .env.example .env
@@ -165,6 +166,7 @@ python -c "import cv2, fastapi, pydantic, ultralytics, httpx; print('deps ok')"
 ```
 
 > 有 NVIDIA GPU 时，先按 PyTorch 官方指引装好 CUDA 版 torch/torchvision，再执行 pip install，避免被覆盖为 CPU 版。Apple Silicon 目前用 `CAMWATCH_YOLO_DEVICE=cpu`。
+> 仅跑测试/CI 可改用 `pip install -r requirements-dev.txt`（轻量依赖，不含 torch / ultralytics / insightface）；二次开发与扩展组件见 [4.6](#46-二次开发可安装包与组件扩展)。
 
 ### 4.2 配置 `.env`
 
@@ -315,6 +317,31 @@ python -m camwatch.cli --port 8080                    # 正式启动（默认只
 打开 http://127.0.0.1:8080 （局域网其他设备用 `http://camwatch主机IP:8080`）。停止按 `Ctrl+C`。
 
 首次启动会创建 `data/camwatch.db`、`data/evidence/`，以及按需下载的权重文件。
+
+### 4.6 二次开发：可安装包与组件扩展
+
+`app/pyproject.toml` 让 camwatch 可作为标准 Python 包安装，并提供 `camwatch` 命令行入口：
+
+```bash
+cd app
+python3.12 -m venv .venv && source .venv/bin/activate
+pip install -e .                       # 核心依赖，演示模式开箱即用
+pip install -e ".[vision,notify]"      # 真实模式：YOLO + ByteTrack 跟踪 + MQTT
+pip install -e ".[face]"               # 可选：人脸比对（insightface / onnxruntime）
+pip install -e ".[dev]"                # 可选：pytest 等测试依赖
+camwatch --check                       # 与 python -m camwatch.cli --check 等价
+```
+
+`requirements.txt` 是全量运行时依赖锁定，`requirements-dev.txt` 是轻量测试依赖（供 CI 使用），两者的版本与 `pyproject.toml` 分组保持一致；版本号统一取自 `camwatch/__init__.py` 的 `__version__`。
+
+替换检测器无需修改 `camwatch/api/deps.py`：`camwatch/registry.py` 先查内置实现，再查 `importlib.metadata.entry_points(group="camwatch.components")`，注册名约定为 `<kind>.<name>`。第三方包声明：
+
+```toml
+[project.entry-points."camwatch.components"]
+detector.acme = "acme_camwatch:build_detector"
+```
+
+再在 `.env` 设置 `CAMWATCH_DETECTOR_IMPL=acme`（工厂签名 `(settings) -> Detector`）。`CAMWATCH_VLM_IMPL` / `CAMWATCH_POSE_IMPL` / `CAMWATCH_FACE_IMPL` / `CAMWATCH_NOTIFIER_IMPL` 已在 `.env.example` 预留，当前版本仅 `detector_impl` 生效；装配失败会记入 `component_errors` 并退回默认实现。验收用例见 `tests/test_registry.py`。
 
 ---
 
@@ -536,7 +563,7 @@ python -m camwatch.cli --port 8080                    # 正式启动（默认只
 - `CAMWATCH_VLM_QUEUE_WAIT_TIMEOUT`（默认 240s）给 `fut.result()` 加排队等待上限，超时返回可重试的 `queue_timeout` 并取消该次提交，避免"8 个等待位 × 100s"的不可见长挂起。`CAMWATCH_VLM_BACKLOG_STREAK`（默认 4）控制连续上升告警阈值。
 - 关于"批量"：Ollama 的 batch 是 token 级内部概念，应用层没有跨请求 batch；应用层能控的是"每请求帧数"（`vlm_max_frames` + 按实际 prompt 长度/参考照数量动态计算的 `frame_limit`，提交前主动抽帧、客户端内再兜底一次）。C3 的收益是**并发恒定**而非批量合并。
 
-> C1/C2/C3 源于 `ASSESSMENT_2026-12-13.md` 的延迟改造路线（C1→C2→C3 顺序评估）。C1/C2 仍是规则/全局可选开关；C3 现默认开启，可按部署规模关闭。
+> C1/C2/C3 对应 VLM 延迟改造路线的三个阶段（C1→C2→C3 顺序评估）。C1/C2 仍是规则/全局可选开关；C3 现默认开启，可按部署规模关闭。
 
 **本轮 1–5 项增强（可观测性 / 契约 / 人脸 / 时间 / 并发）**：
 - **VLM JSON 契约**：`vision/vlm.py` 对字符串布尔、数字/百分号置信度、中文/别名字段、数组包裹、markdown 与并列多 JSON 对象统一归一化；按 `vlm_schema` 校验；"契约不匹配"独立为 `contract_mismatch`（确定性、不重试、显性日志 + 降级态），不再与"模型判未命中"混在一起。管理页高级配置新增「判定命中值」「置信字段」「VLM 输出 Schema」，保存时做联动校验；后端 `EventRule` 同样校验字段必须在 `properties` 中。
@@ -728,6 +755,11 @@ curl -s localhost:8080/api/faces | python3 -m json.tool
 | `CAMWATCH_LOG_BACKUP_COUNT` | `5` | 保留备份个数上限 |
 | `CAMWATCH_LOG_TOTAL_MAX_BYTES` | `52428800` | 所有日志文件总大小上限 |
 | `CAMWATCH_STUB` | 未设置 | 设为 `1` 启用演示模式 |
+| `CAMWATCH_DETECTOR_IMPL` | 空（默认 `yolo`） | 组件扩展点：第三方通过 `camwatch.components` entry_points 注册的检测器名（当前已生效，见 [4.6](#46-二次开发可安装包与组件扩展)） |
+| `CAMWATCH_VLM_IMPL` | 空（默认 `openai_compatible`） | 预留组件扩展点 |
+| `CAMWATCH_POSE_IMPL` | 空（默认 `yolo`） | 预留组件扩展点 |
+| `CAMWATCH_FACE_IMPL` | 空（默认 `insightface`） | 预留组件扩展点 |
+| `CAMWATCH_NOTIFIER_IMPL` | 空（默认 `mqtt`） | 预留组件扩展点 |
 
 回滚 P1 增强无需改代码：
 
@@ -856,9 +888,7 @@ cd app
 | `README.md` | 项目总览、快速开始、参数速查、目录结构、API 速查 |
 | `docs/REAL_MODE_SETUP.md` | 真实模式从零部署（安装、RTSP、Ollama、界面初始化、launchd 自启、检查清单） |
 | `docs/MEDIAMTX_GUIDE.md` | MediaMTX 推流/拉流、账号权限、Docker、录像、排错 |
-| `docs/P1_POSE_FACE.md` | 姿态/人脸初筛原理、参数、验证方法、已知限制、回滚 |
 | `docs/OVERVIEW_AND_DEPLOY.md` | **统一项目总览、功能状态、部署与运维（现行口径）** |
-| `docs/PROJECT_SUMMARY.md` | 已归档，指向统一文档 |
-| `docs/CAPACITY_ASSESSMENT.md` | 容量评估 |
+| `docs/USAGE.md` | 本机操作速查：启停脚本、本地视频推流、emqx 告警订阅 |
 
 > 说明：早期文档中的"预置规则参数"为示例值，与代码略有出入；实际生效值以 `camwatch/db.py` 的 `_default_rules()` 为准（见本文 [6.6](#66-预置的-5-类规则代码实际默认值)）。
