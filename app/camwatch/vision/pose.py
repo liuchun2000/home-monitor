@@ -269,7 +269,7 @@ class YoloPoseEstimator:
         for i in range(len(data_all)):
             row = data_all[i]
             try:
-                row = row.cpu().numpy() if hasattr(row, "cpu") else np.asarray(row)  # type: ignore[union-attr]
+                row = row.cpu().numpy() if hasattr(row, "cpu") else np.asarray(row)
             except Exception:  # noqa: BLE001
                 continue
             # 无检测时 ultralytics 可能给出空关键点张量（如 shape (0,51)），
@@ -278,7 +278,8 @@ class YoloPoseEstimator:
                 continue
             if boxes_obj is not None and i < len(boxes_obj):
                 try:
-                    bbox = tuple(float(v) for v in boxes_obj.xyxy[i].tolist())
+                    x1, y1, x2, y2 = (float(v) for v in boxes_obj.xyxy[i].tolist())
+                    bbox = (x1, y1, x2, y2)
                 except Exception:  # noqa: BLE001
                     bbox = self._bbox_from_kpts(row)
             else:

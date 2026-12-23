@@ -140,7 +140,7 @@ class SharedFrameSource:
     def _motion_thumbnail(self, frame: Any) -> Any:
         """帧差用的小缩略图：灰度化 + 缩到 motion_diff_width，最小化 CPU。"""
         try:
-            import cv2  # type: ignore
+            import cv2
             import numpy as np
             h, w = frame.shape[:2]
             if w > self.motion_diff_width:
@@ -223,7 +223,7 @@ class SharedFrameSource:
 
     def _stream_health(self) -> dict[str, Any]:
         """兼容 VideoStream.health 属性和测试假流的 health() 方法。"""
-        raw = getattr(self.stream, "health", None)
+        raw: Any = getattr(self.stream, "health", None)
         try:
             value = raw() if callable(raw) else raw
             return dict(value or {})
@@ -258,8 +258,11 @@ class SharedFrameSource:
         if capture_ts < self._next_prefetch:
             return
         interval = 1.0 / self.prefetch_fps
-        thumb = self._thumbnail(frame)
-        self.thumb_ring.add(capture_ts, thumb, source="prefetch")
+        # 构造时 prefetch_enabled 已保证两者非空；这里仅作类型收窄
+        thumb_ring, thumbnail = self.thumb_ring, self._thumbnail
+        if thumb_ring is None or thumbnail is None:
+            return
+        thumb_ring.add(capture_ts, thumbnail(frame), source="prefetch")
         with self._lock:
             self._prefetch_frames += 1
         # 以实际节拍为基准，慢机器上不补生成积压的小图。

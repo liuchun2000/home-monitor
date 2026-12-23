@@ -77,7 +77,7 @@ def _patch_skimage_similarity_estimate() -> None:
         if getattr(est_method, "_camwatch_patched", False):
             return
 
-        def _estimate(self, src, dst, *args, **kwargs):  # type: ignore[no-untyped-def]
+        def _estimate(self, src, dst, *args, **kwargs):
             est = SimilarityTransform.from_estimate(src, dst, *args, **kwargs)
             # from_estimate 返回 FailedEstimation 时布尔值为 False；成功时把
             # 参数写回原实例，保持旧 estimate 的副作用语义（self.params 被更新）。
@@ -86,7 +86,9 @@ def _patch_skimage_similarity_estimate() -> None:
             return bool(est)
 
         _estimate._camwatch_patched = True  # type: ignore[attr-defined]
-        SimilarityTransform.estimate = _estimate  # type: ignore[assignment]
+        # 用 setattr 绕过 method-assign 检查：skimage 有类型标注，但 CI 未安装时退化为 Any，
+        # 直接赋值会让 type: ignore 在两种环境下一边失效（unused-ignore）一边必需。
+        setattr(SimilarityTransform, "estimate", _estimate)
     except Exception as exc:  # noqa: BLE001 - 补丁失败不应阻止人脸功能
         logger.debug("skimage SimilarityTransform.estimate 补丁跳过: %s", exc)
 

@@ -163,8 +163,8 @@ class StubDetector:
         if not item:
             return []
         if isinstance(item[0], str):
-            return [Detection(str(c), 0.9) for c in item]  # type: ignore[union-attr]
-        return list(item)  # type: ignore[arg-type]
+            return [Detection(str(c), 0.9) for c in item]
+        return list(item)
 
     def track(self, frame: Any, *, persist: bool = True, tracker: str = "bytetrack.yaml") -> list[Detection]:
         """测试桩：与 detect() 同脚本返回；脚本里带 track_id 的 Detection 原样透传。"""

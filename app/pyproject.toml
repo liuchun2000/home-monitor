@@ -31,6 +31,8 @@ notify = ["paho-mqtt==2.1.0"]
 # 开发与测试（与 requirements-dev.txt 保持一致；核心依赖已随主包安装）
 dev = [
     "pytest==9.2.0",
+    "pytest-cov==7.1.0",
+    "coverage==7.18.0",
     "pillow==13.0.0",
     "pillow-heif==1.9.0",
     "paho-mqtt==2.1.0",
@@ -79,8 +81,31 @@ follow_imports = "silent"
 warn_unused_ignores = true
 exclude = [
     "camwatch/pipeline/",
-    "camwatch/vision/",
-    "camwatch/streaming/",
     "camwatch/api/routes/",
     "tests/",
+]
+
+# 无 py.typed 的可选重依赖（延迟导入、运行时可缺）：第三方无类型信息，按 Any 处理。
+[[tool.mypy.overrides]]
+module = ["ultralytics.*", "insightface.*", "onnxruntime.*"]
+ignore_missing_imports = true
+
+# 覆盖率：统计 camwatch 包的分支覆盖；只在 CI / 显式 --cov 时启用，本地 pytest 不默认加载
+[tool.coverage.run]
+source = ["camwatch"]
+branch = true
+omit = [
+    "camwatch/web/*",
+    "camwatch/__main__.py",
+]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+precision = 1
+exclude_also = [
+    "pragma: no cover",
+    "if TYPE_CHECKING:",
+    "if __name__ == .__main__.:",
+    "@overload",
 ]

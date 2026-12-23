@@ -40,7 +40,7 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 try:
-    import cv2  # type: ignore
+    import cv2
 except ImportError:  # pragma: no cover - 允许无 opencv 环境下导入本包做自测
     cv2 = None  # type: ignore[assignment]
 
