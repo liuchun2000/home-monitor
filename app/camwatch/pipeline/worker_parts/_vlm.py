@@ -295,52 +295,72 @@ class VlmMixin(VlmFallbackMixin):
             self._finish_probe(rt, verdict)
             return
         if verdict.error:
-            # 队列满/排队超时是全局资源竞争（常见于另一摄像头正在长时间推理），
-            # 不是本规则的事件冷却。保留原窗口并稍后重试，绝不让 A 的事件把 B 静默掉。
-            if verdict.error_class in {"queue_full", "queue_timeout"}:
-                self._wait_for_vlm_resource(rt, verdict, now)
-                return
-            rt.vlm_errors += 1
-            retry_s = float(self.settings.vlm_error_retry_s)
-            self._update_status(error=f"VLM 错误: {verdict.error}", vlm_failure=True)
-            logger.warning(
-                "VLM 请求失败 camera=%s rule=%s 第%d次 [%s]: %s",
-                self.camera.id, rule.id, rt.vlm_errors,
-                verdict.error_class or "unknown", verdict.error,
-            )
-            # 块①：错误分类 + 有限重试。确定性错误或重试耗尽 → 直接硬失败，
-            # 不重走门控、不重发候选，候选记录标记 failed，避免 pending 悬挂与刷屏。
-            classify = bool(self.settings.vlm_error_classify)
-            if classify and not verdict.error_class:
-                # 直接构造的 verdict（如测试/重试提交失败）没有分类信息，现场补分类。
-                retryable, eclass = classify_vlm_error(verdict.error)
-                verdict.retryable, verdict.error_class = retryable, eclass
-            retryable = (not classify) or verdict.retryable
-            max_retries = int(self.settings.vlm_max_retries)
-            if retryable and rt.vlm_errors <= max_retries:
-                # 有缓存帧 → 到期对同一窗口重试；无缓存帧（如测试直接构造失败）→
-                # 仍走短 COOLDOWN 兼容旧行为，到期回巡检。
-                can_retry_frames = bool(rt.retry_frames)
-                rt.retry_pending = can_retry_frames
-                # 短重试冷却不写库：重试帧在内存，跨进程恢复没有意义；
-                # 但同进程重建时迁移它无害（新 runtime 无 retry_pending，到期直接回巡检）。
-                self._set_cooldown(rt, retry_s, now=now, persist=False)
-                with self._status_lock:
-                    self._status.vlm_retries += 1
-                self._set_rule_state(
-                    rt, PipelineState.COOLDOWN,
-                    f"VLM 瞬态失败（{verdict.error_class or 'unknown'}，第 {rt.vlm_errors} 次），"
-                    f"{retry_s:.1f}s 后{'重试同一帧窗口' if can_retry_frames else '重试'}："
-                    f"{verdict.error[:100]}",
-                )
-            else:
-                self._hard_fail_vlm(rt, verdict)
+            self._finish_vlm_error(rt, verdict, now)
             return
 
         rt.retry_pending = False
         rt.vlm_errors = 0
         self._update_status(vlm_failure=False)
         face_note = rt.gate_notes.get("face") or {}
+        verdict = self._apply_face_override(rt, verdict, face_note)
+        self._log_vlm_verdict(rt, verdict, face_note)
+        if rt.candidate_incident_id:
+            # C2：先发的候选事件按 VLM 复核结果更新，不再新建事件（避免重复告警）。
+            hit = self._reconcile_candidate(rt, verdict)
+            rt.candidate_incident_id = ""
+        else:
+            hit = self._handle_verdict(rt, verdict)
+        self._apply_vlm_outcome(rt, rule, verdict, face_note, hit, now)
+
+    def _finish_vlm_error(self, rt: RuleRuntime, verdict: VlmVerdict, now: float) -> None:
+        """处理 VLM 失败：队列竞争转为资源等待，其余按错误分类决定重试或硬失败。"""
+        rule = rt.rule
+        # 队列满/排队超时是全局资源竞争（常见于另一摄像头正在长时间推理），
+        # 不是本规则的事件冷却。保留原窗口并稍后重试，绝不让 A 的事件把 B 静默掉。
+        if verdict.error_class in {"queue_full", "queue_timeout"}:
+            self._wait_for_vlm_resource(rt, verdict, now)
+            return
+        rt.vlm_errors += 1
+        retry_s = float(self.settings.vlm_error_retry_s)
+        self._update_status(error=f"VLM 错误: {verdict.error}", vlm_failure=True)
+        logger.warning(
+            "VLM 请求失败 camera=%s rule=%s 第%d次 [%s]: %s",
+            self.camera.id, rule.id, rt.vlm_errors,
+            verdict.error_class or "unknown", verdict.error,
+        )
+        # 块①：错误分类 + 有限重试。确定性错误或重试耗尽 → 直接硬失败，
+        # 不重走门控、不重发候选，候选记录标记 failed，避免 pending 悬挂与刷屏。
+        classify = bool(self.settings.vlm_error_classify)
+        if classify and not verdict.error_class:
+            # 直接构造的 verdict（如测试/重试提交失败）没有分类信息，现场补分类。
+            retryable, eclass = classify_vlm_error(verdict.error)
+            verdict.retryable, verdict.error_class = retryable, eclass
+        retryable = (not classify) or verdict.retryable
+        max_retries = int(self.settings.vlm_max_retries)
+        if retryable and rt.vlm_errors <= max_retries:
+            # 有缓存帧 → 到期对同一窗口重试；无缓存帧（如测试直接构造失败）→
+            # 仍走短 COOLDOWN 兼容旧行为，到期回巡检。
+            can_retry_frames = bool(rt.retry_frames)
+            rt.retry_pending = can_retry_frames
+            # 短重试冷却不写库：重试帧在内存，跨进程恢复没有意义；
+            # 但同进程重建时迁移它无害（新 runtime 无 retry_pending，到期直接回巡检）。
+            self._set_cooldown(rt, retry_s, now=now, persist=False)
+            with self._status_lock:
+                self._status.vlm_retries += 1
+            self._set_rule_state(
+                rt, PipelineState.COOLDOWN,
+                f"VLM 瞬态失败（{verdict.error_class or 'unknown'}，第 {rt.vlm_errors} 次），"
+                f"{retry_s:.1f}s 后{'重试同一帧窗口' if can_retry_frames else '重试'}："
+                f"{verdict.error[:100]}",
+            )
+        else:
+            self._hard_fail_vlm(rt, verdict)
+
+    def _apply_face_override(
+        self, rt: RuleRuntime, verdict: VlmVerdict, face_note: dict[str, Any]
+    ) -> VlmVerdict:
+        """明确陌生人区：VLM 判未命中时按人脸结论兜底为命中（保留原判审计）。"""
+        rule = rt.rule
         # 明确陌生人区：人脸是铁证，VLM 无权推翻身份判断。若 VLM 仍以"是家庭成员"
         # 之类理由判未命中，按人脸结论兜底为命中事件，同时保留 VLM 原判供审计。
         if (
@@ -384,6 +404,13 @@ class VlmMixin(VlmFallbackMixin):
                 "sim=%.2f < 确认线 %.2f，VLM 原 reason=%s",
                 self.camera.name, rule.name, sim_val, ceiling, vlm_reason,
             )
+        return verdict
+
+    def _log_vlm_verdict(
+        self, rt: RuleRuntime, verdict: VlmVerdict, face_note: dict[str, Any]
+    ) -> None:
+        """落最终判定日志与人脸/姿态门控依据（含一致性标记）。"""
+        rule = rt.rule
         # 命中/未命中都打印最终判定结果：之前 _set_rule_state 只更新内存状态不写日志，
         # 导致"放行 VLM 后看不到任何结果"。这里把判定、置信度、门控依据（人脸匹配到谁）、
         # 送检帧数与耗时一次性落到日志，方便判断是模型判断、阈值还是人脸初筛的问题。
@@ -406,12 +433,17 @@ class VlmMixin(VlmFallbackMixin):
             face_note.get("known", "N/A"), sim_text, matched_names, agreement, gates,
             verdict.reason or "(空)", pose_text,
         )
-        if rt.candidate_incident_id:
-            # C2：先发的候选事件按 VLM 复核结果更新，不再新建事件（避免重复告警）。
-            hit = self._reconcile_candidate(rt, verdict)
-            rt.candidate_incident_id = ""
-        else:
-            hit = self._handle_verdict(rt, verdict)
+
+    def _apply_vlm_outcome(
+        self,
+        rt: RuleRuntime,
+        rule: Any,
+        verdict: VlmVerdict,
+        face_note: dict[str, Any],
+        hit: bool,
+        now: float,
+    ) -> None:
+        """按命中/未命中设置冷却与状态（含未命中退避）。"""
         if hit:
             self._set_cooldown(rt, rule.cooldown_s, now=now)
             self._set_rule_state(
@@ -450,7 +482,6 @@ class VlmMixin(VlmFallbackMixin):
                     f"判定未命中 conf={verdict.confidence:.2f}，回到巡检（不冷却）"
                     + ("（候选标记 false_positive）" if rule.candidate_first else ""),
                 )
-
 
     def _wait_for_vlm_resource(
         self, rt: RuleRuntime, verdict: VlmVerdict, now: float,
