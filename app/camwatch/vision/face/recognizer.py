@@ -1,216 +1,13 @@
-"""人脸比对：陌生人判定的确定性初筛。
-
-为什么不让 VLM 判"是不是陌生人"：
-  VLM 只能就着当前几帧说"这个人看起来不像家庭成员"。它没有记忆、
-  换个角度就换结论，也没法回答"这是不是上周来过的阿姨"。
-  能跨天稳定的只有人脸向量比对：
-    家人先入库 → 每次检出 person 就比对人脸 → 最高相似度低于阈值才算陌生人。
-
-实现选 insightface(buffalo_l) + onnxruntime：
-  检测 + 5 点对齐 + 512 维 embedding，归一化后余弦相似度即可，
-  不需要训练、不需要联网，家人照片放目录里就行。
-
-家人库布局（CAMWATCH_FACE_DIR，默认 data/known_faces）：
-  data/known_faces/爸爸/*.jpg
-  data/known_faces/妈妈/*.jpg
-  data/known_faces/奶奶/*.jpg
-  一个姓名 = 一个子目录；同一人多张照片会取平均，比单张稳。
-
-阈值（CAMWATCH_FACE_THRESHOLD，默认 0.45）：
-  buffalo_l 的 cosine 相似度经验值——同人同场景 0.6~0.9，同人不同角度 0.4~0.7，
-  不同人通常 <0.3。0.45 是"宁可放过也不误报"的保守取法，
-  如果家人经常被认成陌生人，调低；如果陌生人被认成家人，调高。
-
-可比对门槛（原来硬编码，现均可配）：
-  CAMWATCH_FACE_MIN_PX（48）        脸短边下限；监控远景脸常达不到，是被跳过的主因
-  CAMWATCH_FACE_DET_THRESHOLD（0.5） 检测置信度下限
-  CAMWATCH_ROI_MIN_SIDE（256）/ MAX_SCALE（4.0）  第一层人框 ROI 的放大目标
-
-二次增强放大（CAMWATCH_ROI_FACE_BOOST，默认 1 开启）：
-  远景小脸即便做过人框 ROI 仍可能 < min_face_px。开启后对检出的小脸再紧裁、
-  放大到 BOOST_MIN_SIDE（192）后重新检测，让脸达到可比对比的像素。
-  BOOST_TRIGGER_PX（96）：短边小于此值才触发二次放大，避免对清晰大脸无意义重采样。
-  关掉开关即回退到"单次 ROI + 硬门槛过滤"的旧行为。
-
-相似度地板（CAMWATCH_FACE_MIN_SIMILARITY，默认 0.10）：
-  防止"极低相似度被当成铁证陌生人"。insightface 对非人脸纹理（杂物/花纹/背景）
-  也会硬挤出一张脸和 embedding，这种向量与家人库几乎正交（实测 0.01~0.04），
-  但门控原本只看"是否低于阈值"，越低越判陌生人 —— 于是画面无人的误检被当成
-  最强证据直接告警。真实陌生人的余弦相似度也可能低于 0.10，不能一概丢弃。
-  地板只用于"原帧尺寸不足 min_face_px、靠 ROI 放大才达到比对尺寸"的脸，拦截
-  小纹理误检；原帧尺寸与检测置信度已达标的脸仍保留并参与身份判定。
-  设 0 可关闭地板（旧行为）。
-"""
+"""InsightFaceRecognizer：insightface 封装（懒加载 + 家人库内存索引 + ROI/二次放大）。"""
 
 from __future__ import annotations
 
-import logging
 import threading
-from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import Any
 
-logger = logging.getLogger(__name__)
-
-
-def _patch_skimage_similarity_estimate() -> None:
-    """从源头消除 insightface 触发的 skimage `estimate` 弃用警告。
-
-    根因：insightface 的 face_align.estimate_norm() 调用
-    ``skimage.transform.SimilarityTransform().estimate(src, dst)``，而 skimage
-    0.26 起把实例方法 ``estimate`` 标记为弃用，改用类方法 ``from_estimate``。
-    每次首次人脸比对都会往 stderr 打一条 FutureWarning，看起来像启动报错。
-
-    这里不抑制警告、也不改第三方库文件（升级会被覆盖），而是把被弃用的
-    ``estimate`` 实现替换为转调 ``from_estimate``——两者算出的 3x3 变换矩阵
-    完全等价（实测差异 0.0），且新 API 不会触发弃用警告。所有调用方
-    （包括 insightface 内部）自动受益。若未来 skimage 移除该方法则跳过补丁。
-    """
-    try:
-        from skimage.transform import SimilarityTransform
-
-        est_method = getattr(SimilarityTransform, "estimate", None)
-        from_est = getattr(SimilarityTransform, "from_estimate", None)
-        if est_method is None or from_est is None:
-            return
-        # 已打过补丁（幂等，避免 reload 重复包裹）
-        if getattr(est_method, "_camwatch_patched", False):
-            return
-
-        def _estimate(self, src, dst, *args, **kwargs):
-            est = SimilarityTransform.from_estimate(src, dst, *args, **kwargs)
-            # from_estimate 返回 FailedEstimation 时布尔值为 False；成功时把
-            # 参数写回原实例，保持旧 estimate 的副作用语义（self.params 被更新）。
-            if est:
-                self.params = est.params
-            return bool(est)
-
-        _estimate._camwatch_patched = True  # type: ignore[attr-defined]
-        # 用 setattr 绕过 method-assign 检查：skimage 有类型标注，但 CI 未安装时退化为 Any，
-        # 直接赋值会让 type: ignore 在两种环境下一边失效（unused-ignore）一边必需。
-        setattr(SimilarityTransform, "estimate", _estimate)
-    except Exception as exc:  # noqa: BLE001 - 补丁失败不应阻止人脸功能
-        logger.debug("skimage SimilarityTransform.estimate 补丁跳过: %s", exc)
-
-
-_patch_skimage_similarity_estimate()
-
-_IMG_EXT = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
-
-
-def valid_face_name(name: Any) -> bool:
-    """姓名能否作为家人库子目录名：非空、单层、非 . / ..、不含分隔符。"""
-    if not isinstance(name, str):
-        return False
-    n = name.strip()
-    return bool(n) and n not in (".", "..") and "/" not in n and "\\" not in n and Path(n).name == n
-
-
-def _top_reference_photos(best_emb: Any, gallery: dict, top_k: int) -> list[dict[str, Any]]:
-    """用最像家人的向量与家人库每张原始照片比对，取全局 top-K。
-
-    纯计算，从 InsightFaceRecognizer.recognize 提取；numpy 延迟导入以保持
-    「无 insightface 环境仍可 import 本模块」的特性。
-    """
-    if top_k <= 0 or best_emb is None:
-        return []
-    import numpy as np
-
-    scored: list[tuple[float, str, str]] = []
-    for name, ref in gallery.items():
-        photos = ref.get("photos", []) if isinstance(ref, dict) else []
-        for ph in photos:
-            pemb = ph.get("emb")
-            if pemb is None:
-                continue
-            scored.append((float(np.dot(best_emb, pemb)), name, str(ph.get("path", ""))))
-    scored.sort(key=lambda t: t[0], reverse=True)
-    return [
-        {"name": n, "similarity": max(0.0, s), "path": p}
-        for s, n, p in scored[:top_k]
-    ]
-
-
-@dataclass
-class FaceAssessment:
-    """一次人脸比对的结果。
-
-    聚合字段（similarity/best_name/known）仍指"最像家人的那张脸"，
-    D5 新增 per_face 记录**每一张**可用人脸的判断，供门控逐脸放行。
-    """
-
-    known: bool = False                # 最像家人的那张脸是否匹配到家人
-    unknown: bool = False              # 是否存在**确认**为陌生人的脸（家人库非空 + 低于阈值）
-    best_name: str = ""                # 最相似的家人姓名
-    similarity: float = 0.0            # 最高余弦相似度
-    faces: int = 0                     # 检出的人脸数量
-    reason: str = ""
-    bbox: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
-    roi: dict[str, Any] | None = None
-    per_face: list[dict[str, Any]] = field(default_factory=list)
-    gallery_size: int = 0              # 家人库人数；0 表示库空，门控按 face_empty_as_stranger 开关决定跳过/判陌生人
-    # 不确定带辅助：与"最像家人的那张脸"相似度最高的 top-K 家人原始照片（含姓名/相似度/路径），
-    # 供不确定带把参考照一起送 VLM 做外貌比对；仅在 recognize(reference_top_k>0) 时填充。
-    reference_photos: list[dict[str, Any]] = field(default_factory=list)
-    # 阶段1：最像家人那张脸的质量信号，供"高置信帧建锚"用。语义与 similarity/best_name 对齐
-    # （都指同一张 best face）。face_px=短边像素（原帧尺度），det_score=检测置信度，
-    # boosted=是否经过二次放大才达到可比像素。默认值保证既有构造/测试桩不受影响。
-    face_px: float = 0.0
-    det_score: float = 0.0
-    boosted: bool = False
-    # 阶段1：逐脸 embedding（512 维归一化向量），与 per_face 一一对应，供 identity 建锚/EMA。
-    # 不落盘、不进 as_dict（向量太大且含隐私）；仅内存态给门控/身份跟踪用。
-    embeddings: list[Any] = field(default_factory=list)
-
-    def as_dict(self) -> dict[str, Any]:
-        out: dict[str, Any] = {
-            "known": self.known,
-            "unknown": self.unknown,
-            "best_name": self.best_name,
-            "similarity": round(self.similarity, 3),
-            "faces": self.faces,
-            "reason": self.reason,
-            "gallery_size": self.gallery_size,
-        }
-        # 质量信号仅在有值时落盘，避免给旧证据增加一堆 0 字段
-        if self.face_px or self.det_score or self.boosted:
-            out["quality"] = {
-                "face_px": round(self.face_px, 1),
-                "det_score": round(self.det_score, 3),
-                "boosted": bool(self.boosted),
-            }
-        if self.per_face:
-            out["per_face"] = self.per_face[:10]
-        if self.reference_photos:
-            # 只落盘可审计的元数据，不带图像本体
-            out["reference_photos"] = [
-                {"name": r.get("name", ""), "similarity": round(float(r.get("similarity", 0.0)), 3),
-                 "path": r.get("path", "")}
-                for r in self.reference_photos[:5]
-            ]
-        if self.roi is not None:
-            out["roi"] = self.roi
-        return out
-
-
-@runtime_checkable
-class FaceRecognizer(Protocol):
-    """管道热路径的人脸识别契约（公开路径：``camwatch.plugins.FaceRecognizer``）。
-
-    1.1 起签名写全（与 ``InsightFaceRecognizer`` 一致）：
-      - ``threshold``：规则级/摄像头级覆盖阈值，None 用组件自身默认
-      - ``reference_top_k``：不确定带需要返回的 top-K 家人参考照数量，0 不返回
-      - ``min_face_px``：人脸短边下限覆盖值，None 用组件自身默认
-
-    家人库管理（查询/录入/改名/删除/重建索引）是可选能力，见
-    ``camwatch.plugins.FaceLibrary``；只实现本协议时管理接口返回 501。
-    """
-
-    def recognize(
-        self, frame: Any, boxes: Any = None, *, threshold: float | None = None,
-        reference_top_k: int = 0, min_face_px: int | None = None,
-    ) -> FaceAssessment:
-        ...
+from .gallery import _IMG_EXT, _top_reference_photos, valid_face_name
+from .models import FaceAssessment, logger
 
 
 class InsightFaceRecognizer:
@@ -484,7 +281,7 @@ class InsightFaceRecognizer:
         offset = (0, 0)
         infer_frame = frame
         if self.use_roi and boxes:
-            from .roi import prepare_roi
+            from ..roi import prepare_roi
 
             prep = prepare_roi(
                 frame, boxes, pad=self.roi_pad,
@@ -540,7 +337,7 @@ class InsightFaceRecognizer:
                                    list[tuple[tuple[int, int], float]], dict[str, Any]]] = []
         boosted_source_ids: set[int] = set()
         if self.roi_face_boost:
-            from .roi import _resize, crop, expand_box
+            from ..roi import _resize, crop, expand_box
 
             small = sorted((f for f in faces if _side(f) < self.roi_face_boost_trigger_px),
                            key=_side, reverse=True)[:6]
@@ -591,7 +388,7 @@ class InsightFaceRecognizer:
             bbox: tuple[float, float, float, float],
             transforms: list[tuple[tuple[int, int], float]],
         ) -> tuple[float, float, float, float]:
-            from .roi import map_box_scaled
+            from ..roi import map_box_scaled
 
             mapped = bbox
             for off, sc in transforms:
@@ -717,81 +514,3 @@ class InsightFaceRecognizer:
             boosted=bool(best_quality["boosted"]),
             embeddings=embeddings,
         )
-
-
-class StubFaceRecognizer:
-    """按脚本返回比对结果，用于无模型自测与演示模式。"""
-
-    def __init__(self, script: list[Any] | None = None, threshold: float = 0.45) -> None:
-        # 默认"检出人脸且不认识"：演示模式下陌生人规则能直接跑通
-        self.script = script if script is not None else [{"known": False, "similarity": 0.18}]
-        self.threshold = threshold
-        self.calls = 0
-
-    def recognize(
-        self, frame: Any, boxes: Any = None, *, threshold: float | None = None,
-        reference_top_k: int = 0, min_face_px: int | None = None,
-    ) -> FaceAssessment:
-        self.calls += 1
-        if not self.script:
-            return FaceAssessment(faces=0, reason="stub 未配置")
-        item = self.script[min(self.calls - 1, len(self.script) - 1)]
-        if isinstance(item, FaceAssessment):
-            return item
-        thr = float(self.threshold if threshold is None else threshold)
-        data = dict(item or {})
-        sim = float(data.get("similarity", 0.85 if data.get("known") else 0.18))
-        faces = int(data.get("faces", 1))
-        gallery_size = int(data.get("gallery_size", 1))
-        # 支持 per_faces 脚本项，用来构造"家人 + 陌生人同框"的回归场景
-        raw_per = data.get("per_faces")
-        if raw_per is None:
-            raw_per = [
-                {"similarity": sim, "best_name": str(data.get("best_name", "家人")), "known": sim >= thr}
-            ] * max(1, faces) if faces else []
-        per_face: list[dict[str, Any]] = []
-        for p in raw_per:
-            p = dict(p)
-            s = float(p.get("similarity", sim))
-            p["similarity"] = round(s, 3)
-            # D4：known 一律按传入阈值重算，与识别器行为一致
-            p["known"] = bool(gallery_size) and s >= thr
-            p.setdefault("best_name", "家人" if p["known"] else "")
-            per_face.append(p)
-        # 不确定带参考照：脚本可给 reference_photos=[{name,similarity,path}, ...]，
-        # 按 reference_top_k 截断返回（默认 []，保持既有测试行为不变）。
-        refs: list[dict[str, Any]] = []
-        if reference_top_k > 0:
-            raw_refs = data.get("reference_photos") or []
-            refs = [dict(r) for r in raw_refs[:reference_top_k]]
-        known = bool(gallery_size) and sim >= thr
-        # 阶段1：脚本可选 face_px/det_score/boosted，透传给聚合层供建锚测试用；
-        # 默认值 0/0/False 与旧脚本完全一致（既有测试不受影响）。
-        return FaceAssessment(
-            known=known,
-            unknown=bool(gallery_size) and faces > 0 and any(not p["known"] for p in per_face),
-            best_name=str(data.get("best_name", "家人" if known else "")),
-            similarity=sim,
-            faces=faces,
-            reason=str(data.get("reason", "stub")),
-            per_face=per_face,
-            reference_photos=refs,
-            gallery_size=gallery_size,
-            face_px=float(data.get("face_px", 0.0) or 0.0),
-            det_score=float(data.get("det_score", 0.0) or 0.0),
-            boosted=bool(data.get("boosted", False)),
-            embeddings=list(data.get("embeddings") or []),
-        )
-
-
-def list_known_people(known_dir: str | Path) -> dict[str, int]:
-    """不加载模型，仅统计家人库目录（供界面展示）。"""
-    root = Path(known_dir)
-    if not root.exists():
-        return {}
-    out: dict[str, int] = {}
-    for d in sorted(p for p in root.iterdir() if p.is_dir()):
-        n = sum(1 for f in d.iterdir() if f.suffix.lower() in _IMG_EXT)
-        if n:
-            out[d.name] = n
-    return out

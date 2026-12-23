@@ -1,7 +1,7 @@
 # camwatch 项目总览与部署指南
 
 > **文档定位**：本文是项目总览、功能现状与部署方式的**唯一现行口径**。
-> 适用代码基线：`2026-12-23`（`camwatch.__version__ = 0.2.0`，单一来源见 `camwatch/__init__.py`），全量测试 `336 collected / 335 passed / 1 skipped`（跳过项为需要真实 MQTT broker 的 `--live` 测试；CI 真装 `examples/camwatch-plugin-demo` 后运行），CI 另含 `ruff check .`、`mypy camwatch`（覆盖 86 个文件：全部 camwatch 生产代码，仅排除 tests）与前端 `node --check` 语法检查（`scripts/check_js.sh`）；覆盖率门禁 `--cov-fail-under=79`（当前基线 80.1%，见 §13.3）。
+> 适用代码基线：`2026-12-23`（`camwatch.__version__ = 0.2.0`，单一来源见 `camwatch/__init__.py`），全量测试 `336 collected / 335 passed / 1 skipped`（跳过项为需要真实 MQTT broker 的 `--live` 测试；CI 真装 `examples/camwatch-plugin-demo` 后运行），CI 另含 `ruff check .`、`mypy camwatch`（覆盖 86 个文件：全部 camwatch 生产代码，仅排除 tests）与前端 `node --check` 语法检查（`scripts/check_js.sh`）；覆盖率门禁 `--cov-fail-under=79`（当前基线 80.2%，见 §13.3）。
 >
 > 与 `README.md`、`REAL_MODE_SETUP.md`、`USER_GUIDE.md` 中旧内容冲突时，以**本文 + 当前代码**为准；功能状态、安装与部署运维以本文为准，参数/配置/界面/API 以 `USER_GUIDE.md` 为准，本机脚本与现场操作以 `USAGE.md` 为准，第三方组件扩展以 [PLUGIN_DEVELOPMENT.md](PLUGIN_DEVELOPMENT.md) 为准；`docs/` 下其余文档保留为专题资料。
 > 本文所有"状态"均按代码实际实现标注；"预置默认"与"线上库当前值"分开描述，避免把现场调过的参数当成代码默认。
@@ -80,11 +80,11 @@ OpenCV 拉流取帧 → YOLO 关联物检测 → 确定性初筛（姿态 / 人�
 | 管道 | 长跑流健康与自动重连 | 已实现 | 连续失败/失败突发/画面卡死/连接寿命四类信号；参数见 `PipelineSettings` |
 | 视觉 | YOLO 目标检测 | 已实现 | `vision/detector.py`；`yolov8n.pt`，CPU/GPU 可配 |
 | 视觉 | 摔倒姿态初筛 | 已实现 | `vision/pose.py`；`yolov8n-pose.pt`，姿态几何 + 持续确认 + 关键点误报防护 + ROI |
-| 视觉 | 陌生人家人库初筛 | 已实现（需外部依赖） | `vision/face.py`；需 `insightface==0.7.3` + `onnxruntime==1.20.1`，缺失时 `/api/health` 标 `face_ready=false` 并自动退回纯 VLM；支持相似度地板、不确定带、跨帧投票、远景小脸二次放大 |
+| 视觉 | 陌生人家人库初筛 | 已实现（需外部依赖） | `vision/face/`（recognizer / gallery / stub）；需 `insightface==0.7.3` + `onnxruntime==1.20.1`，缺失时 `/api/health` 标 `face_ready=false` 并自动退回纯 VLM；支持相似度地板、不确定带、跨帧投票、远景小脸二次放大 |
 | 视觉 | ROI 裁剪 | 已实现 | `vision/roi.py`；人框小且放大收益足够时裁剪后检测，VLM 仍看全幅 |
 | 视觉 | 跨帧身份跟踪（ByteTrack + 锚点） | 已实现（默认关） | `vision/identity.py` + `YOLO.track()`；全局 `CAMWATCH_TRACK_ENABLED=0`，可按摄像头三态覆盖（沿用/强制开/强制关） |
 | 视觉 | 家人库管理 | 已实现 | 列表/多图上传/删除照片/重命名/删除/重建索引；支持 Pillow 解码 HEIC（`pillow-heif`） |
-| VLM | OpenAI 兼容多帧判定 | 已实现 | `vision/vlm.py`；支持别名/字符串布尔/百分号置信度/markdown 等宽松归一化 + `vlm_schema` 校验 |
+| VLM | OpenAI 兼容多帧判定 | 已实现 | `vision/vlm/`（client / parsing / contract / errors / stub）；支持别名/字符串布尔/百分号置信度/markdown 等宽松归一化 + `vlm_schema` 校验 |
 | VLM | 上下文预算裁帧与 400 自愈 | 已实现 | 按 `CONTEXT - OUTPUT_RESERVE - PROMPT` 预算提交前主动抽帧；识别上下文超限后帧数减半重试 |
 | VLM | 错误分类与有限重试 | 已实现 | 瞬态（超时/429/5xx/408/网络）有限重试；确定性（4xx/缺依赖/非 JSON/契约不匹配）直接失败；`vlm_retries`/`vlm_hard_failures` 计数 |
 | VLM | 全局优先级队列 C3 | 已实现（默认开） | `vision/vlm_executor.py`；按 severity 优先级、有界队列、并发上限默认 1、等待超时 240s、深度趋势与积压告警 |
@@ -95,7 +95,7 @@ OpenCV 拉流取帧 → YOLO 关联物检测 → 确定性初筛（姿态 / 人�
 | 事件 | 人工标注（单条/批量/历史时间线） | 已实现 | 标注标签 `unreviewed/confirmed/false_positive/ignored/needs_review`；`annotations` 审计表；保留旧 `note` 接口 |
 | 事件 | 事件检索、分页、CSV 导出 | 已实现 | `GET /api/incidents/search`（摄像头/空间/类型/级别/标注/复核态/时间范围/排序/分页）；`GET /api/incidents/export.csv` 上限 5000 行并带截断头 |
 | 事件 | 删除/批量删除/清空全部 | 已实现 | 同步删除证据图与片段；清空全部还会清理 `clips_dir` 下孤儿/临时片段与空目录 |
-| 录音片段 | 事件触发前后视频片段 | 已实现（需 ffmpeg） | `recording.py`；默认开，前 5s/后 15s/补尾 2s/最长 30s，640px@10fps H.264 MP4；缺 ffmpeg 自动停用不阻塞主链路 |
+| 录音片段 | 事件触发前后视频片段 | 已实现（需 ffmpeg） | `recording/`（manager / encoder / handle）；默认开，前 5s/后 15s/补尾 2s/最长 30s，640px@10fps H.264 MP4；缺 ffmpeg 自动停用不阻塞主链路 |
 | 录音片段 | 保留策略与回放 | 已实现 | 按 7 天 / 10GB 最旧优先清理；`GET /api/incidents/{id}/clip` 支持 Range 206 |
 | 通知 | MQTT 事件发布 | 已实现（默认关） | `notify.py` + `paho-mqtt`；主题 `<prefix>/<camera_id>/<incident_type>`，JSON 含 `timezone`；未启用/缺 paho 自动 Noop；策略裁决（静默/去重/摘要）在 `notify_policy.py` |
 | 通知 | 静默时段 / 去重聚合 / 窗口摘要 | 已实现 | `PolicyNotifier`：摄像头级 `quiet_windows`（跨天、按起始日、`allow_critical` 穿透）、`dedup_window_s`、`dedup_scope=rule/type/camera`、`summary_notify`；决策写回 `evidence.notify_decision`，默认不静默不去重 |
@@ -183,8 +183,8 @@ flowchart LR
 | `camwatch/storage/` | 分域存储协议（`protocols.py`）+ SQLite 实现（`sqlite/` 按域 mixin 组合 `Database`，schema v3，幂等迁移） |
 | `camwatch/streaming/` | `VideoStream`（TCP/低缓冲/重连/健康判定）、`SyntheticStream`（演示） |
 | `camwatch/vision/` | 检测器、姿态、人脸、ROI、VLM 客户端、全局队列、跨帧身份跟踪 |
-| `camwatch/pipeline/` | `FrameRing`、`CameraWorker`（`worker_parts/` 按门控/调度/流/证据/VLM 拆分）、`Supervisor` |
-| `camwatch/recording.py` | 事件片段编码、绑定/取消、保留清理、Range 回放 |
+| `camwatch/pipeline/` | `FrameRing`、`CameraWorker`（`worker_parts/` 按门控/调度/流/证据/VLM 拆分，VLM 降级与探测在 `_vlm_fallback.py`）、`Supervisor` |
+| `camwatch/recording/` | 事件录像子包：`manager.py`（录制/绑定/取消/保留清理/Range 回放）、`encoder.py`（ffmpeg 编码器）、`handle.py`（句柄与片段路径解析）；旧 `camwatch.recording` 导入路径不变 |
 | `camwatch/notify.py` | 通知编排层（`PolicyNotifier`）与 MQTT/Noop 发布 |
 | `camwatch/notify_policy.py` | 通知策略契约与默认实现（`NotifyDecision` / `NotifyPolicy` / `DefaultNotifyPolicy`） |
 | `camwatch/health.py` | 健康条件持续评估 |
@@ -655,9 +655,9 @@ bash scripts/check_js.sh   # 前端 ES module 语法校验（需要 node；vendo
 ### 13.3 覆盖率基线与门禁
 
 - 配置：`pyproject.toml` 的 `[tool.coverage.run]`（`source=["camwatch"]`、`branch=true`，`omit` 排除 `camwatch/web/*` 与 `__main__.py`）；本地默认 `pytest` 不加载覆盖率，只有显式 `--cov` 或 CI 才统计。
-- 测量方式（2026-12-23 裸基线）：`cd app && .venv/bin/python -m pytest -q --cov --cov-report=term-missing`，结果 **总覆盖率 80.1%**（8788 语句 / 1530 未覆盖，2378 分支 / 406 部分覆盖；明细见 `term-missing`）。
+- 测量方式（2026-12-23 裸基线）：`cd app && .venv/bin/python -m pytest -q --cov --cov-report=term-missing`，结果 **总覆盖率 80.2%**（约 8861 语句；分支覆盖有少量随线程时序波动的部分覆盖，明细见 `term-missing`）。
 - CI 门禁：`--cov --cov-report=term-missing --cov-fail-under=79`（阈值比基线低 1 个百分点作缓冲，只拦回退，不强制新代码追高）。依赖 `pytest-cov==7.1.0` / `coverage==7.18.0` 已锁定在 `requirements-dev.txt` 与 `pyproject.toml` dev extras，不进入运行时依赖。
-- 低覆盖模块清单（< 70%，仅供后续补测排序，本轮不补测业务逻辑）：`cli.py` 24.6%、`vision/detector.py` 40.7%、`api/routes/rules.py` 48.6%、`vision/pose.py` 55.3%、`discovery.py` 55.7%、`api/routes/cameras.py` 60.2%、`api/routes/system.py` 64.9%、`vision/face.py` 65.1%、`vision/roi.py` 65.2%、`recording.py` 66.6%、`api/routes/spaces.py` 69.6%。共性原因是真实模式重依赖分支（YOLO/InsightFace/FFmpeg 编码器、ONVIF 探测）与 CLI 启动参数路径未被 stub 测试覆盖。
+- 低覆盖模块清单（2026-12-23 快照，< 70%；仅供后续补测排序，本轮不补测业务逻辑）：`recording/encoder.py` 18.6%、`cli.py` 24.6%、`vision/detector.py` 40.7%、`api/routes/rules.py` 48.6%、`vision/pose.py` 55.3%、`discovery.py` 55.7%、`vision/face/recognizer.py` 58.1%、`api/routes/cameras.py` 60.2%、`api/routes/system.py` 64.9%、`vision/roi.py` 65.2%、`api/routes/spaces.py` 69.6%（`recording/manager.py` 70.7%）。共性原因是真实模式重依赖分支（YOLO/InsightFace/FFmpeg 编码器、ONVIF 探测）与 CLI 启动参数路径未被 stub 测试覆盖。
 - 一致性由 `tests/test_coverage_gate.py` 守护（配置 / 依赖锁定 / CI 阈值 / 文档基线）。
 
 ### 13.4 部署完成检查清单

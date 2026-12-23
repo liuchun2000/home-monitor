@@ -119,7 +119,9 @@ app/
     ├── models.py / db.py / rule_specs.py   领域模型、db.py 兼容入口（re-export）、规则单一来源
     ├── storage/               分域存储协议（protocols.py）+ SQLite 实现（sqlite/ 按域 mixin）
     ├── streaming/ vision/ pipeline/        拉流、检测/姿态/人脸/ROI/VLM 队列/跟踪、采样管道
-    ├── recording.py / notify.py / notify_policy.py / health.py / evaluation.py / discovery.py / logrotate.py
+    │                                          （vision/vlm/ 与 vision/face/ 为按职责拆分的子包，旧导入路径 re-export 不变）
+    ├── recording/             事件录像子包（manager.py 生命周期与清理 / encoder.py ffmpeg / handle.py 句柄与路径）
+    ├── notify.py / notify_policy.py / health.py / evaluation.py / discovery.py / logrotate.py
     ├── plugins/               公开插件契约（组件协议、配置命名空间、结构/人脸/通知策略）
     ├── registry.py            组件注册点与契约版本协商（CONTRACT_VERSION 1.3）
     ├── api/                    FastAPI 入口（main.py）、状态（state.py）、装配（bootstrap.py）、路由（routes/）与插件路由
@@ -135,7 +137,7 @@ cd app
 .venv/bin/python -m ruff check .
 .venv/bin/python -m mypy camwatch
 bash scripts/check_js.sh   # 前端 ES module 语法校验（需要 node；vendor 跳过）
-.venv/bin/python -m pytest -q --cov --cov-report=term-missing   # 覆盖率：当前基线 80.1%，CI 门禁 --cov-fail-under=79
+.venv/bin/python -m pytest -q --cov --cov-report=term-missing   # 覆盖率：当前基线 80.2%，CI 门禁 --cov-fail-under=79
 # 当前基线（2026-12-23）：336 collected, 335 passed, 1 skipped（需要真实 MQTT broker 的 --live 用例；examples 示例插件已真装；本机无 node 时前端语法用例会额外跳过）
 # mypy 覆盖全部 86 个生产文件（pipeline/vision/streaming/api/routes 均纳入，仅排除 tests）
 
