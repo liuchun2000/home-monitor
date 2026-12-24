@@ -4,7 +4,7 @@
     python -m camwatch.cli                      # 读 .env，默认 127.0.0.1:8080
     python -m camwatch.cli --port 9000 --reload
     CAMWATCH_STUB=1 python -m camwatch.cli      # 演示模式，无需摄像头与模型
-    python -m camwatch.cli --check              # 只做自检：配置、依赖、数据库、插件契约
+    python -m camwatch.cli --check              # 只做自检：配置、依赖、数据库、组件/failover 链与四组插件扩展点
     python -m camwatch.cli --check --deep       # 追加构造组件校验形状与签名（有副作用）
 """
 
@@ -58,6 +58,15 @@ def _check_plugins(settings: Settings, stub: bool, lines: list[str], *, deep: bo
             continue  # 演示模式视觉四类是固定 stub，*_impl 不生效
         if kind == "notifier" and notifier_multi:
             names = notifier_multi
+        elif kind in ("detector", "vlm"):
+            # failover 链与 *_IMPL 互斥；按实际装配顺序逐个预检，而非只查默认实现。
+            try:
+                chain = registry.parse_component_impls(settings, kind)
+            except ValueError as exc:
+                lines.append(f"[配置错误] {kind} 多实现链: {exc}")
+                ok = False
+                continue
+            names = chain or [getattr(settings, f"{kind}_impl", "") or registry.DEFAULT_IMPL[kind]]
         else:
             names = [getattr(settings, f"{kind}_impl", "") or registry.DEFAULT_IMPL[kind]]
         for name in names:
@@ -69,7 +78,7 @@ def _check_plugins(settings: Settings, stub: bool, lines: list[str], *, deep: bo
                     Path(args[1]).unlink(missing_ok=True)  # 清理深预检产生的临时片段文件
             status = "[可用]" if result["compatible"] else "[不兼容]"
             contract = result["contract"] or "未声明"
-            label = f"{kind}[{name}]" if kind == "notifier" and notifier_multi else f"{kind}={result['name']}"
+            label = f"{kind}[{name}]" if len(names) > 1 else f"{kind}={result['name']}"
             source = result.get("source") or {}
             origin = ""
             if source:
@@ -115,6 +124,47 @@ def _check_event_subscribers(lines: list[str]) -> bool:
         if not info["compatible"]:
             ok = False
             lines.append(f"    {info['reason']}")
+    return ok
+
+
+def _check_plugin_routes(lines: list[str]) -> bool:
+    """插件路由预检（camwatch.routes）：白名单、契约、路由与 UI 一致性，不挂载路由。"""
+    from .api.plugin_routes import ENTRY_POINT_GROUP, probe_plugin_routes
+
+    results = probe_plugin_routes()
+    if not results:
+        return True
+    lines.append(f"插件路由（{ENTRY_POINT_GROUP}）:")
+    ok = True
+    for info in results:
+        status = "[可用]" if info["compatible"] else "[不兼容]"
+        contract = info["contract"] or "未声明"
+        lines.append(f"{status} {info['label']} (契约 {contract})")
+        if not info["compatible"]:
+            ok = False
+            lines.append(f"    {info['reason']}")
+    return ok
+
+
+def _check_pet_reid(settings: Settings, lines: list[str]) -> bool:
+    """宠物 re-ID 解析器预检（camwatch.pet_reid：白名单、入口与契约）。
+
+    复用装配期 ``load_pet_reid``，入口为零参类时会实例化该轻量解析器。
+    """
+    from .pets import load_pet_reid
+
+    lines.append("宠物 re-ID（camwatch.pet_reid）:")
+    impl = str(getattr(settings, "pet_reid_impl", "") or "").strip().lower()
+    if not impl:
+        _, info = load_pet_reid("")
+        lines.append(f"[可用] pet_reid=SPECIES_ONLY (契约 {info['contract']}，内置物种级)")
+        return True
+    _resolver, info = load_pet_reid(impl)
+    ok = not info["error"]
+    status = "[可用]" if ok else "[不兼容]"
+    lines.append(f"{status} pet_reid={info['name']} (契约 {info['contract']})")
+    if not ok:
+        lines.append(f"    {info['error']}")
     return ok
 
 
@@ -235,6 +285,11 @@ def _check(settings: Settings, *, deep: bool = False) -> int:
         ok = False
     # 1.4：第三方事件订阅（camwatch.events entry_points）契约预检
     if not _check_event_subscribers(lines):
+        ok = False
+    # 1.5：第三方插件路由（camwatch.routes）与宠物 re-ID（camwatch.pet_reid）预检
+    if not _check_plugin_routes(lines):
+        ok = False
+    if not _check_pet_reid(settings, lines):
         ok = False
 
     print("\n".join(lines))

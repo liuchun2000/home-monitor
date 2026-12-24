@@ -92,6 +92,11 @@ class Supervisor:
         self._epoch = 0
         self._lock = threading.RLock()
 
+    @property
+    def component_lock(self) -> threading.RLock:
+        """组件热重载与 worker 配置变更共用的互斥锁（与 sync/rebuild_all 同一把 RLock）。"""
+        return self._lock
+
     # ---------------------------------------------------------------- sync
     def sync(self, autostart: bool | None = None) -> dict[str, str]:
         """按数据库当前配置对齐 worker 集合，返回 {camera_id: state}。"""

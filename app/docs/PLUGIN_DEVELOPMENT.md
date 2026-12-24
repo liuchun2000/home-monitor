@@ -96,9 +96,9 @@ class AcmeDetector:
 
 不兼容的插件**不会被构造实例**（工厂体不执行），记入 `component_errors` 并走既有降级路径：关键组件退回内置默认，可选组件置 `None`。若工厂未声明而组件类声明了不兼容契约，则先调用可选 `close()` 再拒绝。
 
-**装配期结构契约校验**：版本声明只表示「声明兼容」，挡不住工厂返回错误形状的对象。构造完成后 `registry.build_component_info` 会按 kind 检查必需成员（`check_shape` / `COMPONENT_METHODS`，由 `contracts.contract_methods` 从对应 Protocol 自动派生，与下表「契约方法」一致）：缺失任何方法（或返回 `None`）时先调用可选 `close()`，再抛 `PluginContractError` 并走上述降级路径，错误写入 `component_errors`，`/api/health` 的 `impls` 不会显示未生效的第三方实现名。其中 `stream` 的 `health` 同时兼容方法 `health()` 与 `@property health`（内置 `VideoStream` 为属性形式）。校验还包含**宽松签名检查**：按宿主实际调用形式（`registry.HOST_CALL_SHAPES`：位置参数个数与必传关键字）用 `inspect.signature.bind` 试绑定，兼容 `*args` / `**kwargs` 与默认值，不要求签名与 Protocol 完全一致，也不校验返回值类型；无法内省的 C 扩展方法宽容放行。未登记的自定义 kind 不做校验。
+**装配期结构契约校验**：版本声明只表示「声明兼容」，挡不住工厂返回错误形状的对象。构造完成后 `registry.build_component_info` 会按 kind 检查必需成员（`check_shape` / `COMPONENT_METHODS`，由 `contracts.contract_methods` 从对应 Protocol 自动派生，与下表「契约方法」一致）：缺失任何方法（或返回 `None`）时先调用可选 `close()`，再抛 `PluginContractError` 并走上述降级路径，错误写入 `component_errors`，`/api/health` 的 `impls` 不会显示未生效的第三方实现名。其中 `stream` 的 `health` 同时兼容方法 `health()` 与 `@property health`（内置 `VideoStream` 为属性形式）。校验还包含**宽松签名检查**：按宿主实际调用形式（`registry.HOST_CALL_SHAPES`：位置参数个数与必传关键字）用 `inspect.signature.bind` 试绑定，兼容 `*args` / `**kwargs` 与默认值，不要求签名与 Protocol 完全一致，也不校验返回值类型；无法内省的 C 扩展方法宽容放行。未登记的自定义 kind 不做校验。`HOST_CALL_SHAPES` 表达宿主实际传参形式（可能比 Protocol 默认值更严格），`validation.RETURN_VALIDATORS` 运行期按方法做轻量返回值 duck-typing 校验，二者无法从 Protocol 签名自动派生；`tests/test_contracts_stability.py` 守门断言它们与 `CONTRACT_PROTOCOLS` 保持一致，给 Protocol 新增方法时须同步登记。
 
-启动前可用 `camwatch --check` 预检（`registry.preflight`，默认不构造实例），输出每类实现的契约与 `[可用]` / `[不兼容]`，任一不兼容即返回退出码 1。加 `--deep` 为显式 opt-in 深预检：按各 kind 的构造上下文构造组件、执行 `check_shape`（含签名检查）后调用可选 `close()`；由于会加载模型/重依赖并产生真实副作用（如编码器进程），只在需要排查形状问题时使用。
+启动前可用 `camwatch --check` 预检（`registry.preflight`，默认不构造实例），按实际配置输出每类实现（`detector` / `vlm` 的 `*_IMPLS` 多实现链逐成员预检）与四组第三方扩展点（`camwatch.components` / `camwatch.events` / `camwatch.routes` / `camwatch.pet_reid`）的契约与 `[可用]` / `[不兼容]`，任一不兼容即返回退出码 1；插件路由预检复用 `api.plugin_routes.probe_plugin_routes()`，只校验不挂载路由。加 `--deep` 为显式 opt-in 深预检：按各 kind 的构造上下文构造组件、执行 `check_shape`（含签名检查）后调用可选 `close()`；由于会加载模型/重依赖并产生真实副作用（如编码器进程），只在需要排查形状问题时使用。
 
 ### 2.2 插件配置命名空间
 
@@ -157,10 +157,10 @@ debug = cfg.get_bool("debug", False)
 
 - **结构化校验报告**：`registry.validate_component(kind, comp, *, name, contract, deep=True)` 返回 `ValidationReport`（`kind` / `name` / `contract` / `ok` / `status` / `deep` / `issues[{code, method, severity, message}]`），取代只有一条字符串的原因；`/api/health` 的 `components.validation` 暴露最近一次装配校验报告，`components.sources` 暴露实现来源（`builtin` / `module` / `distribution` / `version`，见 `registry.component_source`），`camwatch --check --deep` 打印 warning 级 issue。`preflight` 结果同样带 `validation` 与 `source`。
 - **运行期返回值校验与熔断守卫**：装配出的组件统一包一层 `ComponentGuard`（`camwatch/guards.py`，`wrap_guard=True`）。每次方法调用后按 `validation.validate_return` 做轻量 duck-typing 校验（如 `detect` 应返回带 `class_name`/`confidence`/`bbox` 的列表、`vlm.analyze` 应返回带 `is_event`/`confidence`/`reason` 的 verdict），异常统一包装为 `ComponentGuardError`；连续失败（异常或返回值违约）达到 `CAMWATCH_COMPONENT_GUARD_THRESHOLD`（默认 3）即打开熔断，冷却 `CAMWATCH_COMPONENT_GUARD_COOLDOWN_S`（默认 30s）内返回安全默认值（检测/跟踪 `[]`、VLM 带 `error` 的 verdict、face 空评估、face_gate `UNCERTAIN/passed=False`、notify_policy 透传 `deliver=True`、notifier `False`、stream `None`/`{}`），冷却后半开探测，成功恢复 `closed`、失败重新 `open`。`close()` 在守护线程中带 `CAMWATCH_COMPONENT_GUARD_CLOSE_TIMEOUT_S`（默认 2s）超时保护；`/api/health` 的 `components.guards` 暴露状态、连续/累计失败、违约金/拒绝次数、最近错误与关闭结果。守卫是**可信插件软隔离**（不改变同进程信任模型），用于限制坏插件故障范围。
-- **插件白名单**：`CAMWATCH_PLUGIN_ALLOWLIST`（逗号分隔入口名或前缀，如 `detector.acme,incident.demo,notifier.*`；`*` 表示全放行）同时过滤 `camwatch.components` 与 `camwatch.events` 的 entry_points；未列入的入口在装配/发现时被跳过（resolve 的 LookupError 文案含白名单提示），`/api/health` 的 `components.allowlist` 与 `plugins.allowlist` 暴露当前白名单。
+- **插件白名单**：`CAMWATCH_PLUGIN_ALLOWLIST`（逗号分隔入口名或前缀，如 `detector.acme,incident.demo,notifier.*,routes.acme`；`*` 表示全放行）统一过滤 `camwatch.components`、`camwatch.events`、`camwatch.pet_reid` 与 `camwatch.routes` 四组 entry_points（入口名分别形如 `detector.acme`、`incident.demo`、`pet_reid.acme`、`routes.acme`）；未列入的入口在装配/发现时被跳过（resolve 的 LookupError 文案含白名单提示，routes 被拒原因记入 `plugins.errors`），`/api/health` 的 `components.allowlist` 与 `plugins.allowlist` 暴露当前白名单。
 - **多实现 failover（detector / vlm）**：`CAMWATCH_DETECTOR_IMPLS` / `CAMWATCH_VLM_IMPLS`（逗号分隔有序列表）与对应 `*_IMPL` 互斥（冲突/空项/重复项启动与 `--check` 显式报错）。每个成员独立版本协商、深校验与守卫包装，成员失败记入 `component_errors["<kind>:<name>"]` 并跳过，全部失败回退默认单实现；运行时 `FailoverChain` 在主实现异常/返回值违约/熔断打开时自动切到下一个实现，全部失败抛 `ComponentGuardError(code="failover_exhausted")` 走宿主降级。`/api/health` 的 `components.guards[kind]` 显示 `mode="failover"`、当前 `active`、`failovers` 与 `members` 守卫明细（`notifier` 多通道仍为 `mode="fanout"` 的 `CompositeNotifier`）。
 - **按摄像头覆盖**：`Camera.component_overrides` 为 `{kind: impl}` 字典，可覆盖 `stream` / `tracker` / `clip_encoder` / `pose` / `face` / `face_gate`；保存摄像头（POST/PUT `/api/cameras`）时校验（未知 kind/空值/未安装实现返回 400），未配置项回退全局 `CAMWATCH_<KIND>_IMPL`。覆盖随摄像头 JSON 持久化并进入 `Supervisor` 装配签名，保存后自动重建对应 worker；worker/recorder 实际构造按路实现（失败告警并回退全局，不拖垮其它摄像头）。
-- **组件热重载**：`POST /api/admin/components/reload`（鉴权保护，请求体 `{"impls": {"detector": "acme"}, "kinds": [...]}`，`impls` 值可为字符串或字符串列表；仅传 `kinds` 时按当前配置重新构造）支持 `detector` / `vlm` / `pose` / `face` / `face_gate` / `notify_policy` / `notifier`。流程为「全部目标预解析+深校验+构造 → 原子替换引用 → 更新 settings 与健康元数据 → 视觉/门控变化时 `Supervisor.rebuild_all()` 重建 worker（保留未到期冷却）→ 关闭旧实例」；任一目标失败返回 400 且旧组件与 worker 完全不变。`notifier` 列表为 `CompositeNotifier` fan-out，`detector`/`vlm` 列表为 `FailoverChain`；`pose`/`face` 未启用且未显式给实现时跳过（`skipped[kind]="disabled"`）。`stream` / `tracker` / `clip_encoder` 走上述按路覆盖或重启生效；升级已加载的第三方包代码仍需重启进程。
+- **组件热重载**：`POST /api/admin/components/reload`（鉴权保护，请求体 `{"impls": {"detector": "acme"}, "kinds": [...]}`，`impls` 值可为字符串或字符串列表；仅传 `kinds` 时按当前配置重新构造）支持 `detector` / `vlm` / `pose` / `face` / `face_gate` / `notify_policy` / `notifier`。流程为「全部目标预解析+深校验+构造 → 原子替换引用 → 更新 settings 与健康元数据 → 视觉/门控变化时 `Supervisor.rebuild_all()` 重建 worker（保留未到期冷却）→ 关闭旧实例」；全程持有 `Supervisor.component_lock`（与 `sync()` / `rebuild_all()` 同一把可重入锁），与并发 reload 及按路覆盖/摄像头配置变更串行化；任一目标失败返回 400 且旧组件与 worker 完全不变。`notifier` 列表为 `CompositeNotifier` fan-out，`detector`/`vlm` 列表为 `FailoverChain`；`pose`/`face` 未启用且未显式给实现时跳过（`skipped[kind]="disabled"`）。`stream` / `tracker` / `clip_encoder` 走上述按路覆盖或重启生效；升级已加载的第三方包代码仍需重启进程。
 
 ### 3.2 可选仓储能力（存储扩展）
 
@@ -282,7 +282,7 @@ class PetResolver:
 
 ## 7. 安全与许可
 
-- `entry_points` 是**进程内代码执行**，第三方插件等同被信任的代码，只应安装来源可靠的包；1.5 起可用 `CAMWATCH_PLUGIN_ALLOWLIST` 按入口名/前缀限制可加载的 `camwatch.components` 与 `camwatch.events`（默认空 = 不限制），但它不是安全沙箱。
+- `entry_points` 是**进程内代码执行**，第三方插件等同被信任的代码，只应安装来源可靠的包；1.5 起可用 `CAMWATCH_PLUGIN_ALLOWLIST` 按入口名/前缀限制可加载的 `camwatch.components`、`camwatch.events`、`camwatch.pet_reid` 与 `camwatch.routes`（默认空 = 不限制），但它不是安全沙箱。
 - 主仓采用 AGPL-3.0-only；以网络服务形式提供 camwatch 时须遵守第 13 节向交互用户提供源码。第三方插件若与 camwatch 形成结合作品，其许可兼容性需自行评估（见根目录 [NOTICE](../../NOTICE)）。
 - 默认人脸实现依赖的 `insightface buffalo_l` 预训练模型仅限非商业学术研究，商用需自行取得模型授权或关闭人脸比对；替换为人脸组件时请同样核对模型许可。
 
@@ -293,9 +293,11 @@ class PetResolver:
 ```bash
 pip install --no-deps -e ./app                            # 1. 安装宿主（如已装可跳过）
 pip install --no-deps -e ./examples/camwatch-plugin-demo   # 2. 真装示例插件（必须 pip install）
-CAMWATCH_STUB=0 CAMWATCH_DETECTOR_IMPL=demo camwatch --check  # 3. 预检契约，确认 [可用] detector=demo (契约 1.1) 与事件订阅 incident.demo
+CAMWATCH_STUB=0 CAMWATCH_DETECTOR_IMPL=demo camwatch --check  # 3. 预检契约，确认 [可用] detector=demo (契约 1.1)、事件订阅 incident.demo、插件路由 routes.demo 与宠物 re-ID 段落
 CAMWATCH_STUB=0 CAMWATCH_DETECTOR_IMPL=demo camwatch --check --deep  # 可选：构造组件并校验形状/签名
 ```
+
+示例插件刻意声明 `camwatch_contract = "1.1"`（组件/事件）与 `"1.2"`（路由），用于持续验证旧版插件对 1.5 宿主的向后兼容；按 1.5 契约构建的插件把声明改为 `"1.5"` 即可，无需改动宿主代码（1.5 的组件守卫、failover 链、白名单与预检对 1.1 插件同样生效）。
 
 启动后可用 `CAMWATCH_DETECTOR_IMPL=demo` / `CAMWATCH_NOTIFIER_IMPL=demo` / `CAMWATCH_FACE_GATE_IMPL=demo` 替换对应组件，并多出「示例面板」导航（`GET /api/plugins/demo/ping`）；事件订阅者 `incident.demo` 默认随装配生效（`CAMWATCH_PLUGIN_DEMO_EVENTS_OUT=/tmp/events.jsonl` 可观察收到的事件）。示例插件的 `CAMWATCH_PLUGIN_DEMO_*` 配置见其 [README](../../examples/camwatch-plugin-demo/README.md)。
 
