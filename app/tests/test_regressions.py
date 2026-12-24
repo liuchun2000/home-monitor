@@ -1,9 +1,9 @@
-"""ASSESSMENT_2026-12-13 修复回归自测。
+"""核心行为回归自测（D1–D20）。
 
 运行：
     cd app && .venv/bin/python tests/test_regressions.py
 
-覆盖本轮修掉的缺陷，全部用 stub / 临时目录，不需要真实摄像头、模型或 Ollama：
+全部用 stub / 临时目录，不需要真实摄像头、模型或 Ollama：
   D1  VLM 等待期不驱动识别采样与 YOLO（后台解码继续）
   D2  pose_since 放行后清零，持续确认每次都重新累计
   D3  face=None 时门控退回 P0（纯 VLM）

@@ -1,6 +1,6 @@
 """REST 路由 CRUD 与边界分支验收（rules / spaces / cameras / system）。
 
-补测此前仅由脚本风格 tests/test_api.py 覆盖、pytest 未收集的路径：
+覆盖 rules / spaces / cameras / system / health 的 CRUD 与边界分支：
   - rules：创建、更新（含 404）、删除（含 404）及删除后漏报报告归属清空；
   - spaces：创建、更新（含 404）、删除（含被摄像头绑定 400 与 404）；
   - cameras：创建/更新校验（space_id、overrides、notify_policy 400）、mediamtx 自动解析、

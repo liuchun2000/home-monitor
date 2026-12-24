@@ -3,7 +3,7 @@
 设计目标：
   - 装配期 ``registry.validate_component`` 把「成员存在性 + 宽松签名 + 必须同步」
     汇总成结构化报告（``ValidationReport`` / ``ValidationIssue``），供 ``--check``、
-    ``/api/health`` 与装配降级共用，不再是只有一条字符串原因；
+    ``/api/health`` 与装配降级共用结构化报告，而不是只有一条字符串原因；
   - 运行期 ``ComponentGuard`` 在每个组件方法返回后调用 :func:`validate_return` 做
     轻量 duck-typing 校验：返回值明显不符合公开契约（如 ``detect`` 返回 ``None``）
     时记录违约并计为一次失败（触发熔断/降级），而不是把坏结果静默传进管道；
@@ -225,12 +225,13 @@ def safe_default_for(kind: str, method: str) -> Any:
     详情：
       - detector.detect / tracker.track → ``[]``（视为无目标，不产生告警）；
       - vlm.analyze → 带 error 的 ``VlmVerdict``（主链路按 VLM 失败处理，不误判命中）；
-      - pose.estimate → ``None``（姿态门控退回放行，保持 P0 行为）；
+      - pose.estimate → ``None``（姿态门控退回放行）；estimate_all → ``[]``；
       - face.recognize → 空脸 ``FaceAssessment(faces=0)``（门控走无脸跳过，不把家人当陌生人）；
       - notifier.publish → ``False``；notify_policy.decide → ``NotifyDecision(deliver=True)``
         （策略组件故障时与 PolicyNotifier 的「透传」降级口径一致）；
       - face_gate.decide → ``UNCERTAIN/passed=False``（门控故障时不放行告警）；
-      - stream.read → ``None``、stream.health → ``{}``；notify_policy.describe → ``{}``；
+      - stream.read → ``None``、stream.health → ``{}``；
+        notify_policy.describe → ``{}``、flush_due → ``0``；
       - 其余（close/write/bind 等）→ ``None``。
     """
     k = kind.lower()

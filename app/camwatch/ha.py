@@ -632,6 +632,7 @@ class HaDiscoveryService:
         """按当前库内传感器状态与规则全量对齐配置/状态，并清理已删除实体的 retained。"""
         spaces = self._space_names()
         states = self._sensor_states()
+        # desired 收集本次应保留的全部主题：节点状态 + 传感器发现/状态/属性 + 事件发现。
         desired: set[str] = {
             availability_topic(self.node_id),
             incident_state_topic(self.node_id),
@@ -655,6 +656,7 @@ class HaDiscoveryService:
         self._publish_event_config(event_types)
         with self._lock:
             stale = sorted(self._retained - desired)
+        # HA 不会主动通知实体删除：向差集主题发布空 payload 清除 broker 上的 retained 消息。
         for topic in stale:
             self._publish(topic, "")
             with self._lock:

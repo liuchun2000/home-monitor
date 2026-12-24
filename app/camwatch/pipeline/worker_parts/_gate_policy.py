@@ -1,8 +1,9 @@
-"""默认人脸门控策略（ThreeBandPolicy）与内部纯函数。
+"""默认人脸门控策略（ThreeBandPolicy）与策略内部纯函数。
 
-公开契约已迁至 `camwatch.plugins.gate`（由 `camwatch.plugins` 统一导出），
-本模块 re-export 以保持内部与历史 import 路径兼容。第三方插件请只依赖
-`camwatch.plugins`，不要引用本私有模块。
+本模块实现三档门控策略，并从 `camwatch.plugins.gate` 导出契约符号供
+`_gate.py` 与内部测试引用；契约本体定义于 `camwatch.contracts`，对外由
+`camwatch.plugins` 发布，宿主与插件共享同一份类型对象。
+第三方插件请只依赖 `camwatch.plugins`，不要引用本私有模块。
 
 不变量：
   - `ThreeBandPolicy` 不读写 `rt`、不调用 logger：只根据 `FaceGateContext`
@@ -14,7 +15,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from ...plugins.gate import (  # noqa: F401 - re-export 兼容历史 import
+from ...plugins.gate import (  # noqa: F401 - 本模块导出供内部与测试使用
     FaceDecision,
     FaceGateContext,
     FaceGateDecision,
@@ -34,7 +35,7 @@ __all__ = [
 def _classify_per_face(per_face: list[dict], ceiling: float) -> tuple[list, list, list]:
     """把逐脸比对结果分为 (陌生人, 不确定, 未匹配)。纯计算。
 
-    判据与内联代码逐字一致：未匹配 = known 为假；陌生人 = 未匹配中 sim < ceiling；
+    判据：未匹配 = known 为假；陌生人 = 未匹配中 sim < ceiling；
     不确定 = 未匹配中 sim >= ceiling。
     """
     unmatched = [p for p in per_face if not p.get("known")]
@@ -56,7 +57,7 @@ def _info_log(msg: str, *args: Any) -> FaceGateLog:
 
 
 class ThreeBandPolicy:
-    """默认三档门控策略：明确陌生人 / 不确定带 / 家人，与历史行为逐字等价。"""
+    """默认三档门控策略：明确陌生人 / 不确定带 / 家人。"""
 
     def decide(self, ctx: FaceGateContext) -> FaceGateDecision:
         fa = ctx.fa

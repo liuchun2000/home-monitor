@@ -1,8 +1,8 @@
 """通知策略扩展点（契约 1.3）：决定已落库事件是否立即发布。
 
 与 ``Notifier``（往哪儿发：MQTT / Webhook / 空实现）正交：``NotifyPolicy`` 负责
-「发不发」——静默时段、去重聚合、严重级别穿透等裁决；默认实现
-``DefaultNotifyPolicy`` 与拆分前 ``PolicyNotifier`` 内联的 A 组策略逐条等价。
+「发不发」——静默时段、去重聚合、严重级别穿透等裁决；
+默认实现为 ``DefaultNotifyPolicy``。
 
 公开导入面::
 
@@ -61,8 +61,8 @@ class DefaultNotifyPolicy:
     """默认通知策略：静默时段 / critical 穿透 / 去重聚合 / 窗口结束摘要。
 
     设计要点：
-      - 静态时段判定与去重窗口逻辑逐条保持拆分前 ``PolicyNotifier`` 的语义：
-        决策字段 quiet/suppressed/dedup_skipped/group_count 与旧版完全一致；
+      - 决策字段 quiet/suppressed/dedup_skipped/group_count 写入
+        ``evidence.notify_decision``；
       - 静默期不补发（已确认取舍）：窗口内事件照常落库、只记 suppressed 计数，
         时段结束不发历史消息；
       - 去重窗口按 (camera, scope, type) 计数；窗口内首条放行、后续累计。
@@ -92,7 +92,7 @@ class DefaultNotifyPolicy:
         # key -> 聚合摘要 timer（仅在 summary_notify=True 且窗口开启时存在）
         self._timers: dict[tuple[str, str, str], threading.Timer] = {}
         # 摄像头静默状态统计：camera_id -> (本地日期 YYYY-MM-DD, 当日抑制条数)，
-        # 供 /api/status 展示。按天自动清零——旧版是进程累计值却叫"今日"，跨天会严重误导。
+        # 供 /api/status 展示，按本地日期自动清零。
         self._suppressed_today: dict[str, tuple[str, int]] = {}
 
     def bind(self, publish: Callable[[IncidentView], bool]) -> None:
@@ -105,7 +105,7 @@ class DefaultNotifyPolicy:
 
         days 语义是"窗口从哪一天开始"：跨天窗口（如周一 22:00–07:00）的
         次日 00:00–07:00 仍属于周一起始的窗口，因此凌晨段应检查昨天是否在
-        days 内，而不是只检查 today.weekday()（旧实现在这里会失效）。
+        days 内，而不是只检查 today.weekday()。
         """
         days = set(getattr(window, "days", None) or [])
         try:

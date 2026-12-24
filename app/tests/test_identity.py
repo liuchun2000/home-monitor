@@ -1,10 +1,10 @@
-"""阶段1：轨迹身份锚点（IdentityTracker）自测。
+"""轨迹身份锚点（IdentityTracker）自测。
 
 运行：
     cd app && .venv/bin/python tests/test_identity.py
 依赖：numpy（无需 insightface / ultralytics）
 
-覆盖点（对应方案 PERSON_RECOGNITION_PLAN §3 阶段1）：
+覆盖点（方案 PERSON_RECOGNITION_PLAN §3）：
   1. top_k 连续高质量帧才建锚（防首帧误锁）
   2. 已建锚后低质量帧继承身份（抗漂移核心）
   3. 按 (camera_id, track_id) 隔离：同框多人 / 跨摄像头不串号

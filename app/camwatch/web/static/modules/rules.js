@@ -33,7 +33,7 @@ export let RULE_DEFAULTS = { vlm_schema: FALLBACK_VLM_SCHEMA, vlm_prompt: '' };
 
 /* 规则字段元数据：单一事实来源为后端 rule_specs.py，经 GET /api/schema/rules 拉取。
    RULE_FIELDS / RULE_FIELD_LIMITS / GATED_FIELDS / GATE_CONTROLS / RULE_HINTS 均由
-   applyRuleSchema() 从接口响应派生，前端不维护第二份硬编码（旧版散落在本文件常量里）。 */
+   applyRuleSchema() 从接口响应派生，前端不维护第二份硬编码。 */
 export let RULE_FIELDS = [];
 export let RULE_FIELD_LIMITS = {};
 export let GATED_FIELDS = {};

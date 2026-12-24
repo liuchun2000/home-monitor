@@ -1,4 +1,24 @@
-"""camwatch：家庭监控应用（空间/摄像头管理 + 动态采样管道）。"""
+"""camwatch：家庭监控应用（空间/摄像头管理 + 动态采样管道）。
+
+二次开发入口（详见 ``docs/PLUGIN_DEVELOPMENT.md``）：
+
+  - 替换/新增组件（detector / vlm / pose / face / face_gate / notifier /
+    notify_policy / stream / tracker / clip_encoder）：entry_points 组
+    ``camwatch.components``，由 ``CAMWATCH_<KIND>_IMPL`` 选用；摄像头可在
+    ``Camera.component_overrides`` 中按路覆盖；契约见 ``camwatch.plugins``，
+    装配与校验见 ``camwatch.registry``，热重载见 ``camwatch.reload``；
+  - 订阅事件：entry_points 组 ``camwatch.events``，入口名 ``<event>.<name>``，
+    见 ``camwatch.events``；
+  - 挂载第三方 REST 路由与前端面板：entry_points 组 ``camwatch.routes``，
+    见 ``camwatch.api.plugin_routes``；
+  - 宠物个体 re-ID：entry_points 组 ``camwatch.pet_reid``，见 ``camwatch.pets``；
+  - 插件私有配置：``CAMWATCH_PLUGIN_<NAME>_<KEY>``，经 ``camwatch.plugins.plugin_config`` 读取；
+  - 修改预置规则、提示词与 VLM 输出契约：``camwatch.rule_specs``（唯一事实来源）；
+  - 接入其它存储后端：实现 ``camwatch.storage.protocols`` 的域协议，经
+    ``storage.factory.build_storage`` 或 ``build_state(settings, db=...)`` 注入。
+
+内置能力的装配顺序与降级边界见 ``camwatch.api.bootstrap``，主处理链路见 ``camwatch.pipeline``。
+"""
 
 import warnings
 

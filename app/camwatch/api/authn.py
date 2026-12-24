@@ -24,7 +24,7 @@ from ..auth import COOKIE_NAME, CSRF_HEADER, UserRecord, hash_token
 from ..config import Settings
 
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
-# 受保护的文档端点（与旧 token_guard 保护面一致：/docs、/redoc、/openapi.json）
+# 受保护的文档端点（/docs、/redoc、/openapi.json）
 PROTECTED_DOC_PATHS = frozenset({
     "/docs", "/redoc", "/openapi.json", "/docs/oauth2-redirect",
 })
@@ -109,6 +109,7 @@ def make_auth_guard(settings: Settings) -> Callable[..., Any]:
     """构造 FastAPI HTTP 中间件函数（闭包绑定 create_app 时的 settings）。"""
 
     def _db() -> Any:
+        # 延迟导入 get_state：state.py 依赖本模块构造鉴权守卫，避免模块级循环导入。
         from .state import get_state
 
         return get_state().db
@@ -116,6 +117,8 @@ def make_auth_guard(settings: Settings) -> Callable[..., Any]:
     async def guard(request: Request, call_next: Callable[..., Any]) -> Response:
         path = request.url.path
         protected = path.startswith("/api") or path in PROTECTED_DOC_PATHS
+        # 门禁顺序：公开路径 → 认证 → 首次登录强制改密 → cookie 会话的 CSRF 校验；
+        # 任一层不通过即短路，不再执行后续检查或业务路由。
         if not protected or is_public_path(path):
             return await call_next(request)
 
@@ -132,6 +135,8 @@ def make_auth_guard(settings: Settings) -> Callable[..., Any]:
                 {"detail": "首次登录必须修改密码"},
                 status_code=403,
             )
+        # Bearer token 由调用方显式携带，不依赖浏览器自动附加，因此只校验 cookie 会话；
+        # compare_digest 避免按字节早退泄露时序信息。
         if ctx.kind == "cookie" and request.method.upper() not in SAFE_METHODS:
             provided_csrf = request.headers.get(CSRF_HEADER, "")
             if not provided_csrf or not secrets.compare_digest(
@@ -141,6 +146,7 @@ def make_auth_guard(settings: Settings) -> Callable[..., Any]:
                     {"detail": "CSRF 校验失败，请刷新页面后重试"},
                     status_code=403,
                 )
+        # 认证上下文挂到 request.state，供路由层复用而不重复解析凭据。
         request.state.auth = ctx
         return await call_next(request)
 

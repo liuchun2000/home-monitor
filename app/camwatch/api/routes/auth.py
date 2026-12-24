@@ -93,8 +93,14 @@ def auth_me(request: Request, st: StateDep) -> dict[str, Any]:
 
 @router.post("/auth/login")
 def auth_login(payload: LoginIn, request: Request, st: StateDep) -> JSONResponse:
+    """校验凭据并签发会话：同源检查 → 锁定检查 → 密码校验 → 落库 token_hash 并下发 Cookie。
+
+    数据库只保存 token 的哈希，明文 token 仅随本次响应写入 HttpOnly Cookie，
+    csrf_token 随响应体返回给页面；库泄露也无法直接伪造会话。
+    """
     if not (payload.username or "").strip() or not payload.password:
         raise HTTPException(400, "请输入用户名和密码")
+    # 防登录 CSRF：带 Origin 时必须与 Host 同源，避免第三方页面代发登录请求。
     if not _same_origin(request):
         raise HTTPException(403, "跨站登录请求被拒绝")
     db, settings = st.db, st.settings
@@ -104,20 +110,24 @@ def auth_login(payload: LoginIn, request: Request, st: StateDep) -> JSONResponse
     now = time.time()
     if user is None:
         raise HTTPException(401, "用户名或密码错误")
+    # 先检查锁定窗口再校验密码：锁定期内不暴露密码对错，也不继续累加失败次数。
     if user.locked_until and user.locked_until > now:
         wait = int(user.locked_until - now) + 1
         raise HTTPException(429, f"登录失败次数过多，请 {wait} 秒后再试")
     if not verify_password(password, user.password_hash):
         attempts = user.failed_attempts + 1
+        # 连续失败达到阈值才锁定，否则只累加计数；成功登录会清零。
         locked_until = now + LOCK_SECONDS if attempts >= MAX_LOGIN_FAILURES else 0.0
         db.update_user_login_failure(user.id, attempts, locked_until)
         raise HTTPException(401, "用户名或密码错误")
 
     db.mark_user_login_success(user.id)
+    # 顺带清理过期会话，防止 session 表在长期运行中无限增长。
     db.delete_expired_sessions(now)
     token = new_token()
     csrf_token = new_token()
     ttl = int(settings.session_ttl_s)
+    # session_ttl_s <= 0 表示会话永不过期（expires_at=None）。
     expires_at = now + ttl if ttl > 0 else None
     db.create_session(
         user_id=user.id,

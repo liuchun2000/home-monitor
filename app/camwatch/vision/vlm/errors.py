@@ -8,7 +8,7 @@ from typing import Any
 
 # 上下文超限的 400 正文（llama.cpp / Ollama 纯文本格式）：
 #   "request (12605 tokens) exceeds the available context size (8192 tokens)"
-# 仅用于识别文案；不再从正文抽 token 数字——TokenHub/vLLM 等网关的错误体不带数字。
+# 仅用于识别文案；不从正文抽 token 数字——TokenHub/vLLM 等网关的错误体不带数字。
 _CONTEXT_OVERFLOW_RE = re.compile(
     r"request\s*\(\d+\s*tokens?\)\s*exceeds the available context size\s*\(\d+\s*tokens?\)",
     re.I,
@@ -91,8 +91,7 @@ def classify_vlm_error(error: str, status_code: int | None = None) -> tuple[bool
       3. 配置/认证类（缺依赖、404、401/403、模型名错）→ 确定性。
       4. JSON 解析失败（模型稳定输出非 JSON）→ 确定性。
 
-    未知错误判为**可重试**，保持与旧版"任何错误都短重试"的行为兼容；
-    真正的边界由 ``vlm_max_retries`` 限定，不会无限重试。
+    未知错误保守判为**可重试**，重试次数由 ``vlm_max_retries`` 限定，不会无限重试。
     """
     low = (error or "").lower()
     if status_code is not None:

@@ -1,13 +1,12 @@
-"""陌生人事件"证据截图无人"误报修复回归自测。
+"""陌生人事件"证据截图无人"误报防护自测。
 
 运行：cd app && .venv/bin/python tests/test_face_false_positive.py
 
-背景（现场 2026-12-20）：stranger 规则报了 5 条事件，证据图里全是客厅杂物、没有人。
-根因链：face_independent=1 让画面无人时也全图跑 insightface → 它在杂物纹理上误检出
-8px 的假脸 → roi_face_boost 放大 6 倍到 48px 通过 min_face_px=32 → 相似度仅 0.01~0.04
-被当"明确陌生人" → face_authoritative=1 不调 VLM 直接告警 → 证据截图就是这张空画面。
+场景：stranger 规则在画面无人时，全图 insightface 在杂物纹理上误检出 8px 假脸，
+roi_face_boost 放大到 48px 通过 min_face_px=32 后，相似度仅 0.01~0.04 却被当成
+"明确陌生人"；face_authoritative=1 不调 VLM 直接告警，证据截图就是空画面。
 
-本测试覆盖两处修复：
+本测试验证两处防护：
   A 相似度地板：与家人库相似度极低的脸按"非人脸纹理误检"丢弃，不判陌生人。
   B min_face_px 三级覆盖：全局→规则→摄像头逐级以更精确者为准（可放宽可收紧），未设置用全局。
 """
@@ -157,7 +156,7 @@ def test_min_face_px_override_is_hierarchical():
     face = _FakeFace(np.array([1.0, 0.0, 0.0], dtype="float32"), bbox=(0, 0, 20, 20))
     frame = np.zeros((64, 64, 3), dtype="uint8")
 
-    # 覆盖=16（更精确，放宽）→ 以 16 为准，20px 脸可用（旧实现取 max 会拉回 32，正是要修的点）
+    # 覆盖=16（更精确）优先于全局 32，使 20px 脸达到门槛
     r1 = _recognizer([face], min_face_px=32)
     fa1 = r1.recognize(frame, threshold=0.45, min_face_px=16)
     assert fa1.faces == 1, f"覆盖 16 应以其为准，20px 脸可用: {fa1.reason}"

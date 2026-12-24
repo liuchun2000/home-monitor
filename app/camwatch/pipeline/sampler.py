@@ -54,9 +54,8 @@ __all__ = [
 class CameraWorker(StreamMixin, ScheduleMixin, GateMixin, VlmMixin, EvidenceMixin):
     """一个摄像头一个 worker：共享流/一次推理/帧缓冲，按规则状态机采样。
 
-    方法体已按职责拆到 worker_parts/ 的各个 mixin；这里只保留构造、生命周期与
-    状态查询方法。所有 mixin 共享同一个实例（self），因此 self.<协作方法> 的直接
-    调用保持不变，行为与拆分前完全一致。
+    业务方法由 worker_parts/ 的各个 mixin 提供；本类保留构造、生命周期与
+    状态查询方法。所有 mixin 共享同一个实例（self），直接通过 self.<协作方法> 调用。
     """
 
     def __init__(
@@ -89,13 +88,13 @@ class CameraWorker(StreamMixin, ScheduleMixin, GateMixin, VlmMixin, EvidenceMixi
         # D：人脸门控判定策略；None 时 _face_gate 退回默认 ThreeBandPolicy
         self.face_gate_policy = face_gate_policy
         self.on_incident = on_incident
-        # D1：事件触发录像管理器（None=不录制，兼容旧测试与手写 worker）
+        # 事件触发录像管理器（None=不录制，供手工构造 worker 的调用方省略）
         self.recorder = recorder
         self._init_buffers(rules, settings)
         self._init_transport(camera, settings, stream_factory)
         self._init_identity(settings)
-        # 阶段1：跟踪检测器必须每路独立——ByteTrack 的 persist 状态在模型实例内，
-        # 全局共享会导致 camera 间 track_id 串号。
+        # 跟踪检测器每路独立：ByteTrack 的 persist 状态保存在模型实例内，
+        # 全局共享会导致不同摄像头间 track_id 串号。
         self._track_detector: Any = None
         if self.track_enabled:
             self._init_tracker_impl(camera, settings)
@@ -106,19 +105,19 @@ class CameraWorker(StreamMixin, ScheduleMixin, GateMixin, VlmMixin, EvidenceMixi
     def _init_buffers(self, rules: list[EventRule], settings: Settings) -> None:
         """初始化规则运行时、帧缓冲与预取配置。"""
         self.runtimes: dict[str, RuleRuntime] = {r.id: RuleRuntime(r) for r in rules}
-        # M5：按摄像头+规则加载空间级区域（启用绑定+启用区域），并恢复 schedule 规则状态。
+        # 按摄像头+规则加载空间级区域（启用绑定+启用区域），并恢复 schedule 规则状态。
         self.rule_zones: dict[str, Any] = load_camera_zones(self.db, self.camera.id, [r.id for r in rules])
         for rid, rt in self.runtimes.items():
             zone = self.rule_zones.get(rid)
             rt.zone_id_applied = zone.id if zone is not None else ""
         restore_rule_verdicts(self.db, settings, self.camera.id, self.runtimes)
-        # M6：恢复绑定区域最近传感器状态到规则运行时（不触发强制复核，避免启动即刷 VLM）。
+        # 恢复绑定区域最近传感器状态到规则运行时（不触发强制复核，避免启动即刷 VLM）。
         restore_rule_sensors(self.db, self.camera.id, self.runtimes)
-        # C1：仅当存在 motion 模式规则且全局开关开启时才算帧差，零多余开销。
+        # 仅当存在 motion 模式规则且全局开关开启时才算帧差，零多余开销。
         motion_rules = [r for r in rules if r.trigger_mode == TriggerMode.MOTION]
         self.motion_rules = motion_rules
         self.ring = FrameRing(settings.ring_max_frames)
-        # P1-3：预触发小图缓冲。后台线程按固定 fps 抓缩略帧，
+        # 预触发小图缓冲。后台线程按固定 fps 抓缩略帧，
         # 触发时用它的触发前片段 + 主 ring 的触发后片段拼窗口，解决"缓冲只有一帧"。
         self.prefetch_enabled = bool(settings.prefetch_enabled) and any(
             r.trigger_mode == TriggerMode.OBJECT and r.pre_buffer_s > 0 for r in rules
@@ -138,7 +137,7 @@ class CameraWorker(StreamMixin, ScheduleMixin, GateMixin, VlmMixin, EvidenceMixi
         self._stream = (stream_factory() if stream_factory else self._default_stream())
         self._tune_stream(self._stream)
         self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix=f"vlm-{camera.id}")
-        # P5：证据保存（摔倒会逐帧重跑姿态）改到单线程后台执行，不阻塞主循环
+        # 证据保存（摔倒会逐帧重跑姿态）改到单线程后台执行，不阻塞主循环
         self._evidence_executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix=f"evidence-{camera.id}"
         )
@@ -164,8 +163,8 @@ class CameraWorker(StreamMixin, ScheduleMixin, GateMixin, VlmMixin, EvidenceMixi
 
     def _init_identity(self, settings: Settings) -> None:
         """初始化每摄像头独立的身份跟踪器与跟踪开关。"""
-        # 阶段1：每摄像头一个身份跟踪器（跨本摄像头规则共享，按 track_id 隔离，绝不跨摄像头）。
-        # track_enabled=0 时构造出来但不会被门控调用，零开销、行为完全等同旧版。
+        # 每摄像头一个身份跟踪器（跨本摄像头规则共享，按 track_id 隔离，绝不跨摄像头）。
+        # track_enabled=0 时仍构造但不被门控调用，零开销；门控按逐帧结果判定。
         self.identity = IdentityTracker(
             min_px=settings.track_anchor_min_px,
             min_det=settings.track_anchor_min_det,
@@ -250,7 +249,7 @@ class CameraWorker(StreamMixin, ScheduleMixin, GateMixin, VlmMixin, EvidenceMixi
             camera_id=camera.id,
             camera_name=camera.name,
             state=PipelineState.CONNECTING,
-            # P5：per-rule 状态数组从启动就有全量条目，不必等第一次状态切换
+            # per-rule 状态数组从启动就有全量条目，不必等第一次状态切换
             rules=[
                 {
                     "rule_id": r.id,
@@ -301,7 +300,7 @@ class CameraWorker(StreamMixin, ScheduleMixin, GateMixin, VlmMixin, EvidenceMixi
         self._executor.shutdown(wait=False, cancel_futures=True)
         # 证据后台任务写库需要 db 仍可用，因此先等它收尾再关库
         self._evidence_executor.shutdown(wait=True, cancel_futures=False)
-        # D1：停止该摄像头进行中的事件录像（已绑定事件的片段仍会正常收尾）
+        # 停止该摄像头进行中的事件录像（已绑定事件的片段仍会正常收尾）
         if self.recorder is not None:
             try:
                 self.recorder.cancel_camera(self.camera.id)
@@ -340,7 +339,7 @@ class CameraWorker(StreamMixin, ScheduleMixin, GateMixin, VlmMixin, EvidenceMixi
     def _build_window(self, trigger_ts: float, end_ts: float, pre_buffer_s: float) -> list[FrameItem]:
         """拼时序窗口：触发前用预取小图，触发后用主 ring 全尺寸帧。
 
-        预取关闭或还没攒到帧时，退回原来从主 ring 取触发前帧的行为（完全兼容 P1-2）。
+        预取关闭或还没攒到帧时，触发前帧直接从主 ring 取。
         """
         pre: list[FrameItem] = []
         if self.prefetch_enabled and pre_buffer_s > 0:
@@ -349,7 +348,7 @@ class CameraWorker(StreamMixin, ScheduleMixin, GateMixin, VlmMixin, EvidenceMixi
         post = self.ring.window(trigger_ts, end_ts)
         if pre:
             return pre + post
-        # 没有预取帧时退回 P1-2：整段都从主 ring 取（含触发前）
+        # 没有预取帧时整段都从主 ring 取（含触发前）
         return self.ring.window(trigger_ts - pre_buffer_s, end_ts)
 
 
@@ -393,9 +392,8 @@ class CameraWorker(StreamMixin, ScheduleMixin, GateMixin, VlmMixin, EvidenceMixi
                 s.state = state
             if rule is not None:
                 s.active_rule = rule
-                # P0 修复（2026-12-17）：IDLE 巡检走的是 _update_status，过去只有
-                # _set_rule_state 会写 rules[]，导致状态数组永远停在
-                # "connecting / 等待启动"。凡是带 rule 的状态更新都同步 per-rule 条目。
+                # IDLE 巡检与规则状态切换都会同步 per-rule 条目，
+                # 避免状态数组停在 "connecting / 等待启动"。
                 self._sync_rule_entry_locked(rule, state, message)
             if message is not None:
                 s.message = message
@@ -407,8 +405,8 @@ class CameraWorker(StreamMixin, ScheduleMixin, GateMixin, VlmMixin, EvidenceMixi
                 s.yolo_hits += 1
             if vlm_call:
                 s.vlm_calls += 1
-                # 不再刷新 last_sample_ts：该字段语义是"最近一次取帧"，
-                # 过去被 VLM 完成事件覆写，导致采样心跳时间不可信。
+                # last_sample_ts 只在取帧时刷新，语义固定为"最近一次取帧"，
+                # 不受 VLM 完成事件影响，采样心跳因此可信。
             if incident:
                 s.incidents += 1
             if vlm_failure is True:
@@ -449,7 +447,7 @@ class CameraWorker(StreamMixin, ScheduleMixin, GateMixin, VlmMixin, EvidenceMixi
         if message is not None:
             entry["message"] = message
         if rt is not None:
-            # 前端按此墙上截止时间自行倒计时，不再依赖后端周期性刷新文案。
+            # 前端按此墙上截止时间自行倒计时，文案不随后端状态刷新变化。
             entry["cooldown_until_wall"] = rt.cooldown_until_wall
         entry["updated_at"] = time.time()
 

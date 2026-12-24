@@ -25,7 +25,7 @@ from .sampler import CameraWorker
 
 logger = logging.getLogger(__name__)
 
-# D12：摄像头级 overrides 白名单。只允许"采样节奏 / 阈值 / 开关 / 提示词"类参数，
+# 摄像头级 overrides 白名单。只允许"采样节奏 / 阈值 / 开关 / 提示词"类参数，
 # 不允许覆盖 id、trigger_mode、enabled 等决定规则身份与状态机语义的字段。
 OVERRIDE_FIELDS: frozenset[str] = frozenset({
     "trigger_classes", "object_min_confidence",
@@ -82,7 +82,7 @@ class Supervisor:
         self.stream_factory = stream_factory
         self.track_factory = track_factory
         self.on_incident = on_incident
-        # D1：事件触发录像管理器（与 worker 共享；None=不录制）
+        # 事件触发录像管理器（与 worker 共享；None=不录制）
         self.recorder = recorder
 
         self.workers: dict[str, CameraWorker] = {}

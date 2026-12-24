@@ -34,7 +34,7 @@ def _require_face_library(st: Any, *, stub_message: str) -> Any:
     """家人库写接口的统一前置校验，返回具备 FaceLibrary 能力的组件。
 
     异常语义：
-      - 演示模式 → 400（沿用历史文案）
+      - 演示模式 → 400
       - 未启用人脸 / 装配失败 → 400（沿用「人脸比对不可用」提示）
       - 只实现 FaceRecognizer.recognize 的第三方组件 → 501（Not Implemented），
         明确提示缺少 FaceLibrary，而不是 AttributeError 或被误报成解码失败
@@ -64,7 +64,7 @@ class FaceAddIn(BaseModel):
     """用 base64 传图，避免为了 multipart 再装 python-multipart。
 
     兼容两种调用（可同时给，会合并去重）：
-    - 单张（旧）：{"name": ..., "image_b64": "..."}
+    - 单张：{"name": ..., "image_b64": "..."}
     - 多张（新）：{"name": ..., "images_b64": ["...", "..."]}
     """
 
@@ -99,7 +99,7 @@ def list_faces(st: StateDep) -> dict[str, Any]:
     fallback = st.face is None and not st.stub
     return {
         "enabled": st.face is not None,
-        # D3：模型真正可用 / 已回退到纯 VLM，界面要给出醒目提示
+        # 模型真正可用 / 已回退到纯 VLM，界面要给出醒目提示
         "model_ready": st.face is not None and not st.stub,
         "fallback": fallback,
         "error": err,
@@ -228,7 +228,7 @@ def add_face(payload: FaceAddIn, st: StateDep) -> dict[str, Any]:
     import base64
     import binascii
 
-    # 逐张解码/录入，单张失败不影响其余；全部失败才沿用旧的 400 语义。
+    # 逐张解码/录入，单张失败不影响其余；全部失败返回 400。
     added = 0
     failed: list[dict[str, Any]] = []
     for idx, one in enumerate(images):

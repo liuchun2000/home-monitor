@@ -60,6 +60,7 @@ def _build_guarded(kind: str, name: str, settings: Any) -> dict[str, Any]:
         detail = "；".join(
             f"{i.method or '契约'}: {i.message}" for i in report.issues if i.severity == "error"
         )
+        # 契约校验失败也要释放已构造实例，热重载失败不得残留半成品资源。
         close = getattr(raw, "close", None)
         if callable(close):
             try:
@@ -72,6 +73,7 @@ def _build_guarded(kind: str, name: str, settings: Any) -> dict[str, Any]:
             kind, raw, name=resolved, contract=declared, **_guard_kwargs(settings)
         )
     except Exception as exc:  # noqa: BLE001
+        # 守卫包装失败走同样的释放路径，两条失败分支的资源处理保持对称。
         close = getattr(raw, "close", None)
         if callable(close):
             try:
@@ -185,8 +187,14 @@ def _build_failover_kind(
 
 
 def _build_notifier(state: Any, payload_impl: Any, has_payload: bool) -> dict[str, Any]:
+    """构造热重载后的通知目标：payload 覆盖优先于配置，单通道直连、多通道广播。
+
+    通知通道是 fan-out 而非 failover：所有成员同时收到事件，单个通道失败不影响其余通道。
+    构造失败时用 _close_built 释放已构建成员，调用方在整体替换前负责关闭旧组件。
+    """
     settings = state.settings
     names: list[str] = []
+    # payload 显式指定实现时覆盖配置；否则读多通道配置，未配置再回退单通道 notifier_impl。
     if has_payload:
         names = _payload_names("notifier", payload_impl)
     else:
@@ -200,12 +208,14 @@ def _build_notifier(state: Any, payload_impl: Any, has_payload: bool) -> dict[st
         for name in names:
             built.append(_build_guarded("notifier", name, settings))
     except Exception:
+        # 中途失败时释放已构建的前置成员，避免热重载留下未关闭实例。
         _close_built(built)
         raise
     if len(built) == 1:
         return _single_target("notifier", built[0], has_payload=has_payload)
     members = [b["comp"] for b in built]
     resolved = [b["resolved"] for b in built]
+    # 多通道组装为 CompositeNotifier，按配置顺序广播；健康检查以 mode=fanout 呈现。
     comp = CompositeNotifier(members)
     return {
         "kind": "notifier",
@@ -352,7 +362,7 @@ def reload_components(
             f"不支持热重载的 kind: {', '.join(bad)}；可用: {', '.join(GLOBAL_RELOAD_KINDS)}"
         )
     targets_kinds = list(dict.fromkeys(requested + list(payload))) or list(GLOBAL_RELOAD_KINDS)
-    # 阶段 1：先构建全部目标（失败不留副作用）
+    # 先构建全部目标（失败不留副作用）
     targets: dict[str, dict[str, Any]] = {}
     built_all: list[Any] = []
     try:
@@ -371,7 +381,7 @@ def reload_components(
     skipped: dict[str, str] = {}
     old_components: list[Any] = []
     needs_rebuild = False
-    # 阶段 2：替换引用并更新元数据（构造已全部成功）
+    # 替换引用并更新元数据（构造已全部成功）
     for kind, target in targets.items():
         if target.get("skip"):
             skipped[kind] = str(target["skip"])
@@ -384,7 +394,7 @@ def reload_components(
         reloaded.append(kind)
         if kind in _VISION_KINDS:
             needs_rebuild = True
-    # 阶段 3：重建 worker，再关闭旧组件
+    # 重建 worker，再关闭被替换的组件
     workers: dict[str, str] = {}
     if needs_rebuild:
         try:

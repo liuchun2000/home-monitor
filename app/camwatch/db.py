@@ -1,8 +1,13 @@
-"""SQLite 持久层兼容入口（re-export）。
+"""SQLite 持久层的顶层导入面。
 
-实现已按业务域拆分到 ``camwatch.storage``：分域协议在 ``camwatch.storage.protocols``，
-SQLite mixin 实现与 ``Database`` 门面在 ``camwatch.storage.sqlite``。本模块保留旧
-导入路径 ``from camwatch.db import Database`` 供既有代码/测试/脚本使用。
+实现位于 ``camwatch.storage``：分域 Repository 协议在 ``camwatch.storage.protocols``，
+连接/schema 基座与各业务域 mixin 在 ``camwatch.storage.sqlite``，``Database`` 门面
+由这些 mixin 组合而成。本模块只从上述模块导出 ``Database``、``SCHEMA_VERSION`` 等
+常用符号，不定义实现。
+
+统一从此处导出是为了让内部代码、脚本与测试拿到同一个 ``Database`` 类对象，
+避免多处定义造成 ``isinstance`` 判定漂移；第三方插件只需依赖
+``camwatch.storage.protocols`` 的协议形状。
 """
 
 from __future__ import annotations

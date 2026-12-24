@@ -1,4 +1,4 @@
-"""拉流健康判定与自动重连自测（解码劣化修复）。
+"""拉流健康判定与自动重连自测。
 
 运行：
     cd app && .venv/bin/python tests/test_stream_health.py
@@ -7,8 +7,7 @@
   [h264] error while decoding MB 18 20
   [h264] corrupted macroblock ...
 但 OpenCV 这一层**不抛异常**——要么返回一张整幅灰块图，要么卡住反复吐同一帧。
-旧实现只在 grab/retrieve 抛异常时重连，于是坏连接被一直沿用。
-
+仅靠 grab/retrieve 异常触发重连会一直沿用坏连接，因此还需检测以下信号。
 这里用假 VideoCapture 逐条验证四类信号：
   S1 连续 grab 失败           -> 立刻重连（不等 reconnect_interval_s）
   S2 连续两帧灰块             -> 重连（单帧放过）

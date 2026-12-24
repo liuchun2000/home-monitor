@@ -46,7 +46,11 @@ def _map_bbox(
 
 @dataclass
 class _MatchResult:
-    """逐张脸比对结果（recognize 的中间聚合，字段语义与原局部变量一致）。"""
+    """逐张脸比对与最佳脸选择的中间聚合。
+
+    保存逐脸明细、向量、bbox 坐标变换链与被相似度地板过滤的分值，
+    供构造 FaceAssessment 以及跨帧身份建锚使用。
+    """
 
     per_face: list[dict[str, Any]] = field(default_factory=list)
     embeddings: list[Any] = field(default_factory=list)
@@ -161,6 +165,7 @@ class InsightFaceRecognizer:
                 if not faces:
                     logger.warning("照片里没检出人脸，已跳过: %s", img_path)
                     continue
+                # 一张照片可能检出多张脸，取检测置信度最高的那张作为该照片的特征。
                 best = max(faces, key=lambda f: float(getattr(f, "det_score", 0.0)))
                 emb = np.asarray(best.normed_embedding, dtype="float32")
                 embs.append(emb)
@@ -168,6 +173,8 @@ class InsightFaceRecognizer:
                     "path": str(img_path), "emb": emb,
                     "det_score": float(getattr(best, "det_score", 0.0)),
                 })
+            # 同一人的多张照片取 embedding 均值再归一化，作为该人的单一比对锚点；
+            # 没有任何可用照片的目录不进 gallery，避免空向量参与相似度计算。
             if embs:
                 mean = np.mean(np.stack(embs), axis=0)
                 norm = float(np.linalg.norm(mean)) or 1.0
@@ -210,10 +217,9 @@ class InsightFaceRecognizer:
 
         saved_path = ""
         with self._lock:
-            # 文件编号与 gallery 更新放在同一把锁内：旧实现在锁外用
-            # len(folder.iterdir())+1 取号，并发/批量上传时两次调用会算出同一个
-            # 编号并互相覆盖照片。这里取"第一个未占用的序号"，写盘失败也保持
-            # 索引与磁盘一致（saved_path="" 时不往 photos 里记路径）。
+            # 文件编号与 gallery 更新放在同一把锁内，取"第一个未占用的序号"：
+            # 并发/批量上传时若用 len(folder.iterdir())+1 取号会算出相同编号并互相覆盖；
+            # 写盘失败时 saved_path="" 不记入 photos，保持索引与磁盘一致。
             if save:
                 folder = self.known_dir / name
                 try:
@@ -376,8 +382,8 @@ class InsightFaceRecognizer:
                         boosted_usable.append((f2, (a, b, c, d),
                                                [(off2, sc2)] + list(base_transforms), _face_quality(f2, True)))
                         boosted_source_ids.add(id(f))
-            # 逐脸回退：哪张脸放大成功才替换哪张脸；放大失败/无有效脸时保留原图结果。
-            # 否则原本已达标的 32~96px 正脸会被二次放大失败静默丢弃。
+            # 逐脸回退：只有放大成功且有效的脸才替换原图结果，避免二次放大失败时
+            # 把已达标的 32~96px 正脸静默丢弃。
             if boosted_source_ids:
                 usable = [item for item in usable if id(item[0]) not in boosted_source_ids]
                 usable.extend(boosted_usable)
@@ -387,16 +393,16 @@ class InsightFaceRecognizer:
         self, usable: list[_UsableFace], gallery: dict[str, Any], mpx: int, thr: float, np: Any
     ) -> _MatchResult:
         """逐张脸与家人库比对并汇总最优脸；被相似度地板过滤的脸只记入 low_sim_dropped。"""
-        # D5：逐张脸比对，per_face 保留每张脸的相似度/最相似家人/是否家人。
+        # 逐张脸比对，per_face 保留每张脸的相似度/最相似家人/是否家人。
         # 聚合字段仍取"最像家人"的那张，保持 FaceAssessment 既有语义。
         result = _MatchResult(
             best_bbox=usable[0][1],
             best_transforms=usable[0][2],
             best_quality=usable[0][3],
         )
-        # 相似度地板过滤掉的"疑似非人脸纹理"：insightface 对杂物/花纹也会硬挤出
-        # 一张脸和 embedding，这种向量与家人库几乎正交（现场实测 0.01~0.04），
-        # 门控原本只看"是否低于阈值"，越低越判陌生，于是画面无人的误检被当成铁证。
+        # 相似度地板过滤"疑似非人脸纹理"：insightface 对杂物/花纹也会挤出一张脸
+        # 和 embedding，这种向量与家人库几乎正交（实测 0.01~0.04）；若只按
+        # "低于阈值即陌生人"判定，这类误检会被当成最强证据。
         for face, bbox, transforms, quality in usable:
             emb = np.asarray(face.normed_embedding, dtype="float32")
             face_name, face_sim = "", -1.0
@@ -406,8 +412,8 @@ class InsightFaceRecognizer:
                 if sim > face_sim:
                     face_name, face_sim = name, sim
             # 地板只拦截"原帧本来就很小、靠放大才达到比对尺寸"的脸。真实陌生人
-            # 与家人库余弦相似度也可能 <0.10，不能仅凭低相似度判为非人脸；否则
-            # 正脸陌生人会在门控被静默丢弃（2026-12-20 推流视频复现）。
+            # 与家人库余弦相似度也可能 <0.10，不能仅凭低相似度判为非人脸，
+            # 否则正脸陌生人会在门控被静默丢弃。
             # 原帧尺寸按 bbox 映射链计算，不能用放大后的检测图尺寸，否则 8px 纹理
             # 放大到 48px 后会绕过保护，重新造成"证据图无人却报陌生人"。
             mapped_for_quality = _map_bbox(bbox, transforms)
@@ -417,7 +423,7 @@ class InsightFaceRecognizer:
             )
             # 地板仅在家人库非空时有意义：库空走下面的 gallery_size=0 分支，
             # 那时 face_sim 恒为 -1，不能拿地板把它误伤成"无脸"。
-            # getattr 兜底：测试桩/旧代码用 object.__new__ 构造时可能没有该属性。
+            # getattr 兜底：测试桩或 object.__new__ 构造的实例可能没有该属性。
             sim_floor = getattr(self, "min_similarity", 0.10)
             if (
                 gallery and sim_floor > 0 and face_sim < sim_floor
@@ -436,7 +442,7 @@ class InsightFaceRecognizer:
                 "best_name": face_name,
                 "known": bool(gallery) and face_sim >= thr,
                 "bbox": [round(float(v), 1) for v in mapped],
-                # 阶段1：逐脸质量（检测图尺度），供门控"逐脸建锚"用
+                # 逐脸质量（检测图尺度），供门控"逐脸建锚"用
                 "face_px": round(float(quality["face_px"]), 1),
                 "det_score": round(float(quality["det_score"]), 3),
                 "boosted": bool(quality["boosted"]),
@@ -447,7 +453,7 @@ class InsightFaceRecognizer:
         self, frame: Any, boxes: Any = None, *, threshold: float | None = None,
         reference_top_k: int = 0, min_face_px: int | None = None,
     ) -> FaceAssessment:
-        # D4：门控把规则级 face_threshold 传进来，识别器不再自行用全局阈值判 known。
+        # 识别器按门控传入的规则级 face_threshold 判 known，不自行改用全局阈值。
         thr = float(self.threshold if threshold is None else threshold)
         # 人脸短边下限逐级覆盖：全局 CAMWATCH_FACE_MIN_PX → 规则 face_min_px → 摄像头 overrides，
         # supervisor 已把摄像头 overrides 合并进规则对象，故非 None 直接采用，只有 None 才沿用全局值。
@@ -456,7 +462,7 @@ class InsightFaceRecognizer:
         with self._lock:
             gallery = dict(self._gallery)
         gallery_size = len(gallery)
-        # P1-4：人框很小时先裁 ROI 并放大再检测；放大倍数与偏移用于把 bbox 映射回原帧。
+        # 人框很小时先裁 ROI 并放大再检测；放大倍数与偏移用于把 bbox 映射回原帧。
         infer_frame, roi_info, offset, scale = self._prepare_infer_frame(frame, boxes)
 
         try:
@@ -470,7 +476,7 @@ class InsightFaceRecognizer:
         if not faces:
             return FaceAssessment(faces=0, reason="未检出人脸", gallery_size=gallery_size)
 
-        # 阶段1：usable 第 4 项为该脸在"检测所在图"上的质量，供建锚判定。
+        # usable 第 4 项为该脸在"检测所在图"上的质量，供建锚判定。
         base_transforms: list[tuple[tuple[int, int], float]] = []
         if roi_info is not None:
             base_transforms.append((offset, scale))

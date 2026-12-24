@@ -22,7 +22,7 @@ from ...timeutil import get_timezone_name
 from ...zones import zone_health
 from ..plugin_routes import snapshot as plugin_snapshot
 from ..state import AppState, StateDep
-from ._common import _merge  # noqa: F401 - 兼容旧 import（tests/test_per_camera_track.py）
+from ._common import _merge  # noqa: F401 - 本模块导出供内部与测试使用
 
 router = APIRouter(prefix="/api")
 logger = logging.getLogger(__name__)
@@ -92,13 +92,13 @@ def _health_payload(st: AppState) -> dict[str, Any]:
         "onvif_network": st.settings.onvif_network,
         "pose": type(getattr(st.pose, "inner", st.pose)).__name__ if st.pose else None,
         "face": type(getattr(st.face, "inner", st.face)).__name__ if st.face else None,
-        # D3/D14：把"声明启用"与"真正可用"分开暴露
+        # 把"声明启用"与"真正可用"分开暴露
         "pose_ready": comp["pose_ready"],
         "face_ready": comp["face_ready"],
         "detector_ready": comp["detector_ready"],
         "vlm_reachable": vlm_ok,
         "vlm_error": vlm_error,
-        # C3：全局 VLM 队列的实时状态（未装配时为 None）
+        # 全局 VLM 队列的实时状态（未装配时为 None）
         "vlm_queue": st.vlm_executor.stats() if st.vlm_executor is not None else None,
         # 1.5：事件总线运行态（模式/队列深度/丢弃/处理器错误与耗时）
         "event_bus": st.event_bus.stats() if st.event_bus is not None else None,
@@ -125,25 +125,25 @@ def _health_payload(st: AppState) -> dict[str, Any]:
             "event_errors": dict(st.event_subscriber_errors),
             "allowlist": _plugin_allowlist(),
         },
-        # G 组：前端实时预览配置（auto/hls/snapshot + HLS 基地址）
+        # 前端实时预览配置（auto/hls/snapshot + HLS 基地址）
         "preview": {
             "mode": mode,
             "hls_base_url": getattr(st.settings, "hls_base_url", ""),
         },
-        # D 组：片段存储用量 + 录制运行态（供运维与健康告警查看）
+        # 片段存储用量 + 录制运行态（供运维与健康告警查看）
         "storage": st.recorder.storage_status() if st.recorder is not None else None,
         "recording": st.recorder.stats() if st.recorder is not None else None,
-        # M4：宠物丢失跨摄像头状态机（可用性/解析器/订阅与后台线程/事件计数）
+        # 宠物丢失跨摄像头状态机（可用性/解析器/订阅与后台线程/事件计数）
         "pets": st.pets.stats() if st.pets is not None else {"available": False},
-        # M5：空间级区域 ROI 与规则状态持久化（可选仓储能力 + 开关 + 计数）
+        # 空间级区域 ROI 与规则状态持久化（可选仓储能力 + 开关 + 计数）
         "zones": {
             **zone_health(st.db),
             "roi_enabled": bool(getattr(st.settings, "zone_roi_enabled", True)),
             "rule_state_persist": bool(getattr(st.settings, "rule_state_persist", True)),
         },
-        # M6：外部传感器输入与融合（可选仓储能力 + 开关 + 计数 + MQTT 订阅状态）
+        # 外部传感器输入与融合（可选仓储能力 + 开关 + 计数 + MQTT 订阅状态）
         "sensors": sensors_info,
-        # M7：Home Assistant 原生集成（MQTT Discovery 发布状态 + HA 服务通知通道统计）
+        # Home Assistant 原生集成（MQTT Discovery 发布状态 + HA 服务通知通道统计）
         "home_assistant": ha_info,
     }
 
@@ -157,7 +157,7 @@ def health(st: StateDep) -> dict[str, Any]:
 
 @router.get("/health/alerts")
 def health_alerts(st: StateDep) -> dict[str, Any]:
-    """E 组：系统健康告警接口（摄像头离线/画面卡死/VLM 不可达/片段存储水位）。
+    """系统健康告警接口（摄像头离线/画面卡死/VLM 不可达/片段存储水位）。
 
     按需评估：调用方按自身频率轮询，持续时间达 health_sustain_s 后进入 alerts，
     未达阈值进入 pending，条件消失记录 recovered。本版本只提供接口，不推送/不建页面。
@@ -214,7 +214,7 @@ def set_dashboard(payload: DashboardIn, st: StateDep) -> list[str]:
 def get_defaults() -> dict[str, Any]:
     """新建规则用的默认契约/提示词，唯一来源 rule_specs.py。
 
-    前端不再硬编码 VLM schema：新建规则时拉本端点，避免前后端两处定义漂移。
+    前端新建规则时拉本端点获取 VLM schema，避免前后端两处定义漂移。
     同时返回预置规则 id 列表，便于前端/脚本核对。
     """
     return {
@@ -236,10 +236,9 @@ def get_rule_schema() -> dict[str, Any]:
 
 @router.get("/status")
 def pipeline_status(st: StateDep) -> list[dict[str, Any]]:
-    """P1：把全局 VLM 队列（含趋势告警）与 worker 的延迟队列随状态一并返回。
+    """返回各摄像头状态，并附全局 VLM 队列（含趋势告警）与延迟队列观测。
 
-    之前 vlm_queue 只在 /api/health 里，前端 reloadAll() 只取 stub/timezone，
-    运行状态页完全看不到排队与积压；现在每个摄像头状态都带同一份全局队列快照。
+    每个摄像头状态都带同一份全局队列快照，供运行状态页查看排队与积压。
     """
     rows = [s.model_dump() for s in st.supervisor.all_status()]
     vq = st.vlm_executor.stats() if st.vlm_executor is not None else None
@@ -249,7 +248,7 @@ def pipeline_status(st: StateDep) -> list[dict[str, Any]]:
             row["queue_alert"] = vq.get("backlog_reason", "")
         else:
             row["queue_alert"] = ""
-        # A 组：通知策略运行态（当前是否静默、今日抑制条数），供运行状态页展示。
+        # 通知策略运行态（当前是否静默、今日抑制条数），供运行状态页展示。
         if st.policy_notifier is not None:
             row["notify"] = st.policy_notifier.describe(row.get("camera_id", ""))
         else:

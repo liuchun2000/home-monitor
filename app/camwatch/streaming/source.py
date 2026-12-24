@@ -21,7 +21,7 @@
   要么返回一张灰块/彩块图，要么彻底卡住反复吐同一帧。只靠 grab 抛异常判断失联，
   连接会被一直沿用，画质越跑越差直到取不到帧。所以这里按四类信号做健康判定，
   命中即释放连接重建：
-    1) grab/read 抛异常或返回空帧（原有）；
+    1) grab/read 抛异常或返回空帧；
     2) 连续读到"整幅均匀灰块"——FFmpeg 解码失败的典型填充帧（非黑场）；
     3) 连续收到完全相同的帧超过 frozen_timeout_s——流卡死、解码器不再前进；
     4) 连接寿命超过 max_age_s——主动重建，避免错误无限累积。
@@ -146,7 +146,7 @@ class VideoStream:
             out["error"] = f"open 异常: {exc}"
 
     def open(self) -> bool:
-        """D9：open 有硬超时。OpenCV 打开不可达 RTSP 时可能长时间挂起。
+        """open 有硬超时。OpenCV 打开不可达 RTSP 时可能长时间挂起。
 
         用 daemon 线程执行 + join(timeout)，超时即判失败；线程结束后 cap 由 GC 释放，
         不会阻塞 worker 主循环，也不会阻止进程退出。
@@ -380,7 +380,7 @@ class VideoStream:
     def probe(cls, source: str | int, *, timeout_s: float = 8.0) -> StreamProbe:
         """摄像头管理页的"测试流"用：打开、取一帧、读元信息后关闭。
 
-        D9：timeout_s 真正生效——探测整体放进 daemon 线程，超时即返回明确失败，
+        timeout_s 真正生效——探测整体放进 daemon 线程，超时即返回明确失败，
         而不是让 HTTP 请求跟着 OpenCV 一起挂起。
         """
         started = time.monotonic()

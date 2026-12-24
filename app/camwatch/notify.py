@@ -229,7 +229,7 @@ class PolicyNotifier:
 
     设计要点：
       - 实现同一 Notifier 协议，装配为 on_incident = PolicyNotifier(...).publish；
-        策略为空（未启用/未配置）时完全透传，不写决策，行为与改造前一致。
+        策略为空（未启用/未配置）时完全透传，不写决策。
       - 裁决逻辑默认由 ``DefaultNotifyPolicy`` 承担（静默/去重/摘要/穿透）；
         第三方可通过 ``CAMWATCH_NOTIFY_POLICY_IMPL`` 替换（契约见
         ``camwatch.plugins.NotifyPolicy``）。
@@ -308,7 +308,7 @@ class PolicyNotifier:
         try:
             policy = self._resolve_policy(incident.camera_id)
             if policy is None or not getattr(policy, "enabled", True):
-                # 无策略 = 老行为：直接透传，不写决策（保持旧事件视图干净）。
+                # 无策略时直接透传，不写决策字段。
                 return bool(self._inner.publish(incident))
 
             decision = self._engine.decide(incident, policy)

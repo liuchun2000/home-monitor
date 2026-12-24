@@ -58,9 +58,9 @@ class ScheduleMixin(WorkerBase):
     ) -> None:
         """进入冷却：同时设单调截止与墙上截止，并无条件写库（记录完整）。
 
-        写库与全局开关无关：开关只决定启动时是否"使用"库记录（start() 里判断）。
-        这样先以开关=0 记录、后改开关=1 重启，之前的冷却也能被恢复。
-        persist=False 仅用于瞬态短重试（重试帧在内存、跨进程恢复无意义），跳过写库。
+        写库与全局开关无关：开关只决定启动时是否"使用"库记录（start() 里判断），
+        因此库里始终保留完整冷却记录。persist=False 仅用于瞬态短重试
+        （重试帧在内存、跨进程恢复无意义），跳过写库。
         """
         with self._cooldown_lock:
             if now is None:
@@ -203,13 +203,13 @@ class ScheduleMixin(WorkerBase):
                 # 取帧前 continue，规则会一直停在 COOLDOWN。每轮先独立推进普通冷却，
                 # 保证静默期按墙上/单调时间准确结束；重试与降级探测仍由原分支处理。
                 self._expire_cooldowns(now)
-                # D1：VLM 等待期间不消费新帧、不跑 YOLO，只低频轮询 future；
+                # VLM 等待期间不消费新帧、不跑 YOLO，只低频轮询 future；
                 # 后台共享帧源仍持续解码并更新最新帧与预取缓冲，恢复后直接取当前画面。
                 self._poll_vlm(now)
                 self._sync_stream_health()
                 due = self._next_due(now)
                 if due is None:
-                    # P5：全部规则都在 VLM 时不再驱动分析节拍（D1 语义不变），
+                    # 全部规则都在 VLM 时不驱动分析节拍，
                     # 但仍低频把最新帧放进 ring，避免 VLM 结束后窗口出现时间空洞。
                     self._keepalive_frame(now)
                     self._stop.wait(0.05)
@@ -234,7 +234,7 @@ class ScheduleMixin(WorkerBase):
                     continue
 
                 ts = snapshot.capture_ts
-                # 阶段1：跟踪开启时走独立实例的 track() 拿 track_id；失败回退 detect()。
+                # 跟踪开启时走独立实例的 track() 拿 track_id；失败回退 detect()。
                 # 每帧 prune 过期锚点（内部是轻量字典扫描，仅 track_enabled 时执行）。
                 try:
                     if self.track_enabled and self._track_detector is not None:
@@ -280,7 +280,7 @@ class ScheduleMixin(WorkerBase):
             small = cv2.resize(frame, (width, max(1, int(h * width / w))))
             gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY) if small.ndim == 3 else small
             return np.asarray(gray, dtype=np.uint8)
-        except Exception:  # noqa: BLE001 - 假帧/依赖缺失时退回"每轮都送检"的旧行为
+        except Exception:  # noqa: BLE001 - 假帧/依赖缺失时按"每轮都送检"处理
             return None
 
 
@@ -290,7 +290,7 @@ class ScheduleMixin(WorkerBase):
         """schedule 长周期规则：画面无变化则跳过本轮 VLM（保留最大复核间隔兜底）。
 
         只对 idle_interval_s >= schedule_gate_min_interval_s 的规则生效，
-        短间隔快照类规则（含测试桩）行为完全不变。静止画面下状态不可能翻转，
+        短间隔快照类规则（含测试桩）不参与该门控。静止画面下状态不可能翻转，
         跳过 VLM 不会漏掉状态变化；渐变类事件由 schedule_max_interval_s 强制复核。
         """
         rule = rt.rule
@@ -314,7 +314,7 @@ class ScheduleMixin(WorkerBase):
                 changed = True
         rt.last_schedule_thumb = thumb
         if force:
-            # M6：传感器确认触发（wet/open 或命中后恢复）跳过本轮无变化门控，立即送 VLM 复核
+            # 传感器确认触发（wet/open 或命中后恢复）跳过本轮无变化门控，立即送 VLM 复核
             rt.last_schedule_check_ts = now
             return False
         if changed:
@@ -375,12 +375,12 @@ class ScheduleMixin(WorkerBase):
 
         if rule.trigger_mode == TriggerMode.SCHEDULE:
             # 无关联物事件：巡检到点取当前帧送 VLM（状态翻转才告警）。
-            # M5：绑定了启用区域的规则先裁剪到区域外接矩形，再做无变化门控与送 VLM。
+            # 绑定了启用区域的规则先裁剪到区域外接矩形，再做无变化门控与送 VLM。
             frame = self._apply_zone(rt, frame)
-            # M6：传感器确认触发时跳过本轮无变化门控（消费一次强制标记）。
+            # 传感器确认触发时跳过本轮无变化门控（消费一次强制标记）。
             force = bool(rt.sensor_force_check)
             rt.sensor_force_check = False
-            # 长周期规则先做无变化门控，静止画面不再无条件周期调用 VLM。
+            # 长周期规则先做无变化门控，静止画面跳过周期 VLM 调用。
             if self._schedule_unchanged(rt, frame, now, force=force):
                 self._update_status(
                     state=PipelineState.IDLE, rule=rule.id,
@@ -397,11 +397,11 @@ class ScheduleMixin(WorkerBase):
         # OBJECT：普通规则仍由通用 YOLO 命中关联物触发。
         # 摔倒规则例外：姿态模型本身会检出 person 和关键点，必须独立运行，
         # 否则通用 YOLO 把横躺的人误判成 dog/cat 时会漏掉整个人，姿态门控
-        # 连被调用的机会都没有（2026-12-14 真实采样复现）。
+        # 连被调用的机会都没有。
         wanted = set(rule.trigger_classes)
         hits = [d for d in detections if d.class_name in wanted and d.confidence >= rule.object_min_confidence]
         pose_independent = rule.use_pose and self.pose is not None
-        # P3：人脸初筛同样不依赖通用 YOLO person 框。insightface 自带人脸检测，
+        # 人脸初筛同样不依赖通用 YOLO person 框。insightface 自带人脸检测，
         # 人远/背对/倒地导致 YOLO 漏检 person 时，仍可在全图直接检出人脸。
         # CAMWATCH_FACE_INDEPENDENT=0 可关掉这层兜底，画面无人时省掉全图检测。
         face_independent = (
@@ -418,7 +418,7 @@ class ScheduleMixin(WorkerBase):
             )
             return
 
-        # ---- P1 初筛：先确认"值不值得叫 VLM"，再决定是否加密采样
+        # ---- 初筛：先确认"值不值得叫 VLM"，再决定是否加密采样
         passed, gate_message = self._run_p1_gates(rt, ts, frame, hits)
         if not passed:
             self._update_status(state=PipelineState.IDLE, rule=rule.id, message=gate_message)
@@ -427,7 +427,7 @@ class ScheduleMixin(WorkerBase):
         self._begin_triggered(rt, ts, hits, now, pose_independent, face_independent)
 
     def _apply_zone(self, rt: RuleRuntime, frame: Any) -> Any:
-        """M5：schedule 规则按绑定区域裁剪帧（无区域/未启用/关闭 ROI 时原样返回）。
+        """schedule 规则按绑定区域裁剪帧（无区域/未启用/关闭 ROI 时原样返回）。
 
         每次评估刷新绑定：区域 id 变化（改绑/停用/删除）会清掉内存中的
         ``last_verdict`` 并从当前区域重新开始状态识别，同时更新证据门控 ``zone``。
@@ -442,7 +442,7 @@ class ScheduleMixin(WorkerBase):
             rt.zone_id_applied = zone_id
             rt.last_verdict = None
             rt.gate_notes.pop("zone", None)
-            # M6：区域切换后旧区域的传感器上下文不再适用，等待下次读数重新镜像。
+            # 区域切换后旧区域的传感器上下文不再适用，等待下次读数重新镜像。
             clear_runtime_sensor(rt)
             rt.gate_notes.pop("sensor", None)
         if zone is None:
@@ -476,7 +476,7 @@ class ScheduleMixin(WorkerBase):
                     # 降级态恢复探测：全局节流，避免多规则同时把失败的 VLM 调用放大 N 倍。
                     self._start_probe(rt, now)
                 elif rt.retry_pending and rt.retry_frames:
-                    # 块①：瞬态错误重试——复用同一帧窗口，不重走门控、不重发候选。
+                    # 瞬态错误重试——复用同一帧窗口，不重走门控、不重发候选。
                     rt.retry_pending = False
                     self._set_rule_state(rt, PipelineState.VLM, "瞬态失败后重试同一帧窗口")
                     self._launch_vlm(rt, rt.retry_frames)
@@ -525,9 +525,9 @@ class ScheduleMixin(WorkerBase):
 
         if rule.use_face:
             passed, note = self._face_gate(rt, ts, frame, hits)
-            # P3：不确定带 + 跨帧投票在门控外层生效；_face_gate 保持单次判定语义。
-            # 组件不可用（D3 退回 P0 纯 VLM）时不参与投票，避免把整条链卡死。
-            # 两条路线明确分层（2026-12-17）：
+            # 不确定带 + 跨帧投票在门控外层生效；_face_gate 保持单次判定语义。
+            # 组件不可用（退回纯 VLM）时不参与投票，避免把整条链卡死。
+            # 两条路线明确分层：
             #   - face_authoritative=True（现场）：人脸是最终裁决，三档都不调 VLM；
             #     跨帧投票照样生效（人脸侧的多帧确认，压住远景单帧误判）；
             #     不确定带由 _face_vote_step 直接拦截，不产生"放行 VLM"的误导日志。
@@ -551,17 +551,17 @@ class ScheduleMixin(WorkerBase):
     ) -> None:
         """门控通过后进入 TRIGGERED：重置候选态、建窗口、启录像并落候选事件。"""
         rule = rt.rule
-        # D2：进入 TRIGGERED 时清掉持续确认状态，下一次巡检必须重新累计倒地时长
+        # 进入 TRIGGERED 时清掉持续确认状态，下一次巡检必须重新累计倒地时长
         rt.pose_since = 0.0
         rt.pose_hits = 0
-        # P4：候选事件在门控通过时立即落库，不能带上一轮的 VLM 耗时残留
+        # 候选事件在门控通过时立即落库，不能带上一轮的 VLM 耗时残留
         rt.vlm_elapsed_s = 0.0
         rt.vlm_queue_wait_s = 0.0
         rt.vlm_inference_s = 0.0
         rt.trigger_ts = ts
         rt.last_active_ts = ts
         rt.window = self._build_window(ts, ts, rule.pre_buffer_s)
-        # D1：门控通过即开始录像（不等 VLM 判定：事发到落库可达 15–120s）
+        # 门控通过即开始录像（不等 VLM 判定：事发到落库可达 15–120s）
         self._start_recording(rt, ts)
         # 以人脸为准：人脸判 stranger 后不调用 VLM，直接落库告警（跳过候选先行流程，
         # 因为候选先行是为"等 VLM 复核"设计的，这里没有 VLM 复核可等）。
@@ -582,7 +582,7 @@ class ScheduleMixin(WorkerBase):
         )
         if hits:
             rt.yolo_hits += 1
-            # M4：记录命中的关联物类名（写入 evidence.gates.hit_classes），供宠物状态机
+            # 记录命中的关联物类名（写入 evidence.gates.hit_classes），供宠物状态机
             # 按物种归组（cat/dog）与后续排障回看“到底是哪类目标触发的”。
             rt.gate_notes["hit_classes"] = sorted({
                 str(getattr(d, "class_name", "") or "") for d in hits
@@ -591,9 +591,9 @@ class ScheduleMixin(WorkerBase):
                 self._status.yolo_hits += 1
 
         # C2 候选先行：门控通过即以候选态落库（不等 VLM），把首次告警延迟压到 <3s。
-        # 块③：候选使用独立事件类型 xxx_candidate；candidate_notify 决定粗判是否告警。
+        # 候选使用独立事件类型 xxx_candidate；candidate_notify 决定粗判是否告警。
         if rule.candidate_first:
-            # 竞态修复：若上一轮候选仍悬挂（异常路径残留），先标记 superseded，
+            # 若上一轮候选仍悬挂（异常路径残留），先标记 superseded，
             # 杜绝它永远 pending。正常流程下 candidate_incident_id 已在复核时清空。
             if rt.candidate_incident_id:
                 self.db.update_incident_review(

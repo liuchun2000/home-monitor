@@ -2,15 +2,15 @@
 
 第三方插件只需依赖 ``camwatch.contracts`` / ``camwatch.plugins`` 与 ``camwatch.registry``，
 不要导入 ``camwatch.pipeline.*`` / ``camwatch.vision.*`` / ``camwatch.notify*`` 等内部实现路径。
-内部实现模块反向导入本文件的契约定义，因此 0.x 内部重构不会改变公开符号的身份与签名。
+内部实现模块从本文件导入契约定义，公开符号的身份与签名由本文件统一确定。
 
 工厂参数的类型注解统一使用本模块的**只读视图协议**（``SettingsView`` / ``CameraView`` /
 ``IncidentView`` / ``NotificationPolicyView``）：宿主实际传入的是 ``Settings`` / ``Camera`` /
 ``Incident`` / ``NotificationPolicy`` 对象，它们结构化满足这些视图。第三方插件无需导入
 内部模型即可获得静态类型提示，且视图只读，不承诺可写内部字段。
 
-契约版本见 ``CONTRACT_VERSION``（单一定义源在 ``camwatch.registry``，
-由 ``camwatch.plugins`` re-export）；请在工厂函数或组件类上声明 ``camwatch_contract``，
+契约版本常量 ``CONTRACT_VERSION`` 定义于 ``camwatch.registry``，
+由 ``camwatch.plugins`` 导出；请在工厂函数或组件类上声明 ``camwatch_contract``，
 装配时由 ``registry.check_contract`` 与 ``registry.check_shape`` 双重校验。
 """
 
@@ -135,8 +135,8 @@ class Detection:
     class_name: str
     confidence: float
     bbox: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)  # x1,y1,x2,y2
-    # 阶段1：ByteTrack 分配的轨迹 id；-1 表示未跟踪（旧 detect() 路径或不参与跟踪的类别）。
-    # 默认 -1 保证既有 Detection(name, conf, bbox) 三参构造完全兼容。
+    # ByteTrack 分配的轨迹 id；-1 表示未跟踪（detect() 路径或不参与跟踪的类别）。
+    # 默认 -1 使 Detection(name, conf, bbox) 三参构造可用。
     track_id: int = -1
 
 
@@ -167,10 +167,10 @@ class VlmVerdict:
     # 错误分类：只有瞬态错误值得有限重试；确定性错误重试只会拖延迟、刷屏。
     retryable: bool = False       # 该错误是否为瞬态、值得重试
     error_class: str = ""         # 错误类别（http_transient/http_permanent/network/parse/config/contract_mismatch/queue_*）
-    # P4：把端到端耗时拆成排队等待与模型推理，便于定位"慢的是排队还是推理"
+    # 把端到端耗时拆成排队等待与模型推理，便于定位"慢的是排队还是推理"
     queue_wait_s: float = 0.0
     inference_s: float = 0.0
-    # P2：返回体是否满足规则声明的 Schema（False 时 error_class=contract_mismatch）
+    # 返回体是否满足规则声明的 Schema（False 时 error_class=contract_mismatch）
     contract_ok: bool = True
 
     @property
@@ -237,7 +237,7 @@ class FaceAssessment:
     """一次人脸比对的结果。
 
     聚合字段（similarity/best_name/known）仍指"最像家人的那张脸"，
-    D5 新增 per_face 记录**每一张**可用人脸的判断，供门控逐脸放行。
+    per_face 记录**每一张**可用人脸的判断，供门控逐脸放行。
     """
 
     known: bool = False                # 最像家人的那张脸是否匹配到家人
@@ -253,13 +253,13 @@ class FaceAssessment:
     # 不确定带辅助：与"最像家人的那张脸"相似度最高的 top-K 家人原始照片（含姓名/相似度/路径），
     # 供不确定带把参考照一起送 VLM 做外貌比对；仅在 recognize(reference_top_k>0) 时填充。
     reference_photos: list[dict[str, Any]] = field(default_factory=list)
-    # 阶段1：最像家人那张脸的质量信号，供"高置信帧建锚"用。语义与 similarity/best_name 对齐
+    # 最像家人那张脸的质量信号，供"高置信帧建锚"用。语义与 similarity/best_name 对齐
     # （都指同一张 best face）。face_px=短边像素（原帧尺度），det_score=检测置信度，
-    # boosted=是否经过二次放大才达到可比像素。默认值保证既有构造/测试桩不受影响。
+    # boosted=是否经过二次放大才达到可比像素。
     face_px: float = 0.0
     det_score: float = 0.0
     boosted: bool = False
-    # 阶段1：逐脸 embedding（512 维归一化向量），与 per_face 一一对应，供 identity 建锚/EMA。
+    # 逐脸 embedding（512 维归一化向量），与 per_face 一一对应，供 identity 建锚/EMA。
     # 不落盘、不进 as_dict（向量太大且含隐私）；仅内存态给门控/身份跟踪用。
     embeddings: list[Any] = field(default_factory=list)
 
@@ -273,7 +273,7 @@ class FaceAssessment:
             "reason": self.reason,
             "gallery_size": self.gallery_size,
         }
-        # 质量信号仅在有值时落盘，避免给旧证据增加一堆 0 字段
+        # 质量信号仅在有值时落盘，避免给不含该字段的证据增加 0 值
         if self.face_px or self.det_score or self.boosted:
             out["quality"] = {
                 "face_px": round(self.face_px, 1),
@@ -298,7 +298,7 @@ class FaceAssessment:
 class FaceRecognizer(Protocol):
     """管道热路径的人脸识别契约（公开路径：``camwatch.plugins.FaceRecognizer``）。
 
-    1.1 起签名写全（与 ``InsightFaceRecognizer`` 一致）：
+    签名完整声明（与 ``InsightFaceRecognizer`` 一致）：
       - ``threshold``：规则级/摄像头级覆盖阈值，None 用组件自身默认
       - ``reference_top_k``：不确定带需要返回的 top-K 家人参考照数量，0 不返回
       - ``min_face_px``：人脸短边下限覆盖值，None 用组件自身默认
@@ -378,7 +378,7 @@ class NotifyDecision:
     reason: str = ""
 
     def evidence(self) -> dict[str, Any]:
-        """写回 ``evidence.notify_decision`` 的结构化裁决（默认策略字段与旧版一致）。"""
+        """写回 ``evidence.notify_decision`` 的结构化裁决。"""
         data: dict[str, Any] = {
             "quiet": self.quiet,
             "suppressed": self.suppressed,
@@ -417,7 +417,7 @@ class NotifyPolicy(Protocol):
 
 # --------------------------------------------------------------------------- face_gate
 class FaceDecision(StrEnum):
-    """人脸门控的单帧决策态（值与历史字符串一致，保证证据 JSON 兼容）。"""
+    """人脸门控的单帧决策态（取值为证据 JSON 中的字符串枚举）。"""
 
     STRANGER = "stranger"
     UNCERTAIN = "uncertain"
@@ -613,8 +613,8 @@ class FaceGatePolicy(Protocol):
 class StreamHealthConfig:
     """宿主下发给流源的健康判定 / 重建参数快照（只读配置，不暴露内部 Settings）。
 
-    对应 ``_tune_stream`` 过去用 ``setattr`` 强灌的 5 个内部字段；现由可选能力
-    ``ConfigurableStreamSource.configure_health(config)`` 显式接收。
+    由可选能力 ``ConfigurableStreamSource.configure_health(config)`` 显式接收，
+    不依赖向流源注入未声明的内部字段。
     """
 
     max_age_s: float = 0.0
@@ -629,7 +629,7 @@ class ConfigurableStreamSource(Protocol):
     """``StreamSource`` 的可选能力：接收宿主健康参数（不是必需成员）。
 
     实现 ``configure_health(config)`` 的流源会在构造后被宿主调用一次；未实现的流源
-    保持自身默认健康参数，宿主不再用 ``setattr`` 写入任何未声明的内部字段。
+    保持自身默认健康参数，宿主不写入任何未声明的内部字段。
     """
 
     def configure_health(self, config: StreamHealthConfig) -> None: ...
@@ -673,7 +673,7 @@ class ClipEncoder(Protocol):
     def close(self) -> None: ...
 
 
-# --------------------------------------------------------------------------- 宠物 re-ID 扩展点（1.5 / M4）
+# --------------------------------------------------------------------------- 宠物 re-ID 扩展点
 @runtime_checkable
 class PetObservationView(Protocol):
     """宠物观测只读视图（re-ID 解析器输入；宿主实际传入 ``camwatch.models.PetObservation``）。

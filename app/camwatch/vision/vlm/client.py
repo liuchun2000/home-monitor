@@ -1,4 +1,22 @@
-"""OpenAI 兼容 VLM 客户端：多帧输入、上下文预算裁剪与契约校验。"""
+"""OpenAI 兼容 VLM 客户端：多帧输入、上下文预算裁剪与契约校验。
+
+一次 ``analyze()`` 的流程：按 ``frame_limit`` 扣除参考照与输出预留后裁剪监控帧
+（保留首尾，因为摔倒判定依赖「变化前」与「持续不起」两端证据）→ 拼装
+chat/completions 请求（参考照最多 2 张 + 监控帧 + 格式指令）→ 宽松解析响应并校验
+Schema → 按规则声明的 verdict_key / confidence_key 解释出 ``VlmVerdict``。
+
+设计取舍：
+  - 上下文超限（400）时仅对本次请求把帧数减半重试，不修改实例预算：``VlmClient``
+    是全局单例，一次超限若写回预算会污染后续所有摄像头的请求；各网关 400 文案不同，
+    统一按错误码/文案识别超限，减到 1 帧仍超限则判失败；
+  - 契约不匹配单独归类为 contract_mismatch（确定性错误），与「模型判未命中」区分：
+    前者是配置/提示词问题，会记日志并置降级态，后者是正常业务结论；
+  - 其余异常经 ``errors.classify_vlm_error`` 判定是否可重试，交由上层有限重试，
+    客户端内不做无限循环。
+
+模块分工：``parsing.py`` 负责 JSON 抽取与抽帧，``contract.py`` 负责 Schema 校验与
+判定解释，``errors.py`` 负责错误分类，``models.py`` 导出契约符号与固定名称 logger。
+"""
 
 from __future__ import annotations
 
@@ -26,6 +44,8 @@ from .parsing import (
 
 
 class VlmClient:
+    """VLM 请求编排：持有模型上下文预算、超时与超限重试配置，不持有请求级状态。"""
+
     def __init__(
         self,
         base_url: str,
@@ -207,7 +227,7 @@ class VlmClient:
         except (TypeError, ValueError):  # pragma: no cover - raw 已是 dict
             raw_json = repr(raw)
 
-        # P2：契约不匹配 ≠ 模型判未命中。前者是 Schema/提示词配置问题，
+        # 契约不匹配 ≠ 模型判未命中。前者是 Schema/提示词配置问题，
         # 必须显性报错而不是静默走"未命中"，否则永远查不出为什么不告警。
         problems = validate_response_contract(
             verdict_obj, schema, verdict_key=verdict_key, confidence_key=confidence_key
@@ -228,9 +248,8 @@ class VlmClient:
             verdict_key=verdict_key, verdict_value=verdict_value,
             confidence_key=confidence_key, confidence_threshold=confidence_threshold,
         )
-        # 无论命中与否都打印模型原始判定：之前只有 HTTP 200 OK 没有结果正文，
-        # 排查"放行 VLM 后为什么没告警"时看不到模型到底判了什么。这里把完整 JSON
-        # （含 description / reason）打出来，便于审计多帧综合结论与身份线索。
+        # 无论命中与否都打印完整判定 JSON（含 description / reason），
+        # 便于审计多帧综合结论与身份线索、排查"放行 VLM 后未告警"。
         elapsed = time.monotonic() - started
         logger.info(
             "VLM 判定结果: %s=%s（期望 %s），%s=%.2f（阈值 %.2f）→ %s；"

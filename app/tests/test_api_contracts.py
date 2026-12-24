@@ -1,10 +1,9 @@
-"""API 路由与响应结构契约快照（阶段0 安全网）。
+"""API 路由与响应结构契约快照。
 
-阶段1 要把 routes.py（1413 行 / 51 端点）拆成 api/routes/ 包。本文件固化两类契约：
-  1. 路由注册表快照：全部 (method, path) 集合。拆包后逐条比对，确保没有端点在
-     搬运中丢失、改名或改方法。这是拆分的真正风险点（函数签名会随函数原样搬走，
-     response_model 由签名决定，无需单独快照）。
+固化两类契约，防止路由调整或字段误改影响前端与客户端：
+  1. 路由注册表快照：全部 (method, path) 集合，确保端点不丢失、改名或改方法；
   2. 核心只读端点响应字段结构快照：字段集合稳定，前端与客户端依赖它。
+response_model 由函数签名决定，无需单独快照。
 
 用 stub 模式 + 临时库驱动，不碰真实摄像头/网络。conftest 的 autouse fixture 会在
 每个测试前清掉 CAMWATCH_STUB，因此测试内部显式设置并在结束时恢复。
@@ -29,8 +28,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 
 # --------------------------------------------------------------------------- 路由清单快照
-# 83 个端点的 (method, /api/path)。拆分前后必须完全一致；新增/删改会让它失败，
-# 需人工确认后更新基线——这正是契约的意义。
+# 83 个端点的 (method, /api/path) 基线；新增/删改会触发失败，
+# 需人工确认后更新基线，以防路由被意外改动。
 EXPECTED_ROUTES: set[tuple[str, str]] = {
     ("GET", "/api/health"),
     ("GET", "/api/health/alerts"),
@@ -141,7 +140,7 @@ def test_contract_route_registry() -> None:
     snap = _route_snapshot()
     missing = EXPECTED_ROUTES - snap
     extra = snap - EXPECTED_ROUTES
-    assert not missing, f"拆分/改动中丢失的路由: {sorted(missing)}"
+    assert not missing, f"路由表中缺少端点: {sorted(missing)}"
     assert not extra, f"出现未登记的新路由（确认后更新基线）: {sorted(extra)}"
     assert len(snap) == 83, f"端点总数应为 83，实际 {len(snap)}"
 
@@ -235,7 +234,7 @@ def test_contract_status_response_shape(api_client: Any) -> None:
 
 
 def test_contract_frontend_assets(api_client: Any) -> None:
-    """阶段1 前端拆分契约：首页引用 CSS/JS，且脚本资源可加载、关键函数齐全。"""
+    """前端静态资源契约：首页引用 CSS/JS，且脚本资源可加载、关键函数齐全。"""
     html_resp = api_client.get("/")
     html = html_resp.text
     assert 'href="/static/style.css' in html, "首页应引用 style.css"
@@ -243,8 +242,8 @@ def test_contract_frontend_assets(api_client: Any) -> None:
     assert "cameraModal" in html, "编辑弹窗 DOM 应留在首页"
     css = api_client.get("/static/style.css")
     js = api_client.get("/static/app.js")
-    # 旧缓存防护：首页/入口/CSS 均 no-cache，且首页引用的入口资源带 ?v=<mtime> 版本参数，
-    # 避免浏览器残留旧版经典脚本 app.js（与 type=module 首页混用时内联 onclick 会整体失效）。
+    # 缓存防护：首页/入口/CSS 均 no-cache，且入口资源带 ?v=<mtime> 版本参数，
+    # 避免浏览器缓存的脚本与 type=module 首页混用导致内联 onclick 失效。
     assert "no-cache" in html_resp.headers.get("cache-control", ""), "首页应 no-cache"
     assert "?v=" in html and "/static/app.js?v=" in html and "/static/style.css?v=" in html, \
         "入口资源应带版本参数"
@@ -256,7 +255,7 @@ def test_contract_frontend_assets(api_client: Any) -> None:
     assert login_js.status_code == 200 and "javascript" in login_js.headers.get("content-type", "")
     assert "no-cache" in login_js.headers.get("cache-control", ""), "login.js 应 no-cache"
     assert "authOverlay" not in html, "登录已独立为 /login 页，首页不应再有登录遮罩"
-    # 阶段4：入口为 ES module，按职责加载 static/modules/*.js；逐个验证可加载 + 关键脚本齐全
+    # 入口为 ES module，按职责加载 static/modules/*.js；逐个验证可加载 + 关键脚本齐全
     assert 'type="module"' in html, "app.js 应以 type=module 加载"
     module_names = (
         "core", "auth", "media", "dashboard", "routing", "status", "spaces",
@@ -272,13 +271,13 @@ def test_contract_frontend_assets(api_client: Any) -> None:
         bundle += "\n" + resp.text
     for token in ("function editCam", "tickCooldowns", "reloadAll", "reset-cooldown"):
         assert token in bundle, f"前端脚本缺少关键函数: {token}"
-    # 阶段4：规则字段元数据来自 /api/schema/rules，前端不再保留第二份硬编码字段表
+    # 规则字段元数据统一来自 /api/schema/rules，前端不另存字段表
     rules_js = api_client.get("/static/modules/rules.js").text
     assert "/api/schema/rules" in rules_js and "applyRuleSchema" in rules_js, \
         "rules.js 应从 /api/schema/rules 派生字段元数据"
     assert "const RULE_FIELDS = [" not in rules_js, "rules.js 不应再硬编码 RULE_FIELDS"
     assert "const RULE_FIELD_LIMITS = {" not in rules_js, "rules.js 不应再硬编码 RULE_FIELD_LIMITS"
-    # 阶段4：交互现代化契约（统一确认/输入弹窗、防重复提交、懒加载、弹窗 a11y）
+    # 交互组件契约（统一确认/输入弹窗、防重复提交、懒加载、弹窗 a11y）
     core_js = api_client.get("/static/modules/core.js").text
     assert 'id="confirmModal"' in html, "缺少统一确认弹窗 DOM"
     for token in ("uiConfirm", "uiPrompt", "wrapBusy", "lazyLoadImages", "installModalA11y"):
@@ -297,7 +296,7 @@ def test_contract_frontend_assets(api_client: Any) -> None:
     # 模块路由只接受单层固定文件名：不存在/非法名称必须 404
     assert api_client.get("/static/modules/nope.js").status_code == 404
     assert api_client.get("/static/modules/..%2Findex.html").status_code == 404
-    # 阶段3-4：响应式断点存在（移动端 767px 卡片式 + 中屏 1024px 两列）
+    # 响应式断点存在（移动端 767px 卡片式 + 中屏 1024px 两列）
     assert "@media (max-width: 767px)" in css.text, "缺少移动端断点"
     assert "@media (min-width: 768px) and (max-width: 1024px)" in css.text, "缺少中屏断点"
 

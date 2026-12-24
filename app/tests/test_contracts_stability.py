@@ -39,7 +39,7 @@ def test_public_contracts_single_source(name: str) -> None:
 
 
 def test_internal_legacy_imports_share_identity() -> None:
-    """内部历史导入路径 re-export 同一契约对象，避免 isinstance 双份定义漂移。"""
+    """内部导入面与 camwatch.contracts 导出同一契约对象，避免 isinstance 判定漂移。"""
     from camwatch.notify import Notifier
     from camwatch.notify_policy import NotifyDecision, NotifyPolicy
     from camwatch.plugins.face import FaceLibrary
@@ -106,7 +106,7 @@ def test_component_methods_derived_from_protocols() -> None:
 def test_protocol_new_method_automatically_enforced(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """给 Protocol 增加方法后，派生出的校验清单会立即拦住缺方法的旧实现。"""
+    """协议新增方法后，自动派生的校验清单会拦住缺少该方法的实现。"""
     from typing import Protocol
 
     from camwatch import registry

@@ -1,19 +1,23 @@
 """全局配置：从 .env / 环境变量读取，提供合理默认值。
 
-Settings 按域拆为 config_parts/* 的 mixin，本模块聚合为唯一 Settings 类并保留
-load()/model_post_init() 与全部历史导出符号（外部只需 from camwatch.config import Settings）。
+Settings 由 config_parts/* 的域 mixin 组合而成，本模块聚合为唯一的 Settings 类，
+并提供 load()/model_post_init() 与配置读取辅助函数。
+
+各域字段定义在 config_parts/* 中维护、在此处单一聚合，既让每个配置域可独立维护，又保证装配、路由与
+插件工厂拿到的都是同一个 Settings 类；环境变量读取辅助函数也从本模块导出，
+供外部脚本按统一口径解析 .env 与环境变量。
 """
 
 from __future__ import annotations
 
 import os
-import socket  # noqa: F401  # 兼容 test_onvif 等对 camwatch.config.socket 的 patch
+import socket  # noqa: F401  # 导出供对 camwatch.config.socket 的引用与 patch
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .config_parts._components import ComponentSettings
 from .config_parts._core import CoreSettings
-from .config_parts._env import (  # noqa: F401  # 历史导出保持一致
+from .config_parts._env import (  # noqa: F401  # 供外部从 camwatch.config 导入
     _env_bool,
     _env_float,
     _env_int,

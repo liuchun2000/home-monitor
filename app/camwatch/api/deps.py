@@ -1,8 +1,11 @@
-"""兼容入口：应用状态与装配的 re-export。
+"""路由依赖注入所需的顶层导入面。
 
-拆分后：``camwatch.api.state`` 持有 ``AppState`` / 单例 / ``StateDep``，
-``camwatch.api.bootstrap`` 负责 ``build_state`` 装配。新代码请直接从 ``..state``
-导入 ``StateDep`` / ``AppState``，从 ``..bootstrap`` 导入 ``build_state``。
+``camwatch.api.state`` 保存 ``AppState``、进程单例与 ``StateDep`` 依赖注解；
+``camwatch.api.bootstrap`` 负责装配 ``build_state``。两者分开是为了让 ``state``
+只承载状态类型与访问器，由 ``bootstrap`` 集中完成组件构造与注入，避免循环导入。
+
+路由统一从本模块导入 ``StateDep`` / ``AppState`` / ``build_state``，从而只需依赖
+一个入口，不直接耦合装配细节。
 """
 
 from __future__ import annotations

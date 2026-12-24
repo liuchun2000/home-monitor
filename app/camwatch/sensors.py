@@ -275,9 +275,15 @@ class ZoneEvaluator:
         return workers if isinstance(workers, dict) else {}
 
     def targets(self, reading: SensorReadingBase) -> list[dict[str, Any]]:
-        """返回读数匹配的融合目标（启用绑定+启用区域+同空间 schedule 规则）。"""
+        """返回读数匹配的融合目标。
+
+        逐层过滤：仓库具备传感器能力 → 读数类型映射到区域类型 → 启用的绑定 →
+        启用且类型匹配的区域 → reading.zone_id 精确匹配（若读数携带）→
+        同空间且启用的 schedule 规则。
+        """
         if not has_sensor_repository(self.db):
             return []
+        # 只有已映射类型的读数参与融合（如 presence 读数只匹配 presence 区域）。
         zone_kind = SENSOR_ZONE_KINDS.get(reading.kind, "")
         if not zone_kind:
             return []
@@ -295,6 +301,7 @@ class ZoneEvaluator:
             zone = zones.get(binding.zone_id)
             if zone is None or not bool(zone.enabled) or zone.kind != zone_kind:
                 continue
+            # 读数指定 zone_id 时只融合该区域，避免同空间同类读数误触发其他绑定。
             if reading.zone_id and zone.id != reading.zone_id:
                 continue
             cam = cameras.get(binding.camera_id)
@@ -305,6 +312,7 @@ class ZoneEvaluator:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("读取规则失败 rule=%s: %s", binding.rule_id, exc)
                 continue
+            # 融合只作用于 schedule 规则：常开规则不由传感器读数联动。
             if rule is None or not bool(rule.enabled) or not _is_schedule(rule):
                 continue
             out.append({
@@ -430,6 +438,8 @@ class SensorFusionService:
             self._validate_refs(reading)
             event = SensorEvent(**reading.model_dump(exclude={"active"}))
             self._repo.add_sensor_event(event)
+            # 乱序/重复上报的陈旧读数只落历史表，不覆盖最新状态、不触发融合与事件派发，
+            # 防止旧值把已更新的告警状态回退。
             previous = self._repo.get_sensor_state(reading.space_id, reading.sensor_id)
             if self._is_stale(previous, event):
                 with self._lock:
@@ -447,6 +457,8 @@ class SensorFusionService:
                 zone_id=reading.zone_id, kind=reading.kind, state=reading.state,
                 source=reading.source, last_ts=event.ts, updated_at=now_iso(),
             )
+            # 先持久化最新状态，再镜像到规则融合器并派发 sensor 事件；
+            # 融合器按规则绑定的空间/区域把读数转成 force_check 等信号。
             self._repo.save_sensor_state(state)
             fusion = self.evaluator.apply(event)
             emitted = self._emit_sensor(event, fusion)

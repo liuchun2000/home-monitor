@@ -45,7 +45,7 @@ def update_rule(rule_id: str, payload: dict[str, Any], st: StateDep) -> EventRul
 def delete_rule(rule_id: str, st: StateDep) -> dict[str, bool]:
     if not st.db.delete_rule(rule_id):
         raise HTTPException(404, "规则不存在")
-    # M5：清掉引用该规则的区域绑定与规则状态（无 ZoneRepository 能力时自动跳过）。
+    # 清掉引用该规则的区域绑定与规则状态（无 ZoneRepository 能力时自动跳过）。
     from ...zones import cleanup_rule_zones
 
     cleanup_rule_zones(st.db, rule_id)

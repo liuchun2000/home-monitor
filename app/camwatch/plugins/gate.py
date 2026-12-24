@@ -1,8 +1,11 @@
-"""人脸门控策略的公开契约（稳定导入路径）。
+"""人脸门控策略的公开契约导入面。
 
-契约定义已迁至 ``camwatch.contracts``；本模块 re-export 保持既有公开导入路径。
+本模块从 ``camwatch.contracts`` 导入策略协议、上下文/决策类型及辅助函数，
+供内部模块使用；对外由 ``camwatch.plugins`` 统一发布。契约定义集中在
+``camwatch.contracts``，以保证宿主校验与第三方实现引用的是同一份对象。
+
 第三方插件请从 ``camwatch.plugins`` 导入这些符号，不要依赖内部私有模块
-``camwatch.pipeline.worker_parts._gate_policy``。契约版本见
+``camwatch.pipeline.worker_parts._gate_policy``；契约版本见
 ``camwatch.plugins.CONTRACT_VERSION``。
 """
 

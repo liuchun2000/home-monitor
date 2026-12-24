@@ -1,6 +1,6 @@
-"""E 组：系统健康告警（接口）。
+"""系统健康告警（接口）。
 
-用户本轮要求「健康告警提供接口即可」：不做后台推送、不做前端横幅/健康页，只把
+仅提供按需评估的 HTTP 接口，不启动后台推送或前端横幅/健康页；把
 ``/api/status``、``/api/health`` 与片段存储用量里已经存在的可观测字段，推导成
 结构化告警并通过 ``GET /api/health/alerts`` 暴露，供外部监控/后续迭代消费。
 
@@ -46,6 +46,8 @@ class HealthMonitor:
         conds: dict[str, dict[str, Any]] = {}
         frozen_timeout = float(getattr(settings, "stream_frozen_timeout_s", 90.0) or 90.0)
 
+        # 逐摄像头聚合两类条件：离线/重连中（error/connecting）与画面卡死（帧龄超阈值）。
+        # 两者按独立键写入，同一路可能同时命中；未启动/已停用摄像头全部跳过，避免误报。
         for row in status_rows or []:
             if hasattr(row, "model_dump"):
                 data = row.model_dump(mode="json")
@@ -102,6 +104,8 @@ class HealthMonitor:
                 },
             }
 
+        # 录像存储水位：critical 与 warning 共用同一条 disk_watermark 条件，
+        # 同时越线时只保留 critical，避免重复告警。
         if isinstance(storage, dict):
             limit = float(storage.get("limit_bytes") or 0.0)
             used = float(storage.get("clips_bytes") or 0.0)

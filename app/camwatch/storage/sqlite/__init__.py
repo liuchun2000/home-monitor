@@ -1,4 +1,9 @@
-"""SQLite 存储实现：按业务域 mixin 组合出的 ``Database`` 门面。"""
+"""SQLite 存储实现：按业务域 mixin 组合出的 ``Database`` 门面。
+
+``DatabaseBase`` 提供单一连接、写锁、schema 版本与迁移等基础能力；各业务域
+SQL 按表分组在独立 mixin 中，由 ``Database`` 多重继承组合成完整的持久层接口，
+使每个域的实现可独立维护而共用同一连接与事务边界。
+"""
 
 from __future__ import annotations
 
@@ -31,7 +36,7 @@ class Database(
     ZonesMixin,
     SensorsMixin,
 ):
-    """SQLite 持久层门面：接口与拆分前单文件 ``Database`` 完全一致。"""
+    """SQLite 持久层门面：组合各业务域 mixin 提供完整存储接口。"""
 
 
 __all__ = [

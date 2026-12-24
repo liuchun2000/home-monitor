@@ -539,7 +539,7 @@ Home Assistant 原生集成分「自动发现」与「服务通知」两部分�
 
 - `assess_pose()` 用 COCO-17 关键点算 0～1 的 `score`：躯干角(0.50) + 框宽高比(0.30) + 髋部高度(0.20)；缺关键点时按剩余项归一，区分"看不清"与"没倒地"。
 - `score ≥ pose_fall_threshold` **且**连续 `pose_confirm_s` 秒都判倒地才放行。
-- **误报防护**：肩/髋关键点不足时夹角项会被丢掉，分数退化成"只看 person 框"，站得靠下 + 框偏宽也可能凑够阈值。默认要求`躯干角度可算`且`有效关键点 ≥ 4`（`CAMWATCH_POSE_REQUIRE_ANGLE` / `CAMWATCH_POSE_MIN_KEYPOINTS`）才把该帧计入候选；两项关闭可退回旧行为。
+- **误报防护**：肩/髋关键点不足时夹角项会被丢掉，分数退化成"只看 person 框"，站得靠下 + 框偏宽也可能凑够阈值。默认要求`躯干角度可算`且`有效关键点 ≥ 4`（`CAMWATCH_POSE_REQUIRE_ANGLE` / `CAMWATCH_POSE_MIN_KEYPOINTS`）才把该帧计入候选；两项关闭即放松姿态门槛。
 - **可追溯**：门控放行会打印`姿态门控放行`（含 score/躯干角/宽高比/髋高/关键点/持续时长），`VLM 最终判定`末尾附`姿态门控依据=…`，事后可从日志回答"为什么这轮调了 VLM"。
 
 | 参数 | 规则默认值 | 说明 |
@@ -560,7 +560,7 @@ Home Assistant 原生集成分「自动发现」与「服务通知」两部分�
   - **关（预置默认）**：明确陌生人经投票后仍送 VLM 复核可疑行为（VLM 判未命中也按人脸结论兜底为命中，且置信度抬到至少 `confidence_threshold`）；不确定带附 top1-2 家人参考照交 VLM 仲裁身份，**仲裁未命中会按 `cooldown_s` 冷却退避**，避免同一张脸反复占用全局单并发 VLM 队列。7B 模型在远景小脸上做身份比对可靠性有限，现场不建议走这条。
   - 人脸组件不可用时（D3）两种开关都自动退回纯 VLM 判断。
 - 刻意跳过三种"没结论"的情况：没检出人脸、人脸太小/太糊（`< CAMWATCH_FACE_MIN_PX`）、家人库为空（`face_empty_as_stranger` 可改为"见到人即陌生人"）——宁可漏报也不刷屏。
-- 人脸太小时默认会先做**二次增强放大**（`CAMWATCH_ROI_FACE_BOOST=1`）：对远景小脸再紧裁放大到约 192px 后重检，达到 `min_face_px` 才比对；仍不达标才跳过。关掉该开关即回到旧的直接跳过行为。
+- 人脸太小时默认会先做**二次增强放大**（`CAMWATCH_ROI_FACE_BOOST=1`）：对远景小脸再紧裁放大到约 192px 后重检，达到 `min_face_px` 才比对；仍不达标才跳过。关掉该开关后小脸直接跳过。
 
 | 参数 | 规则默认值 | 说明 |
 |---|---:|---|
@@ -618,7 +618,7 @@ Home Assistant 原生集成分「自动发现」与「服务通知」两部分�
 **块② C3 全局 VLM 队列 + 并发上限** — 把多路并发在客户端收敛，从根上消除"并发过载→超时→重试"雪崩：
 
 - 所有 worker 共享一个全局调度器（`vision/vlm_executor.py:GlobalVlmExecutor`），按规则 `severity` 定优先级（`critical/high > medium > low`，摔倒/漏水优先），有界队列满时高优先级可挤占低优先级、否则返回可重试的 `queue_full`；并发上限 `CAMWATCH_VLM_MAX_CONCURRENCY`（默认 **1**，对齐 Ollama 默认 `OLLAMA_NUM_PARALLEL=1` 串行；设 2 需配套 `OLLAMA_NUM_PARALLEL=2` 且显存足够）。
-- **现默认 `CAMWATCH_VLM_GLOBAL_QUEUE=1`**（此前默认 0）。关闭时并发会压到 Ollama 内部排队，客户端完全不可见、无上限、无等待超时，正是"VLM 慢阻塞整体分析"的隐性来源。设 0 才回到旧的每 worker 各自并发。
+- **默认 `CAMWATCH_VLM_GLOBAL_QUEUE=1`**。关闭时并发直接压到 Ollama 内部排队，客户端不可见、无上限、无等待超时；设 0 则由各 worker 各自并发。
 - 队列观测同时出现在 `/api/health` 与 `/api/status`（每条摄像头状态都带 `vlm_queue`、`queue_alert`、`delay_queue`）：除 `queued/inflight/max_inflight/submitted/dropped/displaced/completed` 外，还有 `depth_history`（深度时序）、`depth_trend`（rising/falling/flat）、`rising_streak`（连续上升次数）、`growth_per_s`、`backlog_alert`（连续 N 次上升且深度过半即告警）、`oldest_wait_s`、`wait_timeouts`。流延迟队列另有 `delay_queue_len/cap/high_water/fill_pct/dropped`。运行状态页顶部标签与 VLM 列会直接显示积压告警。
 - `CAMWATCH_VLM_QUEUE_WAIT_TIMEOUT`（默认 240s）给 `fut.result()` 加排队等待上限，超时返回可重试的 `queue_timeout` 并取消该次提交，避免"8 个等待位 × 100s"的不可见长挂起。`CAMWATCH_VLM_BACKLOG_STREAK`（默认 4）控制连续上升告警阈值。
 - 关于"批量"：Ollama 的 batch 是 token 级内部概念，应用层没有跨请求 batch；应用层能控的是"每请求帧数"（`vlm_max_frames` + 按实际 prompt 长度/参考照数量动态计算的 `frame_limit`，提交前主动抽帧、客户端内再兜底一次）。C3 的收益是**并发恒定**而非批量合并。
@@ -750,7 +750,7 @@ curl -s localhost:8080/api/faces | python3 -m json.tool
 | `CAMWATCH_FACE_NO_FACE_LOG` | `0` | 画面无人时是否打印无人脸提示（DEBUG 级）；默认静默 |
 | `CAMWATCH_ROI_MIN_SIDE` | `256` | 人框 ROI 放大目标边长 |
 | `CAMWATCH_ROI_MAX_SCALE` | `4.0` | 人框 ROI 最大放大倍数 |
-| `CAMWATCH_ROI_FACE_BOOST` | `1` | 远景小脸二次放大开关，默认开；=0 回退旧行为 |
+| `CAMWATCH_ROI_FACE_BOOST` | `1` | 远景小脸二次放大开关，默认开；=0 关闭二次放大，小脸直接跳过 |
 | `CAMWATCH_ROI_FACE_BOOST_MIN_SIDE` | `192` | 二次放大把小脸短边放大到此像素 |
 | `CAMWATCH_ROI_FACE_BOOST_MAX_SCALE` | `6.0` | 二次放大最大倍数 |
 | `CAMWATCH_ROI_FACE_BOOST_TRIGGER_PX` | `96` | 短边小于此值才触发二次放大 |
@@ -780,7 +780,7 @@ curl -s localhost:8080/api/faces | python3 -m json.tool
 | `CAMWATCH_VLM_ERROR_RETRY_S` | `2.0` | VLM 请求失败后的短重试间隔（秒），不进入规则长冷却 |
 | `CAMWATCH_VLM_ERROR_CLASSIFY` | `1` | 块①：按错误类型分类重试（瞬态重试、确定性不重试） |
 | `CAMWATCH_VLM_MAX_RETRIES` | `2` | 块①：瞬态错误最多重试次数（不含首次） |
-| `CAMWATCH_VLM_GLOBAL_QUEUE` | `1` | 块② C3：全局 VLM 队列开关（默认开启；0=透传旧行为） |
+| `CAMWATCH_VLM_GLOBAL_QUEUE` | `1` | 块② C3：全局 VLM 队列开关（默认开启；0=直接透传，不做全局排队） |
 | `CAMWATCH_VLM_MAX_CONCURRENCY` | `1` | 块② C3：全局在途 VLM 并发上限（对齐 Ollama `OLLAMA_NUM_PARALLEL`） |
 | `CAMWATCH_VLM_QUEUE_MAX` | `8` | 块② C3：全局队列等待位容量，满时按优先级挤占/丢弃 |
 | `CAMWATCH_VLM_QUEUE_WAIT_TIMEOUT` | `240` | 排队等待超时秒数（0=不限）；超时返回 `queue_timeout` |
@@ -789,7 +789,7 @@ curl -s localhost:8080/api/faces | python3 -m json.tool
 | `CAMWATCH_SCHEDULE_CHANGE_THRESHOLD` | `0.01` | schedule 无变化门控的缩略灰度帧差阈值（0=关闭） |
 | `CAMWATCH_SCHEDULE_GATE_MIN_INTERVAL_S` | `60` | 只对 `idle_interval_s` 不小于此值的长周期规则启用门控 |
 | `CAMWATCH_SCHEDULE_MAX_INTERVAL_S` | `600` | 画面长期不变时强制复核的最大间隔（防渐变漏水漏掉） |
-| `CAMWATCH_COOLDOWN_PERSIST` | `0` | 冷却持久化开关：无论开关命中冷却都会写入 SQLite（记录完整），本开关只决定启动时是否**使用**库记录。默认 `0` 时 worker 重建（配置热更新）按 rule_id 迁移、进程重启不使用库记录；设 `1` 时进程重启也从库恢复未到期冷却。故先用 `0` 记录、后改 `1` 重启，之前在途冷却也能恢复 |
+| `CAMWATCH_COOLDOWN_PERSIST` | `0` | 冷却持久化开关：无论开关命中冷却都会写入 SQLite（记录完整），本开关只决定启动时是否**使用**库记录。默认 `0` 时 worker 重建（配置热更新）按 rule_id 迁移、进程重启不使用库记录；设 `1` 时进程重启也从库恢复未到期冷却。库记录始终完整，启用 `1` 后可恢复未到期冷却 |
 | `CAMWATCH_FACE_UNKNOWN_BAND` | `0.24` | 人脸不确定带宽度（相似度落在 `[阈值-带宽, 阈值)` 不下结论；现场标定值） |
 | `CAMWATCH_FACE_VOTE_FRAMES` | `2` | 连续 N 帧明确陌生人票才最终裁决（1=关闭）；两条路线都生效 |
 | `CAMWATCH_FACE_VOTE_WINDOW_S` | `8.0` | 陌生人票有效窗口（秒） |

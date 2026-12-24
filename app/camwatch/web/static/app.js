@@ -1,6 +1,6 @@
 /* camwatch 前端入口（原生 ES module）。
 
-阶段4：app.js 按职责拆为 static/modules/*.js；本文件负责：
+功能实现分布在 static/modules/*.js；本入口负责：
   1) 装配模块，并把导出函数挂回 window（HTML 内联 onclick/onchange 与动态模板依赖全局函数）；
   2) 全局 Esc 关闭最上层弹窗；
   3) 启动加载（reloadAll）。
@@ -30,7 +30,7 @@ const { fillSpaceSelect } = spaces;
 const { loadRuleDefaults } = rules;
 const { loadView } = routing;
 
-/* 暴露给 HTML 内联事件处理器 / 动态渲染的 onclick 字符串（拆分前为全局函数）。 */
+/* 暴露给 HTML 内联事件处理器 / 动态渲染的 onclick 字符串（页面依赖全局函数）。 */
 const MODULES = { core, auth, media, dashboard, routing, status, spaces, cameras, pets, zones, sensors, onvif, rules, incidents, faces, evaluation, plugins };
 for (const mod of Object.values(MODULES)) {
   for (const [name, value] of Object.entries(mod)) {
@@ -38,10 +38,10 @@ for (const mod of Object.values(MODULES)) {
   }
 }
 window.reloadAll = reloadAll;
-/* 兼容拆分前顶层 const S 可直接访问（调试/控制台与外部脚本依赖）。 */
+/* 将核心状态对象 S 挂到 window，供调试/控制台与外部脚本访问。 */
 window.S = S;
 
-/* 阶段4：主提交动作包一层按钮 busy 态，防止重复点击造成重复提交。 */
+/* 主提交动作包一层按钮 busy 态，防止重复点击造成重复提交。 */
 const BUSY_ACTIONS = {
   saveRule: 'btnSaveRule', saveCamera: 'btnSaveCamera', saveAnnotation: 'btnSaveAnnotation',
   createSpace: 'btnCreateSpace', createCamera: 'btnCreateCamera', createPet: 'btnCreatePet',
@@ -52,7 +52,7 @@ for (const [name, btnId] of Object.entries(BUSY_ACTIONS)) {
   if (typeof window[name] === 'function') window[name] = core.wrapBusy(window[name], btnId);
 }
 
-/* 阶段4：弹窗可访问性（dialog 语义、自动聚焦、关闭还原焦点、Tab 圈定）。 */
+/* 弹窗可访问性（dialog 语义、自动聚焦、关闭还原焦点、Tab 圈定）。 */
 core.installModalA11y();
 
 /* 弹窗 Esc 关闭：按 DOM 顺序取最上层（最后）的可见弹窗关闭，剩余由各自 closeX 清理资源。 */

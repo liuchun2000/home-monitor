@@ -108,8 +108,8 @@ class ApiClient:
 def backup_db() -> str:
     """在线一致性备份（服务在跑 + WAL 模式，不用直接拷文件）。"""
     env = load_env()
-    # 实际配置键是 CAMWATCH_DB（见 Settings.db_path）；旧脚本误读 CAMWATCH_DB_PATH，
-    # 导致改过 DB 路径时备份的是默认文件而不是服务真正在用的库。保留旧键兜底。
+    # 实际配置键是 CAMWATCH_DB（见 Settings.db_path）；同时读取 CAMWATCH_DB_PATH 兜底，
+    # 保证按该键配置路径时备份与恢复指向服务实际使用的库。
     raw = (
         os.getenv("CAMWATCH_DB")
         or env.get("CAMWATCH_DB")

@@ -42,19 +42,19 @@ class StubFaceRecognizer:
             p = dict(p)
             s = float(p.get("similarity", sim))
             p["similarity"] = round(s, 3)
-            # D4：known 一律按传入阈值重算，与识别器行为一致
+            # known 一律按传入阈值重算，与识别器行为一致
             p["known"] = bool(gallery_size) and s >= thr
             p.setdefault("best_name", "家人" if p["known"] else "")
             per_face.append(p)
         # 不确定带参考照：脚本可给 reference_photos=[{name,similarity,path}, ...]，
-        # 按 reference_top_k 截断返回（默认 []，保持既有测试行为不变）。
+        # 按 reference_top_k 截断返回（默认 0 表示不返回参考照）。
         refs: list[dict[str, Any]] = []
         if reference_top_k > 0:
             raw_refs = data.get("reference_photos") or []
             refs = [dict(r) for r in raw_refs[:reference_top_k]]
         known = bool(gallery_size) and sim >= thr
-        # 阶段1：脚本可选 face_px/det_score/boosted，透传给聚合层供建锚测试用；
-        # 默认值 0/0/False 与旧脚本完全一致（既有测试不受影响）。
+        # 脚本可选 face_px/det_score/boosted，透传给聚合层供建锚测试用；
+        # 默认 0/0/False，未提供时按无质量信号处理。
         return FaceAssessment(
             known=known,
             unknown=bool(gallery_size) and faces > 0 and any(not p["known"] for p in per_face),

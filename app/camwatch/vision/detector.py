@@ -9,7 +9,8 @@ from __future__ import annotations
 import threading
 from typing import Any
 
-# 公开契约的单一定义源在 camwatch.contracts；此处 re-export 保持内部历史导入兼容。
+# 检测契约集中定义于 camwatch.contracts；本模块导出同一对象供内部导入，
+# 避免与 camwatch.contracts 出现两份定义导致 isinstance 判定漂移。
 from ..contracts import Detection, Detector, TrackableDetector
 
 __all__ = ["Detection", "Detector", "TrackableDetector", "YoloDetector", "StubDetector"]
@@ -55,10 +56,10 @@ class YoloDetector:
             return self._model
 
     def _parse_results(self, results: Any, *, with_track_id: bool) -> list[Detection]:
-        """解析 ultralytics results；with_track_id 时读取 box.track_id（阶段1）。
+        """解析 ultralytics results；with_track_id 时读取 box.track_id。
 
-        与 detect() 共用同一套坐标/类别解析，避免两条路径漂移。track_id 读取失败
-        （老版本 ultralytics、非跟踪结果）时回退 -1，不抛异常。
+        与 detect() 共用同一套坐标/类别解析，避免两条路径漂移。结果不含跟踪信息时
+        track_id 回退 -1，不抛异常。
         """
         if not results:
             return []
@@ -96,7 +97,7 @@ class YoloDetector:
     def track(
         self, frame: Any, *, persist: bool = True, tracker: str = "bytetrack.yaml"
     ) -> list[Detection]:
-        """ByteTrack 跟踪：返回带 track_id 的检测框（阶段1）。
+        """ByteTrack 跟踪：返回带 track_id 的检测框。
 
         - persist=True 跨帧保持 ID；tracker 默认用 ultralytics 内置 bytetrack.yaml。
         - ByteTrack 是跟踪算法而非独立模型，不增加模型加载；但要求连续高频调用

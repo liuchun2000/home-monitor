@@ -1,6 +1,6 @@
 # camwatch · 家庭监控应用
 
-> **完整总览、功能现状与部署运维请以 [`docs/OVERVIEW_AND_DEPLOY.md`](docs/OVERVIEW_AND_DEPLOY.md) 为准**（本文仅作入口与速查；旧 README 中与代码不符的内容已移除）。
+> **完整总览、功能现状与部署运维请以 [`docs/OVERVIEW_AND_DEPLOY.md`](docs/OVERVIEW_AND_DEPLOY.md) 为准**（本文仅作入口与速查）。
 
 camwatch 是一个可自托管的家庭监控应用，按「空间 → 摄像头 → 事件规则」组织，核心是一条按业务事件动态调速的采样管道：
 
@@ -121,10 +121,10 @@ app/
 ├── ../examples/             官方插件示例包（camwatch-plugin-demo，真装冒烟）
 └── camwatch/
     ├── config.py + config_parts/   配置聚合与分片
-    ├── models.py / db.py / rule_specs.py   领域模型、db.py 兼容入口（re-export）、规则单一来源
+    ├── models.py / db.py / rule_specs.py   领域模型、db.py 持久层顶层导入面、规则单一来源
     ├── storage/               分域存储协议（protocols.py，含可选能力协议 PetRepository / ZoneRepository / SensorRepository）+ SQLite 实现（sqlite/ 按域 mixin）
     ├── streaming/ vision/ pipeline/        拉流、检测/姿态/人脸/ROI/VLM 队列/跟踪、采样管道
-    │                                          （vision/vlm/ 与 vision/face/ 为按职责拆分的子包，旧导入路径 re-export 不变）
+    │                                          （vision/vlm/ 与 vision/face/ 为按职责划分的子包，统一导出契约符号与 logger）
     ├── recording/             事件录像子包（manager.py 生命周期与清理 / encoder.py ffmpeg / handle.py 句柄与路径）
     ├── notify.py / notify_policy.py / health.py / evaluation.py / discovery.py / logrotate.py
     ├── plugins/               公开插件契约（组件协议、配置命名空间、结构/人脸/通知策略）
@@ -170,4 +170,4 @@ bash scripts/check_js.sh   # 前端 ES module 语法校验（需要 node；vendo
 - [deploy/README.md](deploy/README.md) — Docker Compose 部署速查
 - 许可证与第三方声明：[../LICENSE](../LICENSE)（AGPL-3.0-only）、[../NOTICE](../NOTICE)（含 Ultralytics / hls.js / insightface 模型限制）
 
-> 旧版真实模式部署步骤见 `docs/REAL_MODE_SETUP.md`；与代码冲突时以 `docs/OVERVIEW_AND_DEPLOY.md` 和代码为准。
+> 真实模式部署步骤见 `docs/REAL_MODE_SETUP.md`；与代码冲突时以 `docs/OVERVIEW_AND_DEPLOY.md` 和代码为准。

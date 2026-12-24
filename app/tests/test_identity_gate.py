@@ -1,12 +1,12 @@
-"""阶段1：_identity_gate 与门控对接的自测（轻量 worker 桩，不加载 YOLO/insightface）。
+"""_identity_gate 与门控对接的自测（轻量 worker 桩，不加载 YOLO/insightface）。
 
 运行：
     cd app && .venv/bin/python tests/test_identity_gate.py
 
 覆盖点：
-  1. track_enabled=0 → _identity_gate 恒返回 None（一键回退，走原逐帧逻辑）
+  1. track_enabled=0 → _identity_gate 恒返回 None（按逐帧人脸结果判定）
   2. 家人轨迹建锚后，同 track 帧 → 返回 known 决策（继承）
-  3. 不确定带帧不喂 identity（返回 None，落回原门控，避免锁定成陌生人）
+  3. 不确定带帧不喂 identity（返回 None，由逐帧门控判定，避免锁定成陌生人）
   4. 无 track_id 的 hits（detect() 路径）→ 返回 None（回退）
   5. _face_gate 无脸 + 已有陌生人锚 → 放行（stranger）；无锚 → 跳过（不误报）
 """

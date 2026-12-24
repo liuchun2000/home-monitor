@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 from typing import Any, Callable
 
-# 保持拆分前 logger 名不变（camwatch.recording）。
+# logger 名固定为 camwatch.recording，按名称挂 handler 的调用方依赖它。
 logger = logging.getLogger("camwatch.recording")
 
 

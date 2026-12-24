@@ -1,4 +1,16 @@
-"""事件（Incident）持久化 mixin：落库/检索/标注/复核/证据/片段/通知决策回写。"""
+"""事件（Incident）持久化的 SQLite mixin。
+
+存储双轨：``data`` 列保存完整 Incident JSON（含 evidence 与 annotation），使模型字段
+增减不破坏读取；供筛选/排序的字段（camera_id、space_id、incident_type、severity、
+annotation_label、review_status、is_candidate、ts_epoch）同时落到一等列，检索直接走
+这些列与数值时间索引。时间范围优先用 ts_epoch；无法解析为 epoch 的时间串退回
+julianday(ts) 比较。
+
+写入由各 ``update_*`` 方法分担：证据图路径、片段路径与元数据、通知策略决策、候选事件
+复核结果都原地读-改-写 data 并同步相关一等列；人工标注保留时间线，note 与
+annotation.reason 同步以便只读取 note 的客户端看到最新说明。所有写操作在同一把
+``self._lock`` 与事务内完成。
+"""
 
 from __future__ import annotations
 
@@ -10,6 +22,8 @@ from .base import SqliteStore, _load
 
 
 class IncidentsMixin(SqliteStore):
+    """事件落库、检索、标注/复核与证据/片段回填（由 ``Database`` 组合）。"""
+
     def add_incident(self, incident: Incident) -> Incident:
         epoch = iso_to_epoch(incident.ts)
         ann = incident.annotation
@@ -87,7 +101,7 @@ class IncidentsMixin(SqliteStore):
                 AnnotationEvent(label=str(value), reason=reason, actor=actor, ts=ts)
             ]
             item.annotation = ann
-            item.note = reason  # 兼容：旧字段与标注说明同步
+            item.note = reason  # note 与标注说明保持同步
             self._conn.execute(
                 "UPDATE incidents SET data=?, annotation_label=? WHERE id=?",
                 (item.model_dump_json(), str(value), incident_id),
@@ -133,7 +147,7 @@ class IncidentsMixin(SqliteStore):
     def update_incident_notify_decision(
         self, incident_id: str, decision: dict[str, Any]
     ) -> Incident | None:
-        """A 组：把通知策略决策写回事件的 evidence.notify_decision。
+        """把通知策略决策写回事件的 evidence.notify_decision。
 
         回调发生在 add_incident 之后，落库的是序列化副本；这里单独回写，
         让"通知是否被静默/去重吞掉"持久化，供评估与排障读取。失败不影响主流程。
@@ -157,7 +171,7 @@ class IncidentsMixin(SqliteStore):
     def update_incident_evidence(
         self, incident_id: str, frame_path: str, evidence_frame: dict[str, Any]
     ) -> Incident | None:
-        """P5：后台证据保存完成后回填证据图路径与选帧依据。
+        """后台证据保存完成后回填证据图路径与选帧依据。
 
         证据帧选帧（摔倒会逐帧重跑姿态）已移出主循环，落库时 frame_path 为空，
         由后台任务完成后补写。事件若已被用户删除，返回 None 让调用方清理孤儿图。
@@ -183,7 +197,7 @@ class IncidentsMixin(SqliteStore):
     def update_incident_clip(
         self, incident_id: str, clip_path: str, clip_meta: dict[str, Any] | None = None
     ) -> Incident | None:
-        """D1/D2：事件触发录像编码完成后回填片段路径与元数据。
+        """事件触发录像编码完成后回填片段路径与元数据。
 
         clip_path 存相对 clips_dir 的路径（不泄露本机绝对路径）。事件若已被删除，
         返回 None 让调用方清理刚生成的孤儿片段。
@@ -232,7 +246,7 @@ class IncidentsMixin(SqliteStore):
     def update_incident_review(
         self, incident_id: str, review_status: str, *, verdict: dict[str, Any] | None = None
     ) -> Incident | None:
-        """C2：把先发的候选事件更新为最终复核结果（confirmed / false_positive）。
+        """把先发的候选事件更新为最终复核结果（confirmed / false_positive）。
 
         只改 evidence 里的复核字段，保留事件时间/标题/证据图/用户备注不变；
         复核是事后追加语义，不该重写事发时刻。
@@ -250,7 +264,7 @@ class IncidentsMixin(SqliteStore):
             if verdict:
                 evidence["review_verdict"] = verdict
             item.evidence = evidence
-            # 一等字段与 evidence 副本同步；旧数据没有该字段时由默认值兜底。
+            # 一等字段与 evidence 副本同步；缺字段时由默认值兜底。
             item.review_status = review_status
             self._conn.execute(
                 "UPDATE incidents SET data=?, review_status=? WHERE id=?",
@@ -326,7 +340,12 @@ class IncidentsMixin(SqliteStore):
         from_ts: str | None = None,
         to_ts: str | None = None,
     ) -> tuple[list[str], list[Any]]:
-        """构建检索 WHERE 子句。时间比较统一用 julianday()，兼容历史 UTC/本地混存。"""
+        """构建检索 WHERE 子句。
+
+        时间范围优先按 ``ts_epoch`` 数值列比较（走索引）；仅当输入的 ISO 串无法
+        解析为 epoch（历史 UTC/本地混存格式）时回退 ``julianday(ts)`` 比较，
+        避免可用索引时做全表字符串转换。
+        """
         where: list[str] = []
         args: list[Any] = []
         if camera_id:
@@ -425,6 +444,8 @@ class IncidentsMixin(SqliteStore):
             clauses = list(where)
             params = list(args)
             if cursor_epoch is not None:
+                # (ts_epoch, id) 复合 keyset 游标：同一秒多条事件时靠 id 定序，
+                # 单用 ts_epoch < ? 会漏行，OFFSET 分页又会在块间写入时漂移。
                 clauses.append("(ts_epoch < ? OR (ts_epoch = ? AND id < ?))")
                 params.extend([cursor_epoch, cursor_epoch, cursor_id])
             clause = (" WHERE " + " AND ".join(clauses)) if clauses else ""

@@ -21,7 +21,7 @@ class ZonesSettings(BaseModel):
         ge=0.0, le=1.0,
     )
     # schedule 规则最近判定结果（last_verdict）持久化：开=跨 worker 重建/进程重启延续
-    # 状态翻转基线（已开窗不重复告警、恢复/翻转不漏报）；关=仅内存（旧行为）。
+    # 状态翻转基线（已开窗不重复告警、恢复/翻转不漏报）；关=仅内存。
     rule_state_persist: bool = Field(
         default_factory=lambda: _env_bool("CAMWATCH_RULE_STATE_PERSIST", True)
     )
