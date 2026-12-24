@@ -1,6 +1,12 @@
 name: ci
 
-on: [push, pull_request]
+# push 只监听 main：开发分支的推送由 pull_request 事件覆盖，
+# 避免同一提交在 push 与 PR 下生成两条重复 run（concurrency 按 ref 分组，两者不会互相取消）；
+# 直接推 main（合并/热修）仍会触发一次完整 CI。
+on:
+  push:
+    branches: [main]
+  pull_request:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
