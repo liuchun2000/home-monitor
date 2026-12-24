@@ -33,7 +33,7 @@ class VlmSettings(BaseModel):
         default_factory=lambda: _env_int("CAMWATCH_VLM_MAX_RETRIES", 2)
     )  # 瞬态错误最多重试次数（不含首次）
 
-    # C3 全局 VLM 队列（P1 起默认开启）：
+    # 全局 VLM 队列（默认开启）：
     # 所有 worker 共享一个调度器，按 severity 优先级排队，并发上限对齐 Ollama。
     # 不开时并发压在 Ollama 内部排队，客户端完全不可见、无上限、无超时。
     vlm_global_queue_enabled: bool = Field(
@@ -45,7 +45,7 @@ class VlmSettings(BaseModel):
     vlm_queue_max: int = Field(
         default_factory=lambda: _env_int("CAMWATCH_VLM_QUEUE_MAX", 8)
     )  # 等待位容量，满时按优先级挤占/丢弃
-    # P1：排队等待超时（秒）。0=不限。避免 queue_max × 单次 VLM 耗时的不可见挂起。
+    # 排队等待超时（秒）。0=不限。避免 queue_max × 单次 VLM 耗时的不可见挂起。
     vlm_queue_wait_timeout_s: float = Field(
         default_factory=lambda: _env_float("CAMWATCH_VLM_QUEUE_WAIT_TIMEOUT", 240)
     )
@@ -87,7 +87,7 @@ class VlmSettings(BaseModel):
         default_factory=lambda: _env_bool("CAMWATCH_VLM_RESPONSE_FORMAT", False)
     )
     # 未命中退避（秒）：OBJECT 规则 VLM 判未命中后短暂冷却，压住"人持续躺地 /
-    # 宠物常驻 / YOLO 误检"造成的周期性重复调用。0=关闭（旧行为，立即回巡检）。
+    # 宠物常驻 / YOLO 误检"造成的周期性重复调用。0=关闭，立即回巡检。
     # 人脸不确定带仲裁未命中不受此值限制（至少按规则 cooldown_s 退避）。
     vlm_miss_backoff_s: float = Field(
         default_factory=lambda: _env_float("CAMWATCH_VLM_MISS_BACKOFF_S", 0)

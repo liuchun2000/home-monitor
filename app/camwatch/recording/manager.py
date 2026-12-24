@@ -1,4 +1,19 @@
-"""RecordingManager：事件触发录像生命周期、绑定回填与配额清理。"""
+"""事件触发录像：片段编码、事件绑定与保留清理。
+
+只录门控通过的片段而非 7×24 常录：触发瞬间即启动录制，先把触发前帧按时间均摊写入，
+再按固定 fps 从共享帧源取最新帧续录，避免 VLM 排队延迟错过事发画面。每段录制在独立
+守护线程中执行，任何失败只记日志，绝不影响识别/告警主链路。
+
+生命周期：``start()`` 创建临时 ``capture_<id>.mp4`` → 事件落库后 ``bind(handle, incident_id)``
+绑定 → 编码结束时把临时文件改名为 ``<camera_id>/<incident_id>.mp4`` 并回填数据库；
+未绑定事件的录制由 ``cancel()`` 删除临时文件。每路摄像头同时最多一段进行中的录制
+（由 ``_active_by_camera`` 保证）。``cleanup()`` 按保留天数与总量配额清理最旧片段，
+并同步清空对应事件的 ``clip_path``。
+
+编码器可替换：默认 ``FfmpegClipEncoder``（需系统 ffmpeg），另可注入 ``encoder_factory``、
+经 ``CAMWATCH_CLIP_ENCODER_IMPL`` 配置全局插件，或用 ``Camera.component_overrides``
+按路覆盖；优先级为按路覆盖 > 注入/全局插件 > 默认 ffmpeg，解析失败只告警并回退默认编码器。
+"""
 
 from __future__ import annotations
 
@@ -189,11 +204,14 @@ class RecordingManager:
         """门控通过时调用：立即开始录制（触发前帧 + 触发后实时帧）。"""
         if not bool(self.settings.clips_enabled):
             return None
+        # 仅默认 ffmpeg 编码器依赖系统 ffmpeg；按路覆盖或注入的编码器不受影响。
         override_impl = self._camera_encoder_override(camera_id)
         if self._uses_default_encoder and not override_impl and not self._ffmpeg_available():
             return None
         now = self._mono_fn()
         with self._lock:
+            # 每路同时只保留一段活动录制，避免多次触发写同一目录互相抢文件；
+            # 命中进行中的录制直接跳过，已结束未绑定的旧句柄由收尾逻辑清理。
             active_id = self._active_by_camera.get(camera_id)
             if active_id:
                 old = self._handles.get(active_id)
@@ -208,6 +226,8 @@ class RecordingManager:
             except OSError as exc:
                 logger.warning("录像目录创建失败 %s: %s", folder, exc)
                 return None
+            # 先写 capture_<id>.mp4 临时名，等事件 id 确定后再改名为 <incident_id>.mp4，
+            # 避免启动录制时还没有事件主键。
             tmp_path = folder / f"capture_{rec_id}.mp4"
             handle = RecordingHandle(
                 rec_id=rec_id,
@@ -298,21 +318,21 @@ class RecordingManager:
         next_ts = float(trigger_ts)
         while True:
             now = self._mono_fn()
+            # 结束条件三路竞合：主动停止、max_s 硬顶、post_s 之后再看是否已绑定事件。
+            # 绑定事件后额外保留 tail_s；一直未绑定则由 max_s 兜底，避免无主长录像。
             if handle.stop_event.is_set():
                 break
             if now >= trigger_ts + max_s:
                 break
             bound = bool(handle.incident_id) and handle.bind_ts > 0
-            if now >= trigger_ts + post_s:
-                if bound and now >= handle.bind_ts + tail_s:
-                    break
-                if not bound and now >= trigger_ts + max_s:
-                    break
+            if now >= trigger_ts + post_s and bound and now >= handle.bind_ts + tail_s:
+                break
             frame = None
             if latest_frame is not None:
                 try:
                     frame = latest_frame()
                 except Exception:  # noqa: BLE001 - 帧源异常按重复上一帧处理
+                    # capture(None) 会沿用 last_frame 续写，单帧读取失败不中止整段录像。
                     frame = None
             capture(frame)
             next_ts += 1.0 / float(fps)
@@ -326,6 +346,8 @@ class RecordingManager:
         pre_frames: list[Any],
         latest_frame: Callable[[], Any] | None,
     ) -> None:
+        # 各时长参数：触发前 pre_s、触发后 post_s、事件绑定后再留 tail_s，
+        # 全程不得超过 max_s；未绑定事件时由 max_s 兜底结束，避免无主长录像。
         s = self.settings
         fps = max(1, int(getattr(s, "clip_fps", 10) or 10))
         pre_s = max(0.0, float(getattr(s, "clip_pre_s", 5.0) or 0.0))
@@ -337,6 +359,8 @@ class RecordingManager:
         encoder: Any = None
         frames_written = 0
         try:
+            # 起始帧决定编码分辨率：优先取触发前帧列表里最新的有效帧，
+            # 无预取帧时最多等 1.5s 取共享帧源的最新帧。
             pre_items, first = self._resolve_first_frame(handle, pre_frames, latest_frame)
             if first is None:
                 handle.error = "no frame available"
@@ -347,6 +371,7 @@ class RecordingManager:
             except Exception as exc:  # noqa: BLE001
                 handle.error = f"bad frame shape: {exc}"
                 return
+            # 宽度不超过原帧宽度，避免放大浪费编码开销；高度按首帧宽高比等比推算。
             target_w = max(64, min(int(getattr(s, "clip_width", 640) or 640), int(w0)))
             target_h = max(36, int(round(h0 * target_w / float(w0))))
             encoder = self._encoder_factory_for(handle.camera_id)(
@@ -354,6 +379,7 @@ class RecordingManager:
             )
             last_frame = self._resize(first, target_w, target_h)
 
+            # 触发前按时间轴均摊：某时刻没有真实帧时复用上一帧，保证时长与帧率一致。
             def write(frame: Any) -> None:
                 nonlocal frames_written, last_frame
                 if frame is None:
@@ -363,6 +389,8 @@ class RecordingManager:
                 frames_written += 1
                 last_frame = resized
 
+            # 触发后按固定节拍取最新帧：缺帧时沿用 last_frame 续写，
+            # 有帧时先刷新 last_frame 再写入，避免编码出现空档。
             def capture(frame: Any) -> None:
                 nonlocal frames_written, last_frame
                 if frame is not None:
@@ -378,6 +406,8 @@ class RecordingManager:
             handle.error = str(exc)
             logger.warning("事件录像失败 camera=%s rule=%s: %s", handle.camera_id, handle.rule_id, exc)
         finally:
+            # 无论成功/失败/取消都要落 meta、释放该摄像头的活动录制占用，
+            # 再由 _finalize_if_ready 决定绑定事件、改临时文件名还是清理孤儿文件。
             if encoder is not None:
                 try:
                     encoder.close()

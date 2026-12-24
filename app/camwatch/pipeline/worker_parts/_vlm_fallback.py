@@ -1,6 +1,6 @@
 """VLM 失败降级与恢复探测方法（VlmFallbackMixin）。
 
-从 VlmMixin 抽出的独立职责：VLM 确定性失败/重试耗尽后的姿态降级告警、
+职责：VLM 确定性失败/重试耗尽后的姿态降级告警、
 降级态维持，以及冷却到期后的 VLM 恢复探测。正常提交/轮询/判定链路留在 `_vlm.py`。
 """
 
@@ -18,10 +18,10 @@ class VlmFallbackMixin(WorkerBase):
     """VLM 不可用时的降级与探测恢复（共享 self 状态，无独立实例状态）。"""
 
     def _hard_fail_vlm(self, rt: RuleRuntime, verdict: VlmVerdict) -> None:
-        """块①：确定性错误或重试耗尽——判失败并体面收尾，不再重试。
+        """确定性错误或重试耗尽——判失败并体面收尾，不再重试。
 
         若开启 VLM 失败降级且本规则有姿态兜底能力，则进入降级态：用姿态门控
-        快照直接发一条摔倒告警，并排一次探测等 VLM 恢复；否则维持旧行为
+        快照直接发一条摔倒告警，并排一次探测等 VLM 恢复；否则按确定性失败收尾
         （候选标 failed、清重试、回巡检）。
         """
         rule = rt.rule

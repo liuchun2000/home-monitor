@@ -1,7 +1,6 @@
 """存储后端装配与协议校验（D1 注入点）。
 
-宿主装配（``api.bootstrap.build_state``）不再直接实例化 SQLite ``Database``，
-而是：
+宿主装配（``api.bootstrap.build_state``）通过下列两条路径获得存储实现：
 
   - 生产路径经 ``build_storage(settings)`` 按 ``CAMWATCH_STORAGE_BACKEND`` 选择后端；
   - 测试/嵌入路径由调用方直接注入 ``Storage`` 实现（``build_state(s, db=...)`` /

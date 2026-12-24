@@ -1,12 +1,11 @@
-"""CameraWorker 关键方法的行为契约快照（阶段0 安全网）。
+"""CameraWorker 关键方法的行为契约快照。
 
-这是阶段2 拆分 CameraWorker 的比对基线：四个方法 _step_rule / _face_gate /
-_finish_vlm / _emit 的"给定输入 → 断言输出"被固化为契约。拆类时把实现机械搬到
-协作对象后，这些断言必须原样通过；若某条失败，说明搬运改变了行为。
+固定 _step_rule / _face_gate / _finish_vlm / _emit 四个方法的
+"给定输入 → 断言输出"，覆盖**对外可见语义**（事件落库字段、runtime 状态迁移、
+通知回调），而非内部实现细节，用于复验内部实现调整后行为是否保持一致。
 
-约定：不依赖任何旧测试脚本（不 import 它们），只用 conftest.tmp_env + 生产代码的
-Stub 组件，因此 pytest 任意顺序收集都稳定。所有断言覆盖的是**对外可见语义**
-（事件落库字段、runtime 状态迁移、通知回调），不是内部实现细节，便于重构后复用。
+约定：不依赖其它测试脚本（不 import 它们），只用 conftest.tmp_env + 生产代码的
+Stub 组件，因此 pytest 任意顺序收集都稳定。
 
 运行：
     cd app && .venv/bin/python -m pytest tests/test_worker_contracts.py -q
@@ -251,7 +250,7 @@ def test_contract_emit_candidate_review_fields(tmp_env: tuple[Any, Any, Any]) ->
         w.stop()
 
 
-# --------------------------------------------------------------------------- 阶段3：纯计算 helper
+# --------------------------------------------------------------------------- 纯计算 helper
 def test_contract_face_note_summary_pure() -> None:
     """_face_note_summary 从人脸快照算出逐脸名/相似度文案/一致性，纯函数无副作用。"""
     from camwatch.pipeline.worker_parts._vlm import _face_note_summary
@@ -354,7 +353,7 @@ def test_contract_gate_source_text_pure() -> None:
 
 
 if __name__ == "__main__":
-    # 也支持直接运行（与旧脚本习惯一致）；pytest 下由 fixture 注入 tmp_env。
+    # 也支持直接运行；pytest 下由 fixture 注入 tmp_env。
     import pytest as _pytest
 
     raise SystemExit(_pytest.main([__file__, "-q"]))

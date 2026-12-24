@@ -3,7 +3,7 @@ import { $, S, api, authHeaders, lazyLoadImages, toast, handleUnauthorized } fro
 
 /* 证据图也走鉴权接口：用 fetch+blob，避免把令牌拼进 URL 泄漏到日志 */
 export function fillEvidenceImages() {
-  /* 阶段4：缩略图进入视口才拉取（仍是鉴权 fetch+blob，令牌不进 URL） */
+  /* 缩略图进入视口才拉取（鉴权 fetch+blob，令牌不进 URL） */
   lazyLoadImages('img[data-frame]', img => img.dataset.frame);
 }
 

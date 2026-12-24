@@ -302,7 +302,7 @@ def test_track_factory_prevents_yolo_bypass() -> None:
 
 
 def test_public_plugin_contracts() -> None:
-    """公开契约包导出全部六类协议与版本，内部私有模块保持兼容 re-export。"""
+    """公开契约包与内部私有模块导出同一组协议与版本对象。"""
     import camwatch.plugins as plugins
     from camwatch.pipeline.worker_parts import _gate_policy
 

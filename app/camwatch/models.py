@@ -14,7 +14,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field, computed_field, field_validator, model_validator
 
-from .timeutil import now_iso, to_local_iso  # noqa: F401  now_iso 重新导出，兼容旧 import
+from .timeutil import now_iso, to_local_iso  # noqa: F401  # 从本模块导出供外部导入
 
 
 # --------------------------------------------------------------------------- helpers
@@ -36,8 +36,8 @@ class _TimeLocalized(BaseModel):
         return to_local_iso(value)
 
 
-# 规则初始化信息（默认 VLM 契约 / 提示词 / 预置规则）统一在 rule_specs.py 维护。
-# 这里仅 re-export 保持既有 import 路径兼容，避免两处定义漂移。
+# 规则初始化信息（默认 VLM 契约 / 提示词 / 预置规则）定义于 rule_specs.py，
+# 本模块导出同一对象供模型与内部模块使用，避免常量出现多份定义。
 from .rule_specs import DEFAULT_PROMPT, DEFAULT_VLM_SCHEMA  # noqa: E402
 
 # --------------------------------------------------------------------------- 采样参数边界
@@ -234,7 +234,7 @@ class EventRuleBase(_TimeLocalized):
     face_min_px: int | None = Field(default=None, ge=4, le=4000)
     # 家人库为空时：是否把检出的人脸直接视为陌生人并放行告警。
     # 默认 True——没有家人库就等于没有已知家人，出现人即陌生人；
-    # 关掉后沿用旧的"库空跳过"保守行为（宁可放过，不误报）。仅 use_face=True 时有意义。
+    # 关掉后按"库空跳过"保守处理（宁可放过，不误报）。仅 use_face=True 时有意义。
     face_empty_as_stranger: bool = True
     # 以人脸比对为最终裁决：开启后陌生人规则不再调用 VLM，人脸判 stranger 即直接告警，
     # 家人/不确定均不告警（"三档都以人脸为准"）。默认关闭=沿用三档分区 + VLM 复核。
@@ -276,10 +276,10 @@ class EventRuleBase(_TimeLocalized):
 
     @model_validator(mode="after")
     def _check_vlm_contract(self) -> "EventRuleBase":
-        """P2：判定字段 / 置信字段必须与 vlm_schema 声明一致。
+        """判定字段 / 置信字段必须与 vlm_schema 声明一致。
 
-        之前前端能改 verdict_key，但 VLM 仍被要求输出 is_event/confidence，
-        改完就永远不命中且无任何提示。这里在保存时拦住明显错配的配置。
+        verdict_key/confidence_key 必须与 vlm_schema.properties 一致，
+        否则 VLM 按 Schema 输出的结果永远无法命中；保存时拦住这类错配。
         """
         props = self.vlm_schema.get("properties") if isinstance(self.vlm_schema, dict) else None
         if isinstance(props, dict) and props:
@@ -365,16 +365,16 @@ class CameraBase(_TimeLocalized):
     stream_max_age_s: float = Field(
         default=STREAM_MAX_AGE_DEFAULT_S, ge=STREAM_MAX_AGE_MIN_S, le=STREAM_MAX_AGE_MAX_S
     )
-    # 阶段1：跨帧身份跟踪开关的按摄像头覆盖（三态）。
+    # 跨帧身份跟踪开关的按摄像头覆盖（三态）。
     #   None  = 沿用全局 settings.track_enabled（Web UI 默认选项）；
     #   True  = 本路强制开启，忽略全局；
     #   False = 本路强制关闭，忽略全局。
     # 默认不开由两层默认共同保证：本字段默认 None + 全局 Settings.track_enabled 默认 0。
-    # 因此新增/未配置的摄像头不会建锚、不走 ByteTrack，行为与改造前逐帧判定一致；
+    # 因此新增/未配置的摄像头不会建锚、不走 ByteTrack，保持逐帧判定；
     # 只有显式把本字段设为 True，或全局开启且本字段为 None 时才会启用。
     # 配置入口在 Web UI 摄像头编辑弹窗的「高级配置」（默认收起）。
     track_enabled: bool | None = None
-    # A 组：摄像头级通知策略（静默 / 去重）。None = 沿用 Settings.default_notify_policy；
+    # 摄像头级通知策略（静默 / 去重）。None = 沿用 Settings.default_notify_policy；
     # 以嵌套模型存进 cameras.data JSON 列，无需 SQLite migration。
     notify_policy: NotificationPolicy | None = None
     # ONVIF 设备信息（点击「设备信息」按钮带鉴权获取并缓存，供发现列表复用）
@@ -461,22 +461,21 @@ class IncidentBase(_TimeLocalized):
     title: str
     detail: str = ""
     note: str = ""  # 用户事后添加的事件备注，与 VLM 原始判定依据分开保存
-    # B 组：人工标注（状态+说明）。note 保留兼容；读取时若 annotation 为空但 note 非空，
+    # 人工标注（状态+说明）。note 保留兼容；读取时若 annotation 为空但 note 非空，
     # 视为 unreviewed + reason=note（见下方 model_validator）。
     annotation: IncidentAnnotation | None = None
     evidence: dict[str, Any] = Field(default_factory=dict)
     frame_path: str = ""
-    # D1/D2：事件触发录像片段（相对 clips_dir 的路径，如 <camera_id>/<incident_id>.mp4）
+    # 事件触发录像片段（相对 clips_dir 的路径，如 <camera_id>/<incident_id>.mp4）
     # 与片段元数据（pre/post/fps/frames/codec/size_bytes/时间对齐等）。无片段时为空。
     clip_path: str = ""
     clip_meta: dict[str, Any] = Field(default_factory=dict)
-    # P4：ts 保留作"事发时刻"（由窗口首帧墙钟推算），created_ts 是结论落库时刻。
-    # 排队延迟下两者可差 15~120s，过去只有一个 ts 且取 now_iso()，无法区分。
+    # ts 为"事发时刻"（由窗口首帧墙钟推算），created_ts 为结论落库时刻，
+    # 排队延迟下两者可差 15~120s。
     ts: str = Field(default_factory=now_iso)
     event_ts: str = ""
     created_ts: str = ""
-    # C2 增强：候选粗判一等字段（旧实现只在 evidence 里放 review_status）。
-    # 默认 False/空，保证旧数据和普通事件读到的是一致视图。
+    # 候选粗判一等字段；默认 False/空，普通事件与缺字段数据读到一致视图。
     is_candidate: bool = False
     review_status: str = ""
     coarse_notified: bool = False    # 粗判是否已对外告警（candidate_notify 决定）
@@ -925,8 +924,7 @@ class CameraStatus(BaseModel):
     decoded_fps: float = 0.0
     last_frame_age_s: float = 0.0
     updated_at: float = 0.0
-    # P5：per-rule 状态数组。原来 state/active_rule/message 是全局单值，
-    # 两个规则同时跑 VLM 时 UI 只显示最后写入的那条、状态来回跳。
+    # 逐规则状态数组：每条规则独立记录状态，避免多路同时推理时状态互相覆盖。
     rules: list[dict[str, Any]] = Field(default_factory=list)
-    # P1：流延迟队列的瞬时/高水位观测（由 health 同步到状态接口）
+    # 流延迟队列的瞬时/高水位观测（由 health 同步到状态接口）
     delay_queue: dict[str, Any] = Field(default_factory=dict)

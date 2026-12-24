@@ -182,9 +182,8 @@ def _check(settings: Settings, *, deep: bool = False) -> int:
             ok = False
             lines.append("[缺失] httpx：pip install -r requirements.txt")
 
-        # D14：补齐此前 --check 没覆盖、却决定真实模式能否跑通的三项
-        # 权重检查不止看"文件在不在"：本机曾出现 110KB 的残缺 yolov8n-pose.pt，
-        # 文件存在但 zip 里没有 data.pkl，首次推理必失败。
+        # 决定真实模式能否跑通的三项权重检查
+        # 不仅检查"文件在不在"：残缺权重（zip 中缺少 data.pkl）会导致首次推理失败。
         for label, model in (("YOLO 权重", settings.yolo_model), ("姿态权重", settings.pose_model)):
             p = Path(model)
             if not p.exists():
@@ -231,7 +230,7 @@ def _check(settings: Settings, *, deep: bool = False) -> int:
                 f"请启动 Ollama 并 pull {settings.vlm_model}"
             )
 
-    # P0-2：插件组件契约预检（默认不构造实例；--deep 显式 opt-in 构造并校验形状）
+    # 插件组件契约预检（默认不构造实例；--deep 显式 opt-in 构造并校验形状）
     if not _check_plugins(settings, stub, lines, deep=deep):
         ok = False
     # 1.4：第三方事件订阅（camwatch.events entry_points）契约预检

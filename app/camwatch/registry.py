@@ -22,14 +22,14 @@ resolve() 先查内置注册表，再查 entry_points；名称为空时使用 DE
 `face_gate` 为门控判定策略（契约见 camwatch.plugins.FaceGatePolicy），
 与 `face`（人脸识别器）是两个独立扩展点。
 
-公开插件契约统一从 `camwatch.plugins` 导入（re-export 本模块的 CONTRACT_VERSION），
+公开插件契约统一由 `camwatch.plugins` 导出（CONTRACT_VERSION 定义于本模块），
 第三方不要依赖 camwatch.pipeline.* / camwatch.vision.* 等内部实现路径。
 组件可选实现 `close() -> None`，由 AppState.shutdown() 统一触发资源释放。
 
-契约版本协商（P0-2）：第三方在工厂函数或组件类上声明 ``camwatch_contract = "1.1"``；
+契约版本协商：第三方在工厂函数或组件类上声明 ``camwatch_contract``（如 ``"1.5"``）；
 装配前由 ``check_contract`` 校验，不兼容的插件不会被构造实例，而是记入
-``component_errors`` 并走既有降级路径。未声明在 1.x 期间按兼容处理并告警，
-2.0 起改为拒绝。``preflight`` 默认不构造实例即可预检（--check 使用）；
+``component_errors`` 并走降级路径；未声明时按兼容处理并告警。
+``preflight`` 默认不构造实例即可预检（--check 使用）；
 ``preflight(..., deep=True, args=...)`` 为显式 opt-in，构造后校验形状与宽松签名并释放。
 """
 
@@ -47,11 +47,9 @@ from .contracts import COMPONENT_KINDS, contract_methods
 
 logger = logging.getLogger(__name__)
 
-# 公开契约版本单一定义源（camwatch.plugins 从此 re-export，避免循环导入）
-# 1.0 初始契约；1.1 拆 FaceLibrary 能力；1.2 结构组件 stream/tracker/clip_encoder；
-# 1.3 通知策略 notify_policy（决定事件是否发布，与 notifier 发布通道正交）；
-# 1.4 事件订阅扩展点 camwatch.events（事件落库后回调第三方 handler）。
-# 1.5 契约校验深度（结构化校验报告/返回值轻量校验/熔断守卫）与多实现热插拔（向后兼容）。
+# 公开契约版本定义于此（camwatch.plugins 导出本常量，避免循环导入）
+# 当前 1.5：含 FaceLibrary 可选管理能力、stream/tracker/clip_encoder 结构组件、
+# notify_policy 通知策略、camwatch.events 事件订阅扩展点、结构化校验与多实现热插拔。
 CONTRACT_VERSION = "1.5"
 
 ENTRY_POINT_GROUP = "camwatch.components"
@@ -270,7 +268,7 @@ def check_contract(
       - 主版本相同且次版本 <= 宿主次版本 → 兼容（如 1.0 / 1.1 对宿主 1.1）
       - 主版本相同但次版本 > 宿主次版本 → 不兼容（插件用了宿主还没有的能力，需升级 camwatch）
       - 主版本不同（含 0.x / 2.x）→ 不兼容
-      - 未声明 → 1.x 期间按兼容处理并告警，2.0 起改为拒绝
+      - 未声明 → 按兼容处理并告警
     """
     if declared is None:
         return True, "未声明 camwatch_contract（1.x 期间按兼容处理，2.0 起拒绝）"
@@ -294,9 +292,8 @@ def check_contract(
 # 装配期结构契约：每类组件必须提供的成员名，由 camwatch.contracts 中的 Protocol
 # 自动派生（单一定义源），避免两份手工清单漂移。
 # camwatch_contract 只是字符串声明协商，挡不住「工厂返回错误形状对象」的插件：
-# 这类插件过去会被装配成功、/api/health 也显示第三方实现名，直到 worker 运行期才
-# 被 try/except 吞成空结果（静默失效）。这里在构造后做一次轻量鸭子类型校验，
-# 让坏插件在装配期就被拒绝并走既有降级路径。
+# 这类插件会在 worker 运行期静默失效。这里在构造后做一次轻量鸭子类型校验，
+# 让坏插件在装配期即被拒绝并走降级路径。
 COMPONENT_METHODS: dict[str, tuple[str, ...]] = {
     kind: contract_methods(kind) for kind in COMPONENT_KINDS
 }
@@ -372,6 +369,7 @@ def check_shape(
         )
     if check_signatures:
         bad: list[str] = []
+        # 第一段按 HOST_CALL_SHAPES 试绑定宿主实际传参形式，并拦截 async 方法。
         for method, shape in HOST_CALL_SHAPES.get(k, {}).items():
             member = getattr(comp, method, None)
             if not callable(member):
@@ -382,6 +380,7 @@ def check_shape(
                 continue
             if _is_async_callable(member):
                 bad.append(f"{method}(): 必须是同步函数（async def 返回协程对象）")
+        # 第二段补检未登记调用形状的必需方法是否误写成 async；用 not any 去重，避免同一方法报两次。
         for method in required:
             member = getattr(comp, method, None)
             if callable(member) and _is_async_callable(member) and not any(
@@ -441,7 +440,7 @@ def validate_component(
     kind: str, comp: Any, *, name: str | None = None, contract: str | None = None,
     deep: bool = True,
 ) -> Any:
-    """统一结构化契约校验（契约 1.5）：返回 ``validation.ValidationReport``。
+    """统一结构化契约校验：返回 ``validation.ValidationReport``。
 
     校验维度：
       - 契约版本协商（传入 ``contract`` 时）：不兼容记 error；
@@ -472,6 +471,7 @@ def validate_component(
             reported: set[str] = set()
             for member_name in required:
                 member = getattr(comp, member_name, None)
+                # 少数契约成员（如 stream.health）允许是 dict 属性而非方法。
                 attr_ok = member_name in attr_or_method and isinstance(member, Mapping)
                 if not (callable(member) or attr_ok):
                     issues.append(ValidationIssue(
@@ -496,6 +496,7 @@ def validate_component(
                         issues.append(ValidationIssue(
                             "signature", method_name, "error", f"{method_name}(): {problem}"
                         ))
+                    # 已报过 async_method 的成员不再重复记一条，避免同一缺陷刷屏。
                     elif method_name not in reported and _is_async_callable(member):
                         issues.append(ValidationIssue(
                             "async_method", method_name, "error",
@@ -581,7 +582,7 @@ def build_component_info(
     不兼容契约，则先调用可选 ``close()`` 再拒绝。构造后还会按 ``check_shape`` 校验该
     kind 必需的方法与宽松签名，形状不兼容同样先 ``close()`` 再抛 ``PluginContractError``
     （由 ``api.bootstrap`` 记入 component_errors 并走既有降级）。未声明契约时返回
-    ``None`` 并告警一次（1.x 期间按兼容处理，2.0 起改为拒绝）。
+    ``None`` 并告警一次（未声明按兼容处理）。
     """
     info = resolve_checked(kind, name, default=default)
     comp = info.factory(*args)
@@ -726,14 +727,14 @@ def _build_three_band_gate(settings: Any) -> Any:
 
 
 def _build_default_notify_policy(settings: Any) -> Any:
-    """默认通知策略：静默时段 + 去重聚合 + critical 穿透（等价拆分前内联实现）。"""
+    """默认通知策略：静默时段 + 去重聚合 + critical 穿透。"""
     from .notify_policy import DefaultNotifyPolicy
 
     return DefaultNotifyPolicy()
 
 
 def _build_video_stream(settings: Any, camera: Any) -> Any:
-    """默认流源：内置 VideoStream（等价于拆分前 _default_stream 的构造参数）。"""
+    """默认流源：内置 VideoStream，按摄像头与配置解析地址与重建寿命。"""
     from .streaming.source import VideoStream, resolve_url
 
     url = resolve_url(

@@ -1,8 +1,7 @@
-"""P1-4 通知策略拆分等价表：PolicyNotifier + NotifyPolicy 与拆分前内联策略逐条一致。
+"""通知策略裁决表：PolicyNotifier + NotifyPolicy 的行为基线。
 
-拆分前静默/去重/摘要逻辑内联在 PolicyNotifier；拆分后由 DefaultNotifyPolicy 承担。
 本文件用表驱动方式固化「裁决输入 → (是否发布, evidence.notify_decision)」对照表，
-期望值直接取自拆分前实现语义与既有 test_notify_policy / test_p0_p1_fixes 断言：
+与 test_notify_policy / test_p0_p1_fixes 共同约束静默、去重与摘要语义：
 
   - 无策略 / enabled=False：透传且不写决策（evidence 中无 notify_decision）；
   - 静默窗口抑制普通事件、窗口外放行、跨天（含星期起始日）判定；
@@ -287,7 +286,7 @@ def _run_scenario(row: dict[str, Any]) -> list[Incident]:
 
 
 def test_decision_equivalence_table() -> None:
-    """全表：拆分后默认引擎的裁决与拆分前语义逐条等价。"""
+    """全表：默认引擎在各场景下的裁决与证据字段。"""
     for row in SCENARIOS:
         _run_scenario(row)
     print(f"PASS: 通知策略等价表 {len(SCENARIOS)} 个场景全部一致")
@@ -336,7 +335,7 @@ def test_summary_window_equivalence() -> None:
 
 
 def test_suppressed_count_and_describe_equivalence() -> None:
-    """/api/status 依赖的运行态（describe / suppressed_count）与拆分前一致并按天清零。"""
+    """/api/status 依赖的运行态（describe / suppressed_count）按天清零。"""
     inner = RecordingNotifier()
     pol = NotificationPolicy(quiet_windows=[QuietWindow(start="00:00", end="23:59")])
     day = {"now": datetime(2026, 12, 21, 10, 0, tzinfo=TZ)}
@@ -355,7 +354,7 @@ def test_suppressed_count_and_describe_equivalence() -> None:
     day["now"] = datetime(2026, 12, 22, 10, 0, tzinfo=TZ)
     assert pn.suppressed_count("cam1") == 0
     assert pn.describe("cam1")["suppressed_today"] == 0
-    # 无策略时 describe 与旧版字段一致
+    # 无策略时 describe 返回统一字段的空态
     pn_none = PolicyNotifier(inner, lambda cid: None)
     assert pn_none.describe("cam1") == {
         "configured": False, "enabled": False, "quiet_now": False,

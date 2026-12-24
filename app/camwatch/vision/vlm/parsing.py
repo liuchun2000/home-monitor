@@ -130,7 +130,7 @@ def _trim_frames(frames: list[Any], limit: int) -> list[Any]:
     return [frames[i] for i in idxs]
 
 
-# 供 sampler 在提交前按同一预算主动抽帧（测试仍可用旧私有名）
+# 供 sampler 在提交前按同一预算主动抽帧（别名供内部与测试引用）
 trim_frames = _trim_frames
 
 

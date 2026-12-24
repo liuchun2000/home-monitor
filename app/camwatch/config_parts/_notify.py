@@ -23,7 +23,7 @@ class NotifySettings(BaseModel):
     )
     mqtt_qos: int = Field(default_factory=lambda: _env_int("CAMWATCH_MQTT_QOS", 1))
 
-    # A 组：通知策略全局默认值（摄像头可在自己的 notify_policy 覆盖；None 时沿用这里）。
+    # 通知策略全局默认值（摄像头可在自己的 notify_policy 覆盖；None 时沿用这里）。
     # 静默时段高度依赖家庭习惯，全局默认为空（不静默），按摄像头配置即可。
     # 去重窗口全局默认 0（不去重）；摄像头级 dedup_window_s>0 才聚合。
     notify_dedup_s: float = Field(

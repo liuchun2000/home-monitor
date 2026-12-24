@@ -15,7 +15,7 @@ class StreamMixin(WorkerBase):
     def _stream_max_age_s(self) -> float:
         """连接寿命按摄像头独立配置。
 
-        老摄像头/假对象若没有 stream_max_age_s 字段，回退到全局 settings（兼容旧行为）；
+        摄像头对象若没有 stream_max_age_s 字段，回退到全局 settings；
         真实 Camera 模型该字段默认 0（关闭周期重建），所以库里没有此字段的摄像头读到的是 0。
         """
         value = getattr(self.camera, "stream_max_age_s", None)
@@ -69,8 +69,8 @@ class StreamMixin(WorkerBase):
     def _tune_stream(self, stream: Any) -> None:
         """把健康参数交给流源可选的公开能力 ``configure_health(config)``。
 
-        不再对任意流源 ``setattr`` 强灌内部字段（这层隐式依赖已收口到
-        ``ConfigurableStreamSource`` 可选协议）；未实现该能力的第三方流源保持自身默认配置。
+        通过 ``ConfigurableStreamSource`` 可选协议传递健康参数，不向流源注入
+        未声明的内部字段；未实现该能力的第三方流源保持自身默认配置。
         """
         if stream is None:
             return
@@ -105,7 +105,7 @@ class StreamMixin(WorkerBase):
             self._status.decoded_fps = float(health.get("decoded_fps", 0.0) or 0.0)
             self._status.last_frame_age_s = float(health.get("last_frame_age_s", 0.0) or 0.0)
             self._status.prefetch_frames = int(health.get("prefetch_frames", 0) or 0)
-            # P1：延迟队列瞬时深度/高水位/容量同步到 /api/status
+            # 延迟队列瞬时深度/高水位/容量同步到 /api/status
             self._status.delay_queue = {
                 k: health.get(k, 0)
                 for k in (
@@ -118,8 +118,8 @@ class StreamMixin(WorkerBase):
     def _stream_is_safe_to_rebuild(self) -> bool:
         """触发期不能断流：时序窗口正靠这条连接连续取帧，断了窗口就残缺。
 
-        P5：VLM 期不再拦截——窗口帧已锁定在内存里，此时重建流不会破坏证据，
-        否则一次 100s 的慢 VLM 会让连接 100s 无法自愈。
+        VLM 期允许重建——窗口帧已锁定在内存里，此时重建流不会破坏证据，
+        且避免一次 100s 的慢 VLM 让连接长时间无法自愈。
         """
         return not any(
             rt.state == PipelineState.TRIGGERED for rt in self.runtimes.values()
@@ -139,7 +139,7 @@ class StreamMixin(WorkerBase):
 
 
     def _eval_interval(self, rt: RuleRuntime, now: float) -> float:
-        """C1：IDLE 评估节拍。运动期/姿态累计期走高频，否则退回兜底巡检。
+        """IDLE 评估节拍。运动期/姿态累计期走高频，否则退回兜底巡检。
 
         - motion 模式 + 帧源有运动信号 → active_interval_s（把"发现"提速到亚秒级）；
         - 姿态门控已见倒地候选（pose_since>0）→ 强制维持高频，避免确认被切回 5s 而失败；
@@ -156,7 +156,7 @@ class StreamMixin(WorkerBase):
     def _next_due(self, now: float) -> float | None:
         """下一次取帧时刻 = 所有规则下一次动作时刻的最小值。
 
-        D1：VLM 状态不参与取帧节拍（它只需要轮询 future，不需要新帧），
+        VLM 状态不参与取帧节拍（它只需要轮询 future，不需要新帧），
         全部规则都在 VLM 时返回 None，主循环转入纯轮询而不读帧。
         """
         dues: list[float] = []

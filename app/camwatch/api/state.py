@@ -69,21 +69,21 @@ class AppState:
     face_gate_policy: Any = None  # 人脸门控判定策略（FaceGatePolicy）
     notifier: Notifier | None = None
     policy_notifier: PolicyNotifier | None = None  # A 组：供状态 API 读取静默/抑制计数
-    # C3：全局 VLM 调度器（enabled=False 时为透传包装），供状态 API 与 shutdown 用
+    # 全局 VLM 调度器（enabled=False 时为透传包装），供状态 API 与 shutdown 用
     vlm_executor: GlobalVlmExecutor | None = None
-    # D3/D14：组件"声明启用"与"真正可用"分开记录，供 /api/health 与 --check 暴露
+    # 组件"声明启用"与"真正可用"分开记录，供 /api/health 与 --check 暴露
     component_errors: dict[str, str] = field(default_factory=dict)
     # 真实生效实现名（各类齐全；None=未装配/已关闭），由 build_state 装配时写入
     effective_impls: dict[str, str | None] = field(default_factory=dict)
     # 实际生效实现声明的契约版本（"1.4" / "undeclared" / None=未装配），供 /api/health 暴露
     component_contracts: dict[str, str | None] = field(default_factory=dict)
-    # D3：每类组件实际生效的实现名列表（notifier 可多通道，其余单实现）
+    # 每类组件实际生效的实现名列表（notifier 可多通道，其余单实现）
     component_members: dict[str, list[str]] = field(default_factory=dict)
-    # D 组：事件触发录像管理器（None=未启用录制）
+    # 事件触发录像管理器（None=未启用录制）
     recorder: RecordingManager | None = None
-    # E 组：系统健康告警评估器（接口 GET /api/health/alerts 使用）
+    # 系统健康告警评估器（接口 GET /api/health/alerts 使用）
     health_monitor: HealthMonitor | None = None
-    # D2：进程内事件总线（事件落库后经 on_incident 派发，默认同步模式）
+    # 进程内事件总线（事件落库后经 on_incident 派发，默认同步模式）
     event_bus: EventBus | None = None
     # 1.4：已订阅的第三方事件处理器元信息与加载/契约错误（camwatch.events entry_points）
     event_subscribers: list[dict[str, Any]] = field(default_factory=list)
@@ -92,11 +92,11 @@ class AppState:
     component_validations: dict[str, dict[str, Any]] = field(default_factory=dict)
     component_sources: dict[str, dict[str, Any]] = field(default_factory=dict)
     component_guards: dict[str, Any] = field(default_factory=dict)
-    # M4：宠物丢失跨摄像头状态机（可选仓储能力 PetRepository；缺席时 available=False）
+    # 宠物丢失跨摄像头状态机（可选仓储能力 PetRepository；缺席时 available=False）
     pets: PetPresenceService | None = None
-    # M6：外部传感器输入与 VLM 融合（可选仓储能力 SensorRepository；缺席时 available=False）
+    # 外部传感器输入与 VLM 融合（可选仓储能力 SensorRepository；缺席时 available=False）
     sensors: SensorFusionService | None = None
-    # M7：Home Assistant 原生集成（MQTT Discovery 发布；未启用时 running=False）
+    # Home Assistant 原生集成（MQTT Discovery 发布；未启用时 running=False）
     ha: HaDiscoveryService | None = None
 
     def component_status(self) -> dict[str, Any]:
@@ -183,13 +183,13 @@ class AppState:
             ("face_gate", self.face_gate_policy),
         ):
             _close_component(name, comp)
-        # M7：先停 HA Discovery 发布（退订事件并发离线可用性），再停传感器与宠物。
+        # 先停 HA Discovery 发布（退订事件并发离线可用性），再停传感器与宠物。
         if self.ha is not None:
             self.ha.close()
-        # M6：先停传感器 MQTT 订阅，再停宠物后台评估线程、关闭总线与数据库。
+        # 先停传感器 MQTT 订阅，再停宠物后台评估线程、关闭总线与数据库。
         if self.sensors is not None:
             self.sensors.close()
-        # M4：先停宠物后台评估线程并取消事件订阅，再关闭总线与数据库。
+        # 先停宠物后台评估线程并取消事件订阅，再关闭总线与数据库。
         if self.pets is not None:
             self.pets.close()
         if self.event_bus is not None:

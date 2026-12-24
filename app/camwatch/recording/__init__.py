@@ -1,4 +1,4 @@
-"""D 组：事件触发录像（D1/D2）与保留策略。
+"""事件触发录像（D1/D2）与保留策略。
 
 为什么做在应用侧而不是 mediamtx 的 ``record: yes``：
   用户明确只要「事件触发片段」，不要 7×24 连续录像；事件语义只有应用知道。
@@ -16,10 +16,10 @@
   6. 保留策略：超过 ``clips_retention_days`` 或总量超过 ``clips_max_bytes`` 时
      按最旧优先清理，并清空对应事件的 clip_path。
 
-回退：``clips_enabled=False`` 或找不到 ffmpeg 时不录制，纯透传（旧行为）；任何录制异常
+回退：``clips_enabled=False`` 或找不到 ffmpeg 时不录制，纯透传；任何录制异常
 都只记日志，绝不影响识别/告警主链路。
 
-拆分后的模块（保持旧导入路径 `camwatch.recording.*` 不变）：
+模块划分：
   - encoder.py  FfmpegClipEncoder / EncoderFactory
   - handle.py   RecordingHandle / resolve_clip_path
   - manager.py  RecordingManager

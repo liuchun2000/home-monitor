@@ -286,14 +286,13 @@ class DatabaseBase(SqliteStore):
             self._migrate()
 
     def _migrate(self) -> None:
-        """按 PRAGMA user_version 做幂等迁移：补派生列、回填历史行、重建数值时间索引。
+        """按 PRAGMA user_version 做幂等迁移：补派生列、回填既有行、重建数值时间索引。
 
-        旧库所有事件塞在 data JSON 里，检索依赖 julianday(ts) 无法走索引；v2 把
-        时间/空间/标注/复核状态等查询字段落到普通列 + 数值 epoch 索引，JSON 保留
-        完整载荷供模型反序列化。全新库同样走这里（版本 0 → 6，无行可回填）。
-        v3 users/sessions、v4 pets/pet_states/pet_events、v5 watch_zones/zone_bindings/
-        zone_states 与 v6 sensor_events/sensor_states 均为新增表：由 _init_schema 的
-        CREATE TABLE IF NOT EXISTS 幂等建好，迁移只需刷新 user_version（版本 0 → 6）。
+        当前 schema v6 把时间/空间/标注/复核状态等查询字段落到普通列 + 数值 epoch
+        索引（检索可走索引），JSON 列保留完整载荷供模型反序列化。users/sessions、
+        pets*、watch_zones*、sensor_events/sensor_states 等表由 _init_schema 的
+        CREATE TABLE IF NOT EXISTS 幂等创建，因此全新库与待升级库都走同一路径
+        （版本 0 → 6），不会重复加列或建表。
         """
         version = int(self._conn.execute("PRAGMA user_version").fetchone()[0] or 0)
         if version >= SCHEMA_VERSION:
@@ -316,7 +315,7 @@ class DatabaseBase(SqliteStore):
                 self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
         self._backfill_incident_columns()
         self._backfill_miss_report_epochs()
-        # 旧的文本 ts 索引在偏移混存时排序/范围都不对，且 julianday(ts) 无法使用；删掉重建。
+        # 文本 ts 索引在偏移混存时排序/范围都不对，且 julianday(ts) 无法使用；重建数值索引。
         self._conn.execute("DROP INDEX IF EXISTS idx_incidents_ts")
         self._conn.execute("DROP INDEX IF EXISTS idx_incidents_camera")
         self._conn.execute("DROP INDEX IF EXISTS idx_miss_reports_time")

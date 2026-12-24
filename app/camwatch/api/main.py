@@ -2,7 +2,7 @@
 
 /            → 单页管理界面（camwatch/web/index.html）
 /api/...     → REST 接口（含 /api/incidents/{id}/frame 证据图鉴权接口）
-D11：不再把证据目录静态挂载到 /evidence，避免家人照片与证据图匿名可读。
+证据图只经鉴权接口 /api/incidents/{id}/frame 提供，不静态挂载证据目录，避免家人照片与证据图匿名可读。
 
 生命周期：启动时装配全局状态并按配置拉起管道；关闭时停掉所有 worker、关数据库。
 """
@@ -41,7 +41,7 @@ def configure_logging(settings: Settings) -> None:
     - 文件日志按大小轮转（rotate）：单文件超过 ``log_max_bytes`` 切分为
       ``.1/.2/...``，备份数超过 ``log_backup_count`` 或总大小超过
       ``log_total_max_bytes`` 时删除最老备份；``log_max_bytes<=0`` 关闭轮转，
-      退回普通 FileHandler（行为与旧版一致）；
+      使用普通 FileHandler（单文件无限增长）；
     - 幂等：同一路径的文件 handler 已挂载时不重复添加（--reload 场景）；
     - 文件日志初始化失败（权限/磁盘）只告警，不阻止应用启动。
     """
@@ -82,7 +82,7 @@ def configure_logging(settings: Settings) -> None:
                 encoding="utf-8",
             )
         else:
-            # log_max_bytes<=0：不轮转，保持旧版行为（单文件无限增长）。
+            # log_max_bytes<=0：不轮转，单文件无限增长。
             file_handler = logging.FileHandler(log_file, encoding="utf-8")
         file_handler.setFormatter(fmt)
         file_handler.setLevel(level)
@@ -112,9 +112,8 @@ def _page_ctx(request: Request, auth_settings: Settings) -> Any:
 def _register_page_routes(app: FastAPI, auth_settings: Settings) -> None:
     """注册管理页 / 登录页 / favicon 路由。"""
     # 首页与前端资源一律 no-cache（每次用 ETag 重校验），并给入口资源加 ?v=<mtime>：
-    # 阶段4 把 app.js 从经典脚本改成 ES module，若浏览器还留着旧的 app.js（旧响应带
-    # max-age=86400，不会重校验），新 HTML 以 type=module 加载旧脚本会因作用域变化导致
-    # 所有内联 onclick 失效；?v= 变化可强制越过这类旧缓存。
+    # app.js 以 ES module 加载，若浏览器仍缓存带 max-age 的旧版脚本，会因作用域变化
+    # 导致内联 onclick 失效；入口资源加 ?v=<mtime> 可强制越过缓存。
     @app.get("/", include_in_schema=False)
     def index(request: Request) -> Response:
         """管理页：启用鉴权时未登录跳转 /login；首登未改密也先回登录页改密。"""
@@ -157,8 +156,8 @@ def _register_page_routes(app: FastAPI, auth_settings: Settings) -> None:
 
 def _register_static_routes(app: FastAPI) -> None:
     """注册静态资源路由（固定文件映射 + 单层 modules + vendor，不放行任意路径）。"""
-    # 阶段1：前端 CSS/JS 从单页拆出为独立文件，显式路由 serve（与 vendor 同风格、无 StaticFiles
-    # 依赖）。固定文件名映射，不接受路径参数，避免任意文件读取；静态资源不含数据，放行鉴权。
+    # 前端 CSS/JS 为独立文件，显式路由 serve（与 vendor 同风格、无 StaticFiles 依赖）。
+    # 固定文件名映射，不接受路径参数，避免任意文件读取；静态资源不含数据，放行鉴权。
     @app.get("/static/style.css", include_in_schema=False)
     def style_css() -> FileResponse:
         return FileResponse(
@@ -178,7 +177,7 @@ def _register_static_routes(app: FastAPI) -> None:
     def app_js() -> FileResponse:
         return FileResponse(
             WEB_DIR / "static" / "app.js", media_type="application/javascript",
-            # 阶段4：app.js 变为 ES module 入口，禁缓存避免旧经典脚本残留
+            # app.js 为 ES module 入口，禁缓存避免浏览器缓存旧脚本
             headers={"Cache-Control": "no-cache"},
         )
 
@@ -189,7 +188,7 @@ def _register_static_routes(app: FastAPI) -> None:
             headers={"Cache-Control": "no-cache"},
         )
 
-    # 阶段4：app.js 按职责拆为 static/modules/*.js（原生 ES module，无需打包器）。
+    # 功能按职责分布在 static/modules/*.js（原生 ES module，无需打包器）。
     # 只允许固定命名规则的单层文件名，拒绝路径分隔符/穿越；文件不存在返回 404。
     _static_module_re = re.compile(r"^[a-z0-9_]+\.js$")
 
@@ -205,7 +204,7 @@ def _register_static_routes(app: FastAPI) -> None:
             headers={"Cache-Control": "no-cache"},
         )
 
-    # G 组：本地化 hls.js（离线可部署）；前端在 auto/hls 模式且摄像头走 mediamtx 时使用。
+    # 本地化 hls.js（离线可部署）；前端在 auto/hls 模式且摄像头走 mediamtx 时使用。
     @app.get("/vendor/hls.min.js", include_in_schema=False)
     def hls_vendor() -> FileResponse:
         return FileResponse(
@@ -240,7 +239,7 @@ def create_app(settings: Settings | None = None, *, db: Storage | None = None) -
 
     app = FastAPI(title="camwatch", version=__version__, lifespan=lifespan)
     app.include_router(api_router)
-    # P1-3：第三方插件 REST 路由（camwatch.routes entry_points），统一挂到 /api/plugins/<name>
+    # 第三方插件 REST 路由（camwatch.routes entry_points），统一挂到 /api/plugins/<name>
     app.include_router(discover_plugin_routes())
 
     # 登录鉴权（方案 A）：浏览器 Session Cookie + 服务令牌 Bearer 双通道。

@@ -102,7 +102,7 @@ settings.track_enabled
        └─ 两者都没有 → 关闭该路跟踪并告警，绝不静默回退到内置 YoloDetector
 ```
 
-关闭时 `IdentityTracker` 仍会构造，但不被任何门控调用，**零开销、行为等同旧版**。第三方 detector 若未实现 `track()` 且未注入 `track_factory`，该路会关闭跟踪并告警，不会被静默旁路为 YOLO（见 `docs/PLUGIN_DEVELOPMENT.md`）。
+关闭时 `IdentityTracker` 仍会构造，但不被任何门控调用，**零开销，判定按逐帧人脸结果进行**。第三方 detector 若未实现 `track()` 且未注入 `track_factory`，该路会关闭跟踪并告警，不会被静默旁路为 YOLO（见 `docs/PLUGIN_DEVELOPMENT.md`）。
 
 ### 4.2 每帧：detect / track 分流
 
@@ -122,7 +122,7 @@ else:
 
 `pipeline/worker_parts/_gate.py:201`（`_identity_gate`）：
 
-- `track_enabled=0` → 直接返回 `None`，调用方 `_face_gate` 完全走原来的逐帧三档判定；
+- `track_enabled=0` → 直接返回 `None`，调用方 `_face_gate` 走逐帧三档判定；
 - `track_enabled=1` → 把逐帧人脸结果按 bbox 归属到各 person track：
   - **无脸但有 person 框**（背对/侧脸/低头）且已有锚 → 继承锚身份（家人跳过 / 陌生人放行）；
   - 明确区（家人 `sim≥threshold` 或陌生人 `sim<ceiling`）→ 喂给 `IdentityTracker.observe` 建锚/更新；

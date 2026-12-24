@@ -94,7 +94,7 @@ class VlmMixin(VlmFallbackMixin):
             )
         else:
             frames = _pick_frames(rt.window, rule.vlm_max_frames)
-        # 块①：缓存首次帧，瞬态错误重试时复用同一帧窗口，不重走门控、不重发候选。
+        # 缓存首次帧，瞬态错误重试时复用同一帧窗口，不重走门控、不重发候选。
         rt.retry_frames = frames
         # 状态文案由 _launch_vlm 按"实际送检帧数"设置（预算裁剪后才是真值）
         self._launch_vlm(rt, frames, update_status=True)
@@ -203,8 +203,8 @@ class VlmMixin(VlmFallbackMixin):
         """把一批帧提交给 VLM（首次与重试共用）。
 
         提交前按真实客户端的动态上下文预算主动抽帧：把 prompt 长度与参考照
-        都算进去，且保留首尾帧。这样不再出现"选 8 帧 → 客户端裁 7 帧 → 每次
-        WARNING"，也不会让真实 token 略超估算时整次请求被 400 拒掉。
+        都算进去，且保留首尾帧。提交帧数与客户端预算一次对齐，避免提交后被
+        二次裁剪刷 WARNING，或真实 token 略超估算导致整次请求被 400 拒掉。
         """
         rule = rt.rule
         rt.vlm_started_ts = time.monotonic()
@@ -233,7 +233,7 @@ class VlmMixin(VlmFallbackMixin):
         rt.vlm_frames_sent = len(frames)
         if update_status:
             self._set_rule_state(rt, PipelineState.VLM, f"送 VLM 判定（{len(frames)} 帧）")
-        # C3：全局队列按 severity 定优先级（摔倒/漏水 > 陌生人 > 宠物）。
+        # 全局队列按 severity 定优先级（摔倒/漏水 > 陌生人 > 宠物）。
         # StubVlm/VlmClient 不接受 priority，统一由 _submit_vlm_kwargs 生成安全参数。
         submit_kwargs = dict(
             verdict_key=rule.verdict_key,
@@ -265,13 +265,13 @@ class VlmMixin(VlmFallbackMixin):
             if rt.state != PipelineState.VLM or rt.vlm_future is None:
                 continue
             if not rt.vlm_future.done():
-                continue  # D1：纯低频轮询，不驱动取帧、不跑 YOLO
+                continue  # 纯低频轮询，不驱动取帧、不跑 YOLO
             try:
                 verdict = rt.vlm_future.result()
             except Exception as exc:  # noqa: BLE001
                 verdict = VlmVerdict(False, 0.0, "", {}, error=str(exc))
             rt.vlm_future = None
-            # P4：优先用执行器拆好的端到端/排队/推理耗时，回退到本地计时
+            # 优先用执行器拆好的端到端/排队/推理耗时，回退到本地计时
             rt.vlm_elapsed_s = verdict.elapsed_s or max(0.0, now - rt.vlm_started_ts)
             rt.vlm_queue_wait_s = verdict.queue_wait_s
             rt.vlm_inference_s = verdict.inference_s
@@ -282,11 +282,13 @@ class VlmMixin(VlmFallbackMixin):
 
 
     def _finish_vlm(self, rt: RuleRuntime, verdict: VlmVerdict) -> None:
-        """D7/D8：区分"VLM 失败 / 命中 / 未命中"三种结果。
+        """区分"VLM 失败 / 命中 / 未命中"三种结果并转入对应收尾。
 
-        失败：短重试冷却（不入长冷却），累计失败次数并在 /api/status 打降级标记；
-        命中：按规则冷却，防重复告警；
-        未命中：立即回到巡检，不做任何冷却（冷却期是完全不评估的硬静默窗）。
+        失败：队列竞争按资源等待保留窗口稍后重试，其余按错误分类决定是否有限重试，
+        确定性错误或重试耗尽则走硬失败并打降级标记；
+        命中：设置规则冷却，防重复告警；
+        未命中：按 ``vlm_miss_backoff_s`` 短退避，人脸不确定带仲裁未命中时至少
+        按 ``rule.cooldown_s`` 退避；退避为 0 时直接回巡检。
         """
         rule = rt.rule
         now = time.monotonic()
@@ -307,7 +309,7 @@ class VlmMixin(VlmFallbackMixin):
         verdict = self._apply_sensor_fusion(rt, verdict)
         self._log_vlm_verdict(rt, verdict, face_note)
         if rt.candidate_incident_id:
-            # C2：先发的候选事件按 VLM 复核结果更新，不再新建事件（避免重复告警）。
+            # 先发的候选事件按 VLM 复核结果更新，不另建事件（避免重复告警）。
             hit = self._reconcile_candidate(rt, verdict)
             rt.candidate_incident_id = ""
         else:
@@ -330,7 +332,7 @@ class VlmMixin(VlmFallbackMixin):
             self.camera.id, rule.id, rt.vlm_errors,
             verdict.error_class or "unknown", verdict.error,
         )
-        # 块①：错误分类 + 有限重试。确定性错误或重试耗尽 → 直接硬失败，
+        # 错误分类 + 有限重试。确定性错误或重试耗尽 → 直接硬失败，
         # 不重走门控、不重发候选，候选记录标记 failed，避免 pending 悬挂与刷屏。
         classify = bool(self.settings.vlm_error_classify)
         if classify and not verdict.error_class:
@@ -341,7 +343,7 @@ class VlmMixin(VlmFallbackMixin):
         max_retries = int(self.settings.vlm_max_retries)
         if retryable and rt.vlm_errors <= max_retries:
             # 有缓存帧 → 到期对同一窗口重试；无缓存帧（如测试直接构造失败）→
-            # 仍走短 COOLDOWN 兼容旧行为，到期回巡检。
+            # 走短 COOLDOWN，到期回巡检。
             can_retry_frames = bool(rt.retry_frames)
             rt.retry_pending = can_retry_frames
             # 短重试冷却不写库：重试帧在内存，跨进程恢复没有意义；
@@ -409,7 +411,7 @@ class VlmMixin(VlmFallbackMixin):
         return verdict
 
     def _apply_sensor_fusion(self, rt: RuleRuntime, verdict: VlmVerdict) -> VlmVerdict:
-        """M6：按绑定区域传感器上下文融合 VLM 判定，并把依据写入 gates.sensor。
+        """按绑定区域传感器上下文融合 VLM 判定，并把依据写入 gates.sensor。
 
         - 传感器 active 且 VLM 未命中 → 按传感器结论兜底为命中（保留 VLM 原判审计）；
         - VLM 命中且传感器未触发 → 保留事件并标注 conflict；
@@ -441,15 +443,14 @@ class VlmMixin(VlmFallbackMixin):
     ) -> None:
         """落最终判定日志与人脸/姿态门控依据（含一致性标记）。"""
         rule = rt.rule
-        # 命中/未命中都打印最终判定结果：之前 _set_rule_state 只更新内存状态不写日志，
-        # 导致"放行 VLM 后看不到任何结果"。这里把判定、置信度、门控依据（人脸匹配到谁）、
-        # 送检帧数与耗时一次性落到日志，方便判断是模型判断、阈值还是人脸初筛的问题。
+        # 命中/未命中都打印最终判定结果：把判定、置信度、门控依据（人脸匹配到谁）、
+        # 送检帧数与耗时一次性落到日志，便于区分是模型判断、阈值还是人脸初筛的问题。
         matched_names, sim_text, agreement = _face_note_summary(face_note, verdict.is_event)
         gates = ",".join(k for k in rt.gate_notes if k) or "(无)"
-        # P3：人脸门控与 VLM 结论是否一致，直接落到日志与证据，便于定位"谁判错了"
+        # 人脸门控与 VLM 结论是否一致，直接落到日志与证据，便于定位"谁判错了"
         rt.gate_notes["_face_vlm_agreement"] = agreement
-        # 姿态门控的判定依据此前只在 /api/status 内存态里，事后无法从日志回答
-        # "为什么这轮要调 VLM"。这里把分数/角度/持续时长一并落到最终判定日志。
+        # 姿态门控的分数/角度/持续时长一并落到最终判定日志，
+        # 便于事后从日志回答"为什么这轮要调 VLM"。
         pose_text = _pose_gate_text(rt.gate_notes.get("pose") or {})
         logger.info(
             "VLM 最终判定 camera=%s rule=%s: %s（conf=%.2f，阈值 %.2f，耗时 %.1fs"
@@ -485,11 +486,10 @@ class VlmMixin(VlmFallbackMixin):
             # 未命中/无事件：若录像仍未绑定（候选粗判或普通 OBJECT 规则），立即取消，
             # 避免继续编码到 max_s 留下无主临时文件。
             self._cancel_unbound_recording(rt)
-            # 未命中冷却/退避（2026-12-17）："未命中不冷却"会让常驻画面反复叫 VLM。
-            #  - 人脸不确定带由 VLM 仲裁判未命中：同一张脸还在带内时不加冷却会
-            #    每 ~30~60s 重复提交，近似占满全局单并发队列 → 至少按规则冷却退避；
-            #  - 其它 OBJECT 规则：按 CAMWATCH_VLM_MISS_BACKOFF_S 短退避（0=旧行为），
-            #    压住"人持续躺地 / 宠物常驻 / YOLO 误检"造成的调用放大器。
+            # 未命中退避：人脸不确定带由 VLM 仲裁判未命中时，同一张脸仍在带内会
+            # 每 ~30~60s 重复提交，近似占满全局单并发队列，故至少按规则冷却退避；
+            # 其它 OBJECT 规则按 vlm_miss_backoff_s 短退避（0=关闭），
+            # 压住"人持续躺地 / 宠物常驻 / YOLO 误检"造成的调用放大器。
             uncertain_miss = decision_from_note(face_note) == FaceDecision.UNCERTAIN
             backoff = (
                 float(self.settings.vlm_miss_backoff_s)
@@ -535,7 +535,7 @@ class VlmMixin(VlmFallbackMixin):
 
 
     def _reconcile_candidate(self, rt: RuleRuntime, verdict: VlmVerdict) -> bool:
-        """C2/块③：VLM 复核候选事件。
+        """VLM 复核候选事件。
 
         - notify_coarse（PENDING）：命中→confirmed（先发通知不撤回）；未命中→false_positive。
         - coarse_only：命中→把粗判记录标 confirmed，并**新落一条正式事件补发告警**；
@@ -587,7 +587,7 @@ class VlmMixin(VlmFallbackMixin):
 
 
     def _persist_verdict(self, rt: RuleRuntime, verdict: bool) -> None:
-        """M5：schedule 判定落库，worker 重建/进程重启后延续状态翻转基线。"""
+        """schedule 判定落库，worker 重建/进程重启后延续状态翻转基线。"""
         from ...zones import persist_rule_verdict
 
         zone_id = str(

@@ -1,20 +1,29 @@
-"""应用装配：把配置、存储、视觉组件、管道管理器组装成 AppState。
+"""应用装配：把配置、存储、组件与管道总管组装成 AppState。
 
-CAMWATCH_STUB=1 时使用合成视频源 + stub 检测器/姿态/人脸/VLM，
-无摄像头、无模型、无 insightface 也能演示整条链路。
+装配顺序（``build_state``）：
+  1. 存储后端：``db`` 由调用方注入或经 ``storage.build_storage(settings)`` 构造，
+     均经过 ``validate_storage`` 的成员与签名校验；注入实例的所有权移交 AppState。
+  2. 组件解析：按 ``CAMWATCH_<KIND>_IMPL`` 经 ``camwatch.registry`` 解析视觉算法、
+     流源/跟踪器/编码器与通知策略，逐个做契约协商、形状/签名校验与守卫包装；
+     任一失败只记入 ``component_errors`` 并按默认实现或降级路径继续装配。
+  3. 横切装配：用 ``GlobalVlmExecutor`` 包装 VLM（全局优先级队列与并发限流），
+     组装 ``PolicyNotifier`` / ``EventBus``（含第三方事件订阅者）、
+     ``RecordingManager``、``HealthMonitor`` 与宠物/传感器/HA 可选服务。
+  4. 构造 ``Supervisor`` 与 ``AppState``；摄像头 worker 由后续启动流程按库配置拉起。
 
-P1 之后多了两个可注入组件：
-  pose  姿态估计（摔倒初筛）——CAMWATCH_POSE_ENABLED=0 时关闭
-  face  人脸比对（陌生人初筛）——CAMWATCH_FACE_ENABLED=0 时关闭
-两者都传 None 时，规则里的 use_pose / use_face 会自动退回 P0 行为（只用 YOLO 命中）。
+可注入组件与降级边界：
+  - ``pose``（摔倒初筛，CAMWATCH_POSE_ENABLED=0 关闭）与 ``face``（陌生人初筛，
+    CAMWATCH_FACE_ENABLED=0 关闭）为 None 时，规则的 use_pose / use_face 只走 YOLO 命中；
+  - ``face_gate`` 为人脸门控判定策略，与 face 识别器独立；摄像头可通过
+    ``component_overrides`` 按路覆盖结构组件及部分算法组件；
+  - 宠物、传感器、HA 依赖可选仓储能力（PetRepository / SensorRepository）或外部 broker，
+    缺失时自动降级为不可用，不影响主识别链路。
 
-B3/D：真实模式下算法组件统一经 camwatch.registry 解析（默认实现 + 第三方 entry_points），
-分别由 CAMWATCH_<KIND>_IMPL 选择；face_gate 为人脸门控判定策略，与 face 识别器独立。
-1.2 起结构组件（stream/tracker/clip_encoder）与 1.3 通知策略（notify_policy）同经注册点解析；
-1.4 起事件总线在装配时加载 ``camwatch.events`` entry_points（第三方事件订阅者），
-结果写入 AppState 供 ``/api/health`` 暴露。
-演示模式（CAMWATCH_STUB=1）固定使用 Stub 视觉组件，*_impl 仅对 notifier / face_gate /
-notify_policy 生效；事件订阅者、插件路由在演示模式下同样加载。
+演示模式（CAMWATCH_STUB=1）使用合成视频源与 stub 视觉组件，*_impl 仅对
+notifier / face_gate / notify_policy 生效；事件订阅者与插件路由同样加载。
+
+第三方扩展点：``camwatch.components`` / ``camwatch.events`` / ``camwatch.routes``
+三组 entry_points；装配结果与校验报告写入 AppState 供 ``/api/health`` 与 ``--check`` 暴露。
 """
 
 from __future__ import annotations
@@ -119,7 +128,7 @@ class _Assembler:
 
         契约不兼容的插件在构造前即被拒绝（工厂体不会执行）；若工厂未声明而组件
         类/实例声明了不兼容契约，则先调用可选 close() 再拒绝。未声明在 1.x 期间
-        按兼容处理并告警一次，contracts 记为 "undeclared"。1.5 起装配成功后经
+        按兼容处理并告警一次，contracts 记为 "undeclared"。装配成功后经
         ``_guard`` 做结构化校验、记录来源并包装 ComponentGuard。
         """
         from ..registry import build_component_info
@@ -160,7 +169,7 @@ class _Assembler:
     def resolve_chain(
         self, kind: str, single_name: str, names: list[str], *, fallback_to_default: bool = True
     ) -> Any:
-        """failover 多实现装配（1.5）：`CAMWATCH_<KIND>_IMPLS` 非空时构建有序链。
+        """failover 多实现装配：`CAMWATCH_<KIND>_IMPLS` 非空时构建有序链。
 
         每个成员独立解析/深校验/守卫包装；单个成员失败记入 component_errors 并跳过，
         全部失败时走单实现解析（回退默认实现）。健康接口的 validation/sources/guards
@@ -184,6 +193,8 @@ class _Assembler:
         reports: list[dict[str, Any]] = []
         sources: list[dict[str, Any]] = []
         contracts: list[str | None] = []
+        # 逐个成员独立解析 → 深校验 → 守卫包装；成员失败只记 component_errors 并跳过，
+        # 校验不通过时先尝试 close() 释放已构造实例，防止半初始化资源泄漏。
         for name in names:
             try:
                 raw, declared, resolved_name = build_component_info(
@@ -223,12 +234,13 @@ class _Assembler:
             resolved.append(resolved_name)
             contracts.append(declared)
             sources.append(component_source(kind, resolved_name))
+        # 全部成员不可用时回退单实现解析（可能是默认实现），保证主链路仍可装配。
         if not members:
             logger.warning("%s 多实现配置 %r 均不可用，回退默认/单实现", kind, names)
             return self.resolve(kind, "", fallback_to_default=fallback_to_default)
+        # 单成员与多成员统一包装为 FailoverChain，使 /api/health 的熔断与
+        # failover 统计结构一致，调用方无需按成员数量区分返回类型。
         chain = FailoverChain(kind, guards, resolved)
-        if len(members) == 1:
-            chain = FailoverChain(kind, guards, resolved)  # 保持 failover 统计结构一致
         self.effective_impls[kind] = ",".join(resolved)
         self.component_contracts[kind] = contracts[0] or "undeclared"
         self.component_validations[kind] = {
@@ -271,7 +283,7 @@ class _Assembler:
             self.component_contracts[kind] = self.contract_version
 
     def resolve_notifier_chain(self, names: list[str]) -> tuple[Notifier, list[str]]:
-        """D3：按配置顺序构造多通知通道（fan-out）；失败成员记错误并跳过。
+        """按配置顺序构造多通知通道（fan-out）；失败成员记错误并跳过。
 
         每个成员经 ``build_component_info`` 走完整契约协商 + 形状/签名校验；
         成员失败记入 ``component_errors["notifier:<name>"]``；全部失败时退回默认通知器。
@@ -350,10 +362,10 @@ class _Assembler:
                     "version": self.contract_version,
                 }
         else:
-            # B3：视觉/通知五类组件经注册点装配（内置默认实现 + 第三方 entry_points）；
+            # 视觉/通知五类组件经注册点装配（内置默认实现 + 第三方 entry_points）；
             # face_gate 策略在 if/else 外统一装配，演示模式也可替换。
             # 关键组件（detector/vlm/notifier）失败退回默认；可选初筛（pose/face）失败
-            # 置 None 退回 P0 行为，与 D3 语义一致；所有失败原因写进 component_errors。
+            # 置 None 时规则仅用 YOLO 命中；所有失败原因写进 component_errors。
             from ..registry import parse_component_impls
 
             detector = self.resolve_chain(
@@ -374,7 +386,7 @@ class _Assembler:
         """仅使用内置 detector 默认实现时提供跟踪检测器工厂。
 
         ByteTrack 的 persist 状态在模型实例内，每路必须独立实例。经 registry 构造，
-        不再 isinstance 耦合具体内置类；第三方 detector 若要支持跟踪，须自行实现
+        按协议方法判断能力而不耦合具体内置类；第三方 detector 若要支持跟踪，须自行实现
         track()（见 camwatch.plugins.TrackableDetector），不会被静默替换成内置实现。
         """
         s = self.s
@@ -410,9 +422,9 @@ class _Assembler:
     ) -> tuple[Notifier, PolicyNotifier, list[str], EventBus]:
         """装配通知通道、通知策略外挂层与事件总线（策略订阅优先级最高）。"""
         s = self.s
-        # P2：MQTT 通知。on_incident 在事件落库后被调用，把事件发布到 emqx 等总线。
+        # MQTT 通知。on_incident 在事件落库后被调用，把事件发布到 emqx 等总线。
         # 演示模式默认不发到真实 broker，除非显式开启 CAMWATCH_MQTT_ENABLED=1。
-        # D3：notifier 支持多通道广播（CAMWATCH_NOTIFIER_IMPLS，fan-out）；其余 kind 仅单实现。
+        # notifier 支持多通道广播（CAMWATCH_NOTIFIER_IMPLS，fan-out）；其余 kind 仅单实现。
         # 通知策略层始终在最外层：先裁决一次，再把放行的事件发给各通道。
         notifier_names = parse_notifier_impls(s)
         notifier_members: list[str]
@@ -423,7 +435,7 @@ class _Assembler:
             current = self.effective_impls.get("notifier")
             notifier_members = [str(current)] if current else []
 
-        # A 组：通知策略外挂层（静默/去重/critical 穿透）。策略为空时透传，行为同改造前。
+        # 通知策略外挂层（静默/去重/critical 穿透）。策略为空时透传，不写决策。
         # 全局默认策略：静默窗口留空（不静默），去重窗口取 settings.notify_dedup_s（默认 0=不去重）。
         default_policy = NotificationPolicy(
             enabled=True,
@@ -442,7 +454,7 @@ class _Assembler:
         )
         notifier: Notifier = policy_notifier
 
-        # D2：事件总线。通知策略订阅者优先级最高（裁决只做一次且先于其它副作用），
+        # 事件总线。通知策略订阅者优先级最高（裁决只做一次且先于其它副作用），
         # on_incident 适配为总线派发，Supervisor/Sampler/worker 无需感知总线存在。
         bus_error = ""
         try:
@@ -498,7 +510,7 @@ def build_state(settings: Settings | None = None, *, db: Storage | None = None) 
     )
     notify_policy_engine = assembler.resolve_lazy_components(stub)
 
-    # C3：用全局调度器包装 VLM（默认透传，行为不变）。所有 worker 共享这一个实例，
+    # 用全局调度器包装 VLM（enabled=False 时透传）。所有 worker 共享这一个实例，
     # 由它统一做优先级排队 + 并发限流 + 有界队列，避免多路并发压垮 Ollama。
     vlm_executor = GlobalVlmExecutor(
         vlm,
@@ -514,17 +526,17 @@ def build_state(settings: Settings | None = None, *, db: Storage | None = None) 
         db, notify_policy_engine
     )
     on_incident = event_bus.emit_incident
-    # M4：宠物丢失跨摄像头状态机（可选仓储能力 PetRepository；缺席时自动降级为不可用）。
+    # 宠物丢失跨摄像头状态机（可选仓储能力 PetRepository；缺席时自动降级为不可用）。
     # 订阅 incident 事件并按配置启后台评估线程；AppState.shutdown() 统一 close。
     from ..pets import PetPresenceService
 
     pets = PetPresenceService(s, db, event_bus)
     pets.start()
 
-    # D 组：事件触发录像（门控通过即录片段）+ 保留策略；ffmpeg 缺失时自动降级为不录制。
+    # 事件触发录像（门控通过即录片段）+ 保留策略；ffmpeg 缺失时自动降级为不录制。
     recorder = RecordingManager(s, db)
     recorder.start_background()
-    # E 组：健康告警（接口按需评估，不在此启动后台线程/推送）
+    # 健康告警（接口按需评估，不在此启动后台线程/推送）
     health_monitor = HealthMonitor(s)
 
     supervisor = Supervisor(
@@ -532,14 +544,14 @@ def build_state(settings: Settings | None = None, *, db: Storage | None = None) 
         track_factory=track_factory, pose=pose, face=face,
         on_incident=on_incident, recorder=recorder, face_gate_policy=face_gate_policy,
     )
-    # M6：外部传感器输入与 VLM 融合（可选仓储能力 SensorRepository；按配置启 MQTT 订阅）。
+    # 外部传感器输入与 VLM 融合（可选仓储能力 SensorRepository；按配置启 MQTT 订阅）。
     from ..sensors import SensorFusionService
 
     sensors = SensorFusionService(
         s, db, event_bus, worker_lookup=lambda: supervisor.workers
     )
     sensors.start()
-    # M7：Home Assistant 原生集成：MQTT Discovery 发布（默认关；复用 MQTT 连接配置）+ 事件订阅推送。
+    # Home Assistant 原生集成：MQTT Discovery 发布（默认关；复用 MQTT 连接配置）+ 事件订阅推送。
     from ..ha import HaDiscoveryService
 
     ha = HaDiscoveryService(s, db, event_bus, notifier=notifier)

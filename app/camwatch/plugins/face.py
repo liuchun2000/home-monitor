@@ -6,7 +6,9 @@
 此时管理接口按能力探测返回 501，而不是在路由里逐个 ``hasattr`` 或抛
 ``AttributeError``。
 
-契约定义已迁至 ``camwatch.contracts``；本模块 re-export 保持既有公开导入路径。
+本模块从 ``camwatch.contracts`` 导出这些符号，对外由 ``camwatch.plugins`` 统一发布，
+确保能力探测（``supports_face_library`` / ``FACE_LIBRARY_METHODS``）与协议定义
+使用同一份声明。
 """
 
 from __future__ import annotations

@@ -51,7 +51,7 @@ def main() -> None:
     # --- 页面与健康检查
     r = client.get("/")
     assert r.status_code == 200 and "camwatch" in r.text, "管理页面应可打开"
-    # 阶段1/4：JS 从单页拆到 /static/app.js（ES module 入口），再拆到 /static/modules/*.js。
+    # 前端脚本为 /static/app.js（ES module 入口）与 /static/modules/*.js。
     # 断言语义不变（脚本随页面提供），这里按模块分别验关键函数。
     assert r.status_code == 200 and 'src="/static/app.js' in r.text, "首页应引用 app.js"
     assert 'type="module"' in r.text, "app.js 应以 ES module 方式加载"
@@ -247,7 +247,7 @@ def main() -> None:
     old_face, old_stub = state.face, state.stub
     state.face, state.stub = FakeFace(face_root), False
     try:
-        # 旧格式 image_b64 单张仍可用
+        # image_b64 单张格式仍可用
         r = client.post("/api/faces", json={"name": "测试人", "image_b64": _png(200)})
         assert r.status_code == 200 and r.json()["added"] == 1 and r.json()["total"] == 1
         # 新格式 images_b64 一次录入多张
@@ -258,7 +258,7 @@ def main() -> None:
         body = r.json()
         assert r.status_code == 200 and body["added"] == 1 and body["total"] == 2
         assert len(body["failed"]) == 1 and body["failed"][0]["index"] == 1, "应报告第 2 张失败"
-        # 全部失败：沿用旧的 400 语义
+        # 全部失败：返回 400
         r = client.post("/api/faces", json={"name": "测试人", "image_b64": _png(0)})
         assert r.status_code == 400
 

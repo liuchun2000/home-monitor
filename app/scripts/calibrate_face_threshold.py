@@ -46,7 +46,7 @@ def _face_px(face: Any) -> float:
 
 
 def _embeddings(app: Any, folder: Path, recursive: bool = False) -> list[tuple[str, Path, np.ndarray]]:
-    """兼容旧调用：返回 (name, path, emb)。质量统计请用 _embeddings_quality。"""
+    """返回 (name, path, emb) 三元组；需要质量统计时用 _embeddings_quality。"""
     return [item[:3] for item in _embeddings_quality(app, folder, recursive)]
 
 

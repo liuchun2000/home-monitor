@@ -10,7 +10,7 @@ from ._env import _env_bool, _env_float, _env_int, detect_local_network
 
 
 class MediaSettings(BaseModel):
-    # D 组：事件触发录像（非 7×24）与保留策略。
+    # 事件触发录像（非 7×24）与保留策略。
     # 触发前取主环帧（640px）+ 触发后按 fps 取实时帧；ffmpeg 编码为 h264 mp4。
     clips_enabled: bool = Field(
         default_factory=lambda: _env_bool("CAMWATCH_CLIPS_ENABLED", True)

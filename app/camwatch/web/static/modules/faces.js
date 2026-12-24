@@ -36,7 +36,7 @@ export async function loadFaces() {
 
 /* 家人照片走鉴权接口加载（fetch+blob，令牌不进 URL），与证据图同一机制 */
 export function fillFaceImages() {
-  /* 阶段4：照片进入视口才拉取（仍是鉴权 fetch+blob，令牌不进 URL） */
+  /* 照片进入视口才拉取（鉴权 fetch+blob，令牌不进 URL） */
   lazyLoadImages('img[data-face-src]', img => img.dataset.faceSrc);
 }
 

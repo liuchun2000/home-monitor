@@ -31,8 +31,8 @@ def _patch_skimage_similarity_estimate() -> None:
 
         def _estimate(self, src, dst, *args, **kwargs):
             est = SimilarityTransform.from_estimate(src, dst, *args, **kwargs)
-            # from_estimate 返回 FailedEstimation 时布尔值为 False；成功时把
-            # 参数写回原实例，保持旧 estimate 的副作用语义（self.params 被更新）。
+            # from_estimate 返回 FailedEstimation 时布尔值为 False；成功时把变换
+            # 参数写回 self.params，保持 estimate 的副作用语义供调用方读回矩阵。
             if est:
                 self.params = est.params
             return bool(est)

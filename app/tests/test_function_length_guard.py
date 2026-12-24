@@ -1,7 +1,7 @@
 """架构守卫：camwatch 生产代码中的函数/方法不得超过 120 行（不做白名单）。
 
-D4.3 已把 recognize / decide / _step_rule / analyze / _finish_vlm / CameraWorker.__init__
-/ build_state / create_app 等巨型函数拆分到 120 行以内；本测试防止后续回退。
+recognize / decide / _step_rule / analyze / _finish_vlm / CameraWorker.__init__
+/ build_state / create_app 等函数均保持在 120 行以内；本测试防止后续回退。
 """
 
 from __future__ import annotations
@@ -40,5 +40,5 @@ def test_guard_scans_production_code() -> None:
     spans = _function_spans()
     assert len(spans) > 200, "守卫应扫描全部 camwatch 生产代码"
     names = {name for _span, _path, _line, name in spans}
-    # 确认扫描覆盖到本轮拆分的代表性函数
+    # 确认扫描覆盖到代表性函数
     assert {"recognize", "build_state", "create_app", "analyze"} <= names

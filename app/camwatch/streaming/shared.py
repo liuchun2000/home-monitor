@@ -71,7 +71,7 @@ class SharedFrameSource:
         self._decoded_frames = 0
         self._dropped_frames = 0
         self._prefetch_frames = 0
-        # P1：延迟队列深度观测（瞬时/高水位/容量/溢出），供积压趋势判断
+        # 延迟队列深度观测（瞬时/高水位/容量/溢出），供积压趋势判断
         self._delay_high_water = 0
         self._delay_dropped = 0
         self._decode_times: list[float] = []
@@ -206,7 +206,7 @@ class SharedFrameSource:
                 "decoded_fps": round(fps, 1),
                 "last_frame_age_s": round(now - latest.capture_ts, 2) if latest else 0.0,
                 "buffer_s": round(self.buffer_s, 2),
-                # P1：延迟队列深度（此前只有累计 dropped_frames，看不出瞬时积压）
+                # 延迟队列深度与高水位：反映瞬时积压，与累计 dropped_frames 互补
                 "delay_queue_len": delay_len,
                 "delay_queue_cap": cap,
                 "delay_queue_high_water": self._delay_high_water,

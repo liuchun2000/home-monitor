@@ -44,9 +44,9 @@ PROMPT_OUTPUT_SUFFIX = (
 )
 
 # --------------------------------------------------------------------------- 预置规则
-# 每条规则的完整初始化字段（dict）。id/name/参数沿用历史折中值，vlm_prompt 是
-# 线上现行定制版（保留 fall 的前置姿态复核、stranger 的身份判断等语义），结尾统一
-# 拼 PROMPT_OUTPUT_SUFFIX，避免每处重复写格式指令。
+# 每条规则的完整初始化字段（dict）。vlm_prompt 为按规则定制的版本
+# （fall 的前置姿态复核、stranger 的身份判断等），结尾统一拼 PROMPT_OUTPUT_SUFFIX，
+# 避免每处重复写格式指令。
 # 注意：vlm_schema 不在这里逐条写——用全局 DEFAULT_VLM_SCHEMA（见上方取舍）。
 PRESET_RULES: list[dict[str, Any]] = [
     {
@@ -164,8 +164,8 @@ def preset_prompt(rule_id: str) -> str | None:
 #   明确陌生人区（sim < threshold-band）：人脸是铁证，VLM 无权推翻，prompt 明确告知身份已定；
 #   不确定带（[threshold-band, threshold)）：人脸拿不准，附 top1-2 家人参考照让 VLM 辅助比对；
 #   家人区（sim >= threshold）：不告警、不进 VLM。
-# 旧版 prompt 里的"家庭成员通常神态自然…陌生人常在门口徘徊…"是行为反推身份的误导源，
-# 已在 PRESET_RULES 删除；运行期再兜底清一次，兼容历史库里已存的旧 prompt。
+# 运行期兜底清理库中可能保留的"行为反推身份"误导句（如"神态自然/门口徘徊"），
+# 使已存规则的 prompt 与当前三档人脸分区语义一致。
 
 STRANGER_MISLEADING_SENTENCE = (
     "家庭成员通常神态自然、直接进门或做家务；陌生人常在门口徘徊、张望、按门铃。"
@@ -186,7 +186,7 @@ STRANGER_FACE_UNCERTAIN_DIRECTIVE = (
 
 
 def strip_stranger_misleading(prompt: str) -> str:
-    """删除引导 VLM 用行为反推身份的旧句子（幂等，兼容历史 prompt）。"""
+    """幂等删除引导 VLM 用行为反推身份的误导句，保证库中 prompt 语义一致。"""
     return (prompt or "").replace(STRANGER_MISLEADING_SENTENCE, "")
 
 

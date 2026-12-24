@@ -173,7 +173,7 @@
   .adv-group[open]>summary::before{transform:rotate(90deg)}
   .adv-group>summary .muted{font-weight:400;font-size:11px}
   .adv-group>.formgrid{margin-top:10px}
-  /* ===== 响应式（阶段3-4）：纯布局断点，不涉及任何判定/交互逻辑 ===== */
+  /* ===== 响应式布局断点：只调整布局，不涉及判定/交互逻辑 ===== */
   @media (max-width: 767px){
     /* 侧栏改顶部横排导航，主区占满整宽 */
     #app{grid-template-columns:1fr}
@@ -201,8 +201,8 @@
     .inc-table .inc-evid .thumb{width:100%;max-width:240px;height:auto}
     /* 状态/管道表：窄屏允许内部横向滚动，避免列被压扁 */
     .status-table{min-width:760px}
-    /* 阶段4 真机实测修复：约束网格项/卡片与宽表容器，宽表只在卡片内横向滚动，
-       不再把移动端布局视口撑宽（此前状态/摄像头/规则页会被撑到 492~810px） */
+    /* 约束网格项/卡片与宽表容器：宽表只在卡片内横向滚动，
+       避免移动端布局视口被状态/摄像头/规则页的宽表撑宽 */
     main{min-width:0;width:100%}
     .card{min-width:0;max-width:100%}
     #statusBody,#camBody,#ruleBody,#missList{max-width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch}
@@ -219,7 +219,7 @@
     .dash-grid.cols-1{grid-template-columns:1fr}
   }
 
-/* ===== 阶段4：交互现代化 ===== */
+/* ===== 交互反馈与可访问性 ===== */
 .btn.busy{opacity:.55;cursor:progress;pointer-events:none}
 .btn:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,a:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .modal .box:focus{outline:none}

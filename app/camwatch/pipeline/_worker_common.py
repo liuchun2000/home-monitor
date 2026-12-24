@@ -1,9 +1,12 @@
-"""sampler 及其 mixin 共享的类型化基类与顶层符号。
+"""CameraWorker 与各个 mixin 共享的运行时类型、顶层函数与共同基类。
 
-从 sampler.py 原样搬出：RuleRuntime、顶层函数、_EvidenceSnapshot。
-sampler.py 会 re-export 这些符号，外部 import 路径不变。
-WorkerBase 作为各 mixin 的共同基类，集中声明共享实例属性的类型，
-避免 mixin 里用 getattr(self.settings, ...) 绕过类型检查。
+worker 与各 mixin 操作同一个 self 实例，共享状态（RuleRuntime、帧/窗口结构、
+锁与 logger）集中定义在本模块，由 sampler.py 对外导出；放在独立模块可让所有
+mixin 直接引用这些类型，而不必相互导入形成循环依赖。
+
+WorkerBase 只做共享实例属性的类型注解，不含运行逻辑：各 mixin 继承它后即可
+直接获得 self.settings / self.camera / self.db 的静态类型，无需用
+getattr(self.settings, ...) 绕过类型检查。
 """
 
 from __future__ import annotations
@@ -24,15 +27,14 @@ from ..vision.vlm import VlmAnalyzer, VlmVerdict
 from .ring import FrameItem, FrameRing
 from .worker_parts._gate_policy import FaceDecision
 
-# 关键：mixin 与原 sampler 共享同一 logger 实例。原方法都在 sampler.py 里，
-# 日志走 camwatch.pipeline.sampler；拆到 mixin 后若用 __name__ 会变成
-# camwatch.pipeline.worker_parts.*，破坏按 logger 挂 handler 的调用方。
+# 关键：sampler 与各 mixin 共享同一 logger 实例，日志统一走
+# camwatch.pipeline.sampler，供按名称挂 handler 的调用方收集。
 logger = logging.getLogger("camwatch.pipeline.sampler")
 
 
 @dataclass
 class _EvidenceSnapshot:
-    """P5：证据保存移出主循环时冻结的规则/窗口快照。
+    """证据保存移出主循环时冻结的规则/窗口快照。
 
     rt.window 会在下一轮触发时被覆盖，后台任务不能直接持有 RuleRuntime。
     """
@@ -142,9 +144,9 @@ class RuleRuntime:
         # schedule 无变化门控：上一轮送检帧的缩略灰度 + 上次真正送检时刻
         self.last_schedule_thumb: Any = None
         self.last_schedule_check_ts = 0.0
-        # M5：当前生效区域 id（绑定/区域变更时重置 last_verdict，避免沿用旧区域状态）
+        # 当前生效区域 id（绑定/区域变更时重置 last_verdict，避免沿用旧区域状态）
         self.zone_id_applied: str = ""
-        # M6：传感器融合上下文（按绑定区域匹配的最近传感器状态；None=无传感器）
+        # 传感器融合上下文（按绑定区域匹配的最近传感器状态；None=无传感器）
         self.sensor_active: bool | None = None
         self.sensor_id: str = ""
         self.sensor_kind: str = ""
@@ -159,17 +161,17 @@ class RuleRuntime:
         # P1 初筛状态
         self.pose_since = 0.0         # 连续"疑似倒地"的起始时刻（monotonic）
         self.pose_hits = 0            # 连续倒地帧数
-        # P3：人脸"确认陌生人"的跨帧投票时间戳（monotonic），避免单帧远景误判
+        # 人脸"确认陌生人"的跨帧投票时间戳（monotonic），避免单帧远景误判
         self.face_votes: list[float] = []
         self.face_decision: FaceDecision | str = ""  # 最近一次人脸判定
         self.gate_notes: dict[str, Any] = {}   # 本次触发时姿态/人脸的判断依据，写进事件证据
         # C2 候选先行：门控通过后先发一条 candidate 事件，VLM 返回后按复核结果更新它。
         self.candidate_incident_id: str = ""  # 已发候选事件的 id（空=本轮未发）
         self.candidate_is_cached: bool = False  # 当前候选只落本地、不告警（candidate_notify=False）
-        # 块①：重试对同一帧窗口重提交，不重走门控/不重发候选。
+        # 重试对同一帧窗口重提交，不重走门控/不重发候选。
         self.retry_frames: list[Any] = []      # 首次送 VLM 的帧，重试复用
         self.retry_pending: bool = False       # 冷却到期后是否要重试同一帧窗口
-        # D1：本轮触发对应的事件录像句柄。OBJECT 规则门控通过即开始录；
+        # 当前触发对应的事件录像句柄。OBJECT 规则门控通过即开始录；
         # schedule 规则不预录，VLM 命中/状态翻转真正要发事件时才补录。
         self.recording: Any = None
         self.recording_bound: bool = False   # 句柄是否已绑定到事件（粗判不绑定时保持 False）
@@ -188,7 +190,7 @@ class RuleRuntime:
 class WorkerBase:
     """CameraWorker 各 mixin 共享状态的类型声明（仅类注解，不含运行逻辑）。
 
-    拆分后的 mixin 通过继承本类获得 self.settings/self.camera/self.db 等的
+    各 mixin 通过继承本类获得 self.settings/self.camera/self.db 等的
     完整类型信息，无需再用 getattr(self.settings, "...", default) 猜测字段。
     """
 

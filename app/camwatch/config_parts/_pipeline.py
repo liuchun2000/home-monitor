@@ -12,7 +12,7 @@ class PipelineSettings(BaseModel):
     # 本开关只决定"启动时是否使用库里的冷却记录"，不影响写入。
     #   0（默认）：worker 重建（配置热更新）时按 rule_id 内存迁移冷却；进程重启不使用库记录。
     #   1：进程重启后从库恢复未到期冷却，避免刷屏重复告警。
-    # 故先以 0 记录、后改 1 重启，之前的冷却也能被恢复使用。
+    # 库记录始终完整，启用 1 后可恢复未到期冷却。
     cooldown_persist: bool = Field(
         default_factory=lambda: _env_bool("CAMWATCH_COOLDOWN_PERSIST", False)
     )
@@ -34,7 +34,7 @@ class PipelineSettings(BaseModel):
     frame_width: int = Field(default_factory=lambda: _env_int("CAMWATCH_FRAME_WIDTH", 640))
     jpeg_quality: int = Field(default_factory=lambda: _env_int("CAMWATCH_JPEG_QUALITY", 80))
     ring_max_frames: int = Field(default_factory=lambda: _env_int("CAMWATCH_RING_MAX_FRAMES", 300))
-    # P5：全部规则都在 VLM 时，主循环仍按此间隔低频把最新帧放进 ring（不跑 YOLO、
+    # 全部规则都在 VLM 时，主循环仍按此间隔低频把最新帧放进 ring（不跑 YOLO、
     # 不计入 samples_total），保证 VLM 结束后时序窗口连续、不会留下时间空洞。
     vlm_keepalive_interval_s: float = Field(
         default_factory=lambda: _env_float("CAMWATCH_VLM_KEEPALIVE_INTERVAL", 1.0)
@@ -42,7 +42,7 @@ class PipelineSettings(BaseModel):
 
     # P1-3 预触发小图缓存：巡检期(默认 5s/帧)太稀，触发瞬间触发前缓冲往往只有一帧。
     # 后台以 prefetch_fps 持续抓小图进独立环形缓冲，触发时用它拼出"触发前"的连续画面。
-    # 只对用了 pre_buffer 的 object 规则有意义；关掉后行为完全退回 P1-2。
+    # 只对用了 pre_buffer 的 object 规则有意义；关掉后触发前帧只从主 ring 取。
     prefetch_enabled: bool = Field(
         default_factory=lambda: _env_bool("CAMWATCH_PREFETCH_ENABLED", True)
     )
@@ -71,7 +71,7 @@ class PipelineSettings(BaseModel):
     # 这里控制"什么时候判定连接已坏并重建"，0 = 关闭对应检测。
     # 注意：连接寿命（主动周期重建）已下沉到每路摄像头的 Camera.stream_max_age_s，
     # 管理页可逐路修改；本项仅作为"摄像头对象缺该字段时的兜底默认值"（兼容老数据/假对象），
-    # 正常路径下不再起决定作用。要调整某路的周期重建（开启或关闭），请改该摄像头字段而非这里。
+    # 正常路径下以摄像头自身字段为准；要调整某路的周期重建请改该摄像头字段。
     stream_max_age_s: float = Field(
         default_factory=lambda: _env_float("CAMWATCH_STREAM_MAX_AGE_S", 0)
     )
@@ -96,11 +96,11 @@ class PipelineSettings(BaseModel):
     roi_min_gain_ratio: float = Field(
         default_factory=lambda: _env_float("CAMWATCH_ROI_MIN_GAIN", 0.5)
     )
-    # ROI 放大目标边长/最大倍数（原来 face 里硬编码 min_side=256、max_scale=4.0）
+    # ROI 放大目标边长/最大倍数
     roi_min_side: int = Field(default_factory=lambda: _env_int("CAMWATCH_ROI_MIN_SIDE", 256))
     roi_max_scale: float = Field(default_factory=lambda: _env_float("CAMWATCH_ROI_MAX_SCALE", 4.0))
     # 增强放大：远景小脸在 ROI 内二次放大，让脸的像素更容易过 min_face_px。
-    # 默认开启；关掉即回退到原来的单次 ROI 放大行为。
+    # 默认开启；关闭后只做一次 ROI 放大。
     roi_face_boost: bool = Field(
         default_factory=lambda: _env_bool("CAMWATCH_ROI_FACE_BOOST", True)
     )

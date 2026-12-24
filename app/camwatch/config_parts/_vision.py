@@ -33,7 +33,7 @@ class VisionSettings(BaseModel):
     # 姿态误报防护：assess_pose 在肩/髋关键点不可见时会丢掉 0.50 的躯干夹角权重，
     # 分数退化成"只看 person 框"，站得靠下 + 框偏宽就可能 >= 阈值而白调一次 VLM。
     # 要求躯干角度可算 + 至少 N 个有效关键点，才把该帧计入"疑似倒地"候选。
-    # 0/关闭可退回旧行为（用 CAMWATCH_POSE_REQUIRE_ANGLE=0 + CAMWATCH_POSE_MIN_KEYPOINTS=0）。
+    # 0/关闭时放松姿态条件（配合 CAMWATCH_POSE_MIN_KEYPOINTS=0）。
     pose_require_angle: bool = Field(
         default_factory=lambda: _env_bool("CAMWATCH_POSE_REQUIRE_ANGLE", True)
     )
@@ -52,18 +52,18 @@ class VisionSettings(BaseModel):
     # 相似度地板：低于此值的脸视为"非人脸纹理误检"，不参与陌生人判定。
     # insightface 对杂物也会硬挤出 embedding，与家人库相似度极低（现场 0.01~0.04），
     # 门控只看"低于阈值即陌生人"时这类误检会被当成铁证。真实人脸即使不同人也很少 <0.10。
-    # 0=关闭地板（旧行为）。
+    # 0=关闭地板。
     face_min_similarity: float = Field(
         default_factory=lambda: _env_float("CAMWATCH_FACE_MIN_SIMILARITY", 0.10)
     )
     face_model: str = Field(default_factory=lambda: os.getenv("CAMWATCH_FACE_MODEL", "buffalo_l"))
     face_det_size: int = Field(default_factory=lambda: _env_int("CAMWATCH_FACE_DET_SIZE", 640))
     face_min_px: int = Field(default_factory=lambda: _env_int("CAMWATCH_FACE_MIN_PX", 48))
-    # 检测置信度低于该值的人脸判为“不够清晰”，不参与比对（原来硬编码 0.5）
+    # 检测置信度低于该值的人脸判为“不够清晰”，不参与比对
     face_det_threshold: float = Field(
         default_factory=lambda: _env_float("CAMWATCH_FACE_DET_THRESHOLD", 0.5)
     )
-    # P3：人脸不确定带与跨帧投票。现场实测本人远景 sim=0.13~0.30、阈值 0.45，
+    # 人脸不确定带与跨帧投票。现场实测本人远景 sim=0.13~0.30、阈值 0.45，
     # 单帧一次判定直接把本人当陌生人。低于阈值但差距在 UNKNOWN_BAND 内视为
     # "不确定"，需要连续 VOTE_FRAMES 帧都明确低于 (阈值 - 不确定带) 才确认陌生人。
     # 默认 0.24（2026-12-16 现场标定）：确认线 0.21，把 sim=0.24 纳入 [0.21,0.45)
@@ -77,30 +77,29 @@ class VisionSettings(BaseModel):
     )
     face_vote_frames: int = Field(
         default_factory=lambda: _env_int("CAMWATCH_FACE_VOTE_FRAMES", 2)
-    )  # 1=关闭投票（旧行为）
+    )  # 1=关闭投票，按单帧结果判定
     face_vote_window_s: float = Field(
         default_factory=lambda: _env_float("CAMWATCH_FACE_VOTE_WINDOW_S", 8.0)
     )
     # 是否允许人脸门控脱离通用 YOLO person 框独立运行（P3）：人远/背对/倒地导致
     # YOLO 漏检 person 时，仍可在全图直接检出人脸。代价是画面无人时也会每
     # idle_interval_s 跑一次全图 insightface 检测。设 0 可省掉这部分 CPU，
-    # 但会恢复"YOLO 漏检 person → 陌生人规则完全失效"的旧风险。
+    # 但会引入"YOLO 漏检 person → 陌生人规则失效"的风险。
     face_independent: bool = Field(
         default_factory=lambda: _env_bool("CAMWATCH_FACE_INDEPENDENT", True)
     )
     # 画面无人（YOLO 未检出 person 且人脸检测 0 张脸）时是否打印提示日志。
     # 默认 0=静默：这类日志每巡检点一条，会把 camwatch.log 刷满且与事实不符
-    # （旧文案还写成"识别到人"）。设 1 可临时打开用于排查人脸检测为何不出脸。
+    # （文案仍写"识别到人"）。设 1 可临时打开用于排查人脸检测为何不出脸。
     face_no_face_log: bool = Field(
         default_factory=lambda: _env_bool("CAMWATCH_FACE_NO_FACE_LOG", False)
     )
 
-    # 阶段1：锚点式跨帧身份跟踪（方案 PERSON_RECOGNITION_PLAN）。
-    # 默认 0=完全关闭，行为与逐帧判定一致（一键回退）；开启后由 identity.IdentityTracker
+    # 锚点式跨帧身份跟踪（方案 PERSON_RECOGNITION_PLAN）。
+    # 默认 0=关闭跟踪，按逐帧判定；开启后由 identity.IdentityTracker
     # 按 (camera_id, track_id) 建锚/继承，低质量帧不再各自误判。需要 detector 走 track()
     # 拿到 track_id；高频跟踪建议复用 prefetch 节拍（见方案 §2.4）。
     # 单路可在 Camera.track_enabled 覆盖：None=沿用本全局值，True/False=强制开/关。
-    # 未配置单路覆盖时沿用本默认值，因此系统默认不开。
     track_enabled: bool = Field(
         default_factory=lambda: _env_bool("CAMWATCH_TRACK_ENABLED", False)
     )

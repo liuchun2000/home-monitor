@@ -1,4 +1,4 @@
-"""VLM 失败降级为姿态判定 + 恢复探测 的回归自测。
+"""VLM 失败降级为姿态判定 + 恢复探测 的自测。
 
 运行：
     cd app && .venv/bin/python tests/test_vlm_fallback.py
@@ -10,7 +10,7 @@
   F4 探测失败 → 保持降级、不重复发告警
   F5 全局节流：多规则共享探测节拍，一个间隔内只放行一次 VLM 调用
   F6 candidate_first 三场景去重：无候选补发 / pending 不重复 / coarse_only 补发
-  F7 开关关闭或非 use_pose 规则不降级（保持旧硬失败行为）
+  F7 开关关闭或非 use_pose 规则不降级（直接硬失败）
 """
 
 from __future__ import annotations

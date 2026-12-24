@@ -1,4 +1,4 @@
-"""C3：全局 VLM 执行器——有界队列 + 优先级 + 并发上限 + 溢出丢弃。
+"""全局 VLM 执行器——有界队列 + 优先级 + 并发上限 + 溢出丢弃。
 
 背景：Ollama 默认 OLLAMA_NUM_PARALLEL=1（非 MLX 后端串行处理），每个并行 slot
 独占 KV cache；多路 worker 各自 2 线程并发打过去只会排队 → 撞 180s timeout →
@@ -6,8 +6,8 @@
 
 设计：所有 worker 共享同一个 GlobalVlmExecutor 实例（在 deps.build_state 里装配）。
 它包装真实的 VlmAnalyzer，对外仍暴露同步阻塞的 ``analyze()``：
-  - worker 原本就把 analyze 提交到自己的 executor 线程里异步执行，这里再包一层
-    信号量/优先队列即可实现全局限流，worker 结构完全不变；
+  - worker 自身已在独立线程中异步调用 analyze，本层只需包装信号量/优先队列即可
+    实现全局限流，worker 无需感知调度器；
   - 优先级：摔倒/漏水 > 陌生人 > 宠物/窗户，由规则的 severity 映射；
   - 有界队列：等待位满时，高优先级任务可挤掉最低优先级任务；无处可放则快速
     返回一个 retryable 的 queue_full 失败（让上层按瞬态错误有限重试）；
@@ -15,15 +15,14 @@
     提交到固定大小线程池。默认 1，对齐 Ollama 默认；设 2 需配套
     OLLAMA_NUM_PARALLEL=2 且显存足够。
 
-P1 增强（本次）：
+可观测性增强：
   - ``wait_timeout_s``：fut.result() 加排队等待上限，避免"8 个等待位 × 100s = 800s"
     的不可见长时间挂起；超时返回 retryable 的 queue_timeout，交给上层有限重试；
   - 队列深度时序：每次队列变化都记 ``(时刻, 深度)``，stats() 计算增长率、
     连续上升次数与积压告警，解决"只有瞬时数、看不出越来越多"；
-  - 拆分排队等待 / 推理耗时：VlmVerdict.queue_wait_s / inference_s / elapsed_s。
+  - 排队等待 / 推理耗时分解：VlmVerdict.queue_wait_s / inference_s / elapsed_s。
 
-enabled=False 时 analyze 直接透传 inner，行为与 C3 之前完全一致（兼容
-现有测试与单路部署）。
+enabled=False 时 analyze 直接透传 inner，不做排队与限流（单路部署可关闭）。
 """
 
 from __future__ import annotations
@@ -71,7 +70,7 @@ class GlobalVlmExecutor:
         self.enabled = bool(enabled)
         self.max_concurrency = max(1, int(max_concurrency))
         self.queue_max = max(0, int(queue_max))
-        # 0 = 不限制（旧行为）；>0 时 fut.result 的排队等待上限（秒）
+        # 0 = 不限制；>0 时 fut.result 的排队等待上限（秒）
         self.wait_timeout_s = max(0.0, float(wait_timeout_s))
         # 连续 N 次队列深度上升即判"积压且越来越多"
         self.backlog_streak = max(2, int(backlog_streak))
@@ -127,7 +126,7 @@ class GlobalVlmExecutor:
             return 0
         try:
             return max(1, int(fn(prompt, references)))
-        except (TypeError, ValueError):  # 兼容只接受 keyword 的旧实现
+        except (TypeError, ValueError):  # 兼容只接受关键字参数的 frame_limit 实现
             try:
                 return max(1, int(fn(prompt=prompt, references=references)))
             except Exception:  # noqa: BLE001
@@ -185,7 +184,7 @@ class GlobalVlmExecutor:
             self._submitted += 1
             self._cv.notify()
             self._record_depth_locked()
-        # P1：排队等待必须有上限。否则 queue_max 个等待位 × 单次 VLM 100s
+        # 排队等待必须有上限。否则 queue_max 个等待位 × 单次 VLM 100s
         # 可能让 worker 在 fut.result() 上挂 800s，且不产生任何可观测信号。
         try:
             return fut.result(timeout=self.wait_timeout_s or None)
@@ -337,8 +336,8 @@ class GlobalVlmExecutor:
                 self._cv.notify()
         if not fut.set_running_or_notify_cancel() or fut.cancelled():
             return
-        # P4：把端到端耗时拆成"排队等待"与"模型推理"，两者都写进结果与证据，
-        # 避免过去 vlm_elapsed_s 把服务端排队误记成推理耗时。
+        # 把端到端耗时拆成"排队等待"与"模型推理"，两者都写进结果与证据，
+        # 避免把服务端排队误记成推理耗时。
         result.queue_wait_s = round(max(0.0, started - enqueued), 3)
         result.inference_s = round(max(0.0, result.elapsed_s), 3)
         result.elapsed_s = round(max(0.0, time.monotonic() - enqueued), 3)

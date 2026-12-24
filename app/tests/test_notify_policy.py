@@ -142,7 +142,7 @@ def test_critical_blocked_when_window_disallows() -> None:
 
 
 def test_suppressed_today_resets_on_new_day() -> None:
-    """今日抑制按本地日期清零；旧版是进程累计值，跨天会把累计当今日。"""
+    """今日抑制计数按本地日期清零，跨天重新计数。"""
     inner = RecordingNotifier()
     pol = NotificationPolicy(quiet_windows=[QuietWindow(start="00:00", end="23:59")])
     clock = {"day": fixed_now(2026, 12, 21, 10, 0)}
@@ -165,7 +165,7 @@ def test_suppressed_today_resets_on_new_day() -> None:
 def test_overlapping_windows_critical_passthrough() -> None:
     """重叠静默窗口：任一窗口 allow_critical=True 即应放行 critical。"""
     inner = RecordingNotifier()
-    # 不允许穿透的窗口排在前面，专门触发旧版"第一个命中就 return"的短路
+    # 不允许穿透的窗口排在前面，验证多窗口不会因为首个窗口命中而提前返回
     pol = NotificationPolicy(quiet_windows=[
         QuietWindow(start="00:00", end="07:00", allow_critical=False),
         QuietWindow(start="22:00", end="02:00", allow_critical=True),

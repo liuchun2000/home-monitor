@@ -13,26 +13,24 @@ from .._worker_common import (
     _strip_local_paths,
     logger,
 )
-
-# `_classify_per_face` 仅在此 re-export，保持既有测试/调用方的 import 路径不变
 from ._gate_policy import (
     FaceDecision,  # noqa: F401
     FaceGateContext,
     ThreeBandPolicy,
-    _classify_per_face,  # noqa: F401 - 兼容既有测试 import 路径
-    _face_detail_lines,  # noqa: F401 - 兼容既有测试 import 路径
+    _classify_per_face,  # noqa: F401 - 本模块导出供内部与测试使用
+    _face_detail_lines,  # noqa: F401 - 本模块导出供内部与测试使用
     decision_from_rt,
 )
 
 
 class GateMixin(WorkerBase):
-    """按职责从 CameraWorker 拆出的 mixin；共享 self 状态，无独立实例状态。"""
+    """CameraWorker 的门控 mixin；共享 self 状态，无独立实例状态。"""
 
     def _pose_assessments(self, frame: Any, hits: list[Any]) -> list[Any] | None:
-        """D5：逐框评估所有 person，不再只看面积最大的那个。
+        """逐框评估画面中所有 person。
 
         兼容只实现 estimate 的组件（Stub / 自定义实现）：单值包装成列表。
-        返回 None 表示组件异常，调用方退回 P0 行为。
+        返回 None 表示组件异常，调用方退回纯 YOLO 命中路径。
         """
         boxes = [d.bbox for d in hits]
         try:
@@ -52,7 +50,7 @@ class GateMixin(WorkerBase):
         ``assess_pose`` 在肩/髋中点算不出躯干夹角时会丢掉 0.50 的夹角权重并
         按剩余权重归一化，此时仅靠 aspect(0.30) + hip_rel(0.20) 也能凑到阈值
         以上；而 hip_rel 在髋部不可见时以 person 框下缘 ``y2/height`` 兜底，
-        站得靠画面下缘 + 框偏宽的人恰好得分很高（2026-12-16 现场复现）。
+        站得靠画面下缘 + 框偏宽的人恰好得分很高。
         这里要求"躯干角度可算"且"有效关键点数达标"，才允许该帧参与累计。
         """
         if self.settings.pose_require_angle and getattr(a, "angle_deg", None) is None:
@@ -67,9 +65,10 @@ class GateMixin(WorkerBase):
     def _pose_gate(
         self, rt: RuleRuntime, ts: float, frame: Any, hits: list[Any]
     ) -> tuple[bool, str]:
-        """姿态确认：任一 person 单帧倒地 + 持续 pose_confirm_s 才放行。
+        """姿态确认：倒地评分达到阈值且通过可靠性校验，持续 pose_confirm_s 才放行。
 
-        返回 (是否放行, 说明)。未配置姿态模型或组件异常时直接放行，行为退回 P0。
+        帧内任一 person 满足条件即可；放行后清零持续计时，下一次巡检重新累计。
+        返回 (是否放行, 说明)。未配置姿态模型或组件异常时直接放行（仅用 YOLO 命中）。
         """
         rule = rt.rule
         if self.pose is None:
@@ -120,7 +119,7 @@ class GateMixin(WorkerBase):
             "pose_require_angle": bool(self.settings.pose_require_angle),
             "pose_min_keypoints": int(self.settings.pose_min_keypoints),
         }
-        # 门控放行是"为什么会调 VLM"的唯一线索，必须落日志文件（此前只在 /api/status 内存里）
+        # 门控放行是"为什么会调 VLM"的唯一线索，必须落日志文件供事后审计
         logger.info(
             "姿态门控放行 camera=%s rule=%s: score=%.2f，躯干=%s°，宽高比=%.2f，髋高=%.2f，"
             "有效关键点=%d，持续=%.1fs/%d帧（%d人/%d疑似，剔除证据不足%d）→ 加密采样并送 VLM 复核",
@@ -129,7 +128,7 @@ class GateMixin(WorkerBase):
             best.aspect, best.hip_rel, best.keypoints_ok, held, rt.pose_hits,
             len(assessments), len(candidates), len(raw_candidates) - len(candidates),
         )
-        # D2：放行后清零，下一次巡检必须重新累计"持续倒地"，不能一劳永逸
+        # 放行后清零，下一次巡检必须重新累计"持续倒地"，不能一劳永逸
         rt.pose_since = 0.0
         rt.pose_hits = 0
         return True, ""
@@ -154,10 +153,10 @@ class GateMixin(WorkerBase):
     ) -> Any:
         """调用人脸识别器，并索取 top-2 最接近的家人参考照片（不确定带用）。
 
-        契约（CONTRACT_VERSION 1.1 起）：``FaceRecognizer.recognize`` 的完整签名即
-        第一段 attempts（boxes/threshold/reference_top_k/min_face_px）。下面保留的逐级
-        降级只为兼容 1.0 时期的旧测试桩与旧插件，2.0 契约将移除；只有 TypeError 才降级，
-        避免把模型内部异常吞掉。新插件请直接按 ``camwatch.plugins.FaceRecognizer`` 实现。
+        契约（CONTRACT_VERSION >= 1.1）：``FaceRecognizer.recognize`` 的完整签名即
+        第一段 attempts（boxes/threshold/reference_top_k/min_face_px）。逐级降级用于
+        兼容只接受部分关键字参数的实现；仅对 TypeError 降级，避免把模型内部异常吞掉。
+        第三方实现请按 ``camwatch.plugins.FaceRecognizer`` 声明完整签名。
         """
         attempts: tuple[dict[str, Any], ...] = (
             {"boxes": boxes, "threshold": threshold, "reference_top_k": 2,
@@ -202,12 +201,12 @@ class GateMixin(WorkerBase):
     def _identity_gate(
         self, rt: RuleRuntime, ts: float, fa: Any, hits: list[Any]
     ) -> IdentityDecision | None:
-        """阶段1：把逐帧人脸结果喂给轨迹身份跟踪器，返回已确定的身份决策。
+        """把逐帧人脸结果喂给轨迹身份跟踪器，返回已确定的身份决策。
 
-        - 关闭开关(track_enabled=0) → None，调用方完全走旧逻辑；
+        - 关闭开关(track_enabled=0) → None，调用方按逐帧人脸结果判定；
         - 对每个带 track_id 的 person，用 bbox 归属一张脸，调 identity.observe；
         - 多张脸时"陌生人优先、家人次之"，任一人已建锚/继承即可给出决策；
-        - 仍在候选期（未达 top_k）或无有效 track_id → None，落回原逐帧门控。
+        - 仍在候选期（未达 top_k）或无有效 track_id → None，由逐帧门控继续判定。
 
         注意：本方法只做"身份判定"，不改 fa 本身；门控依据(gate_notes)由调用方补写。
         """
@@ -285,10 +284,10 @@ class GateMixin(WorkerBase):
     ) -> tuple[bool, str]:
         """人脸门控编排：取证据 → 调策略 → 回写 rt / 日志。
 
-        D4：阈值来源统一为规则级 rule.face_threshold，直接传给识别器，
+        阈值来源统一为规则级 rule.face_threshold，直接传给识别器，
         避免"识别器用全局阈值判 known、门控用规则阈值判放行"的语义耦合。
-        D5：per_face 逐脸判断，家人 + 陌生人同框不再被"最像家人的那张脸"掩盖。
-        D3：组件不可用时 deps 会把 self.face 置 None，这里退回 P0 纯 VLM 判断。
+        per_face 逐脸判断，家人 + 陌生人同框不再被"最像家人的那张脸"掩盖。
+        组件不可用时 self.face 为 None，这里退回纯 VLM 判断。
         判定规则本身收敛到 `FaceGatePolicy`（默认 `ThreeBandPolicy`），可单测、可替换。
         """
         rule = rt.rule
@@ -296,7 +295,7 @@ class GateMixin(WorkerBase):
         if self.face is None:
             return True, ""
         arbitration = self._face_vlm_arbitration(rt)
-        # P3：三档分区——明确陌生人区 < ceiling；不确定带 [ceiling, thr)；家人区 >= thr。
+        # 三档分区——明确陌生人区 < ceiling；不确定带 [ceiling, thr)；家人区 >= thr。
         # 现场本人远景 sim=0.30 / 阈值 0.45 / band 0.20 正落在不确定带。
         band = max(0.0, float(self.settings.face_unknown_band))
         ceiling = rule.face_threshold - band
@@ -337,7 +336,7 @@ class GateMixin(WorkerBase):
         """本帧有效陌生人脸是否达不到建锚门槛（脸太小，轨迹这条路走不通）。
 
         从 gate_notes['face'] 取有效帧的脸短边像素，与建锚门槛 track_anchor_min_px 比较。
-        取不到质量信号（测试桩/旧识别器）时返回 False → 保持原多票语义，不退化。
+        取不到质量信号（测试桩/未提供质量信号的识别器）时返回 False → 保持多票语义。
         """
         note = rt.gate_notes.get("face") or {}
         pick = note.get("stranger") or {}
@@ -360,7 +359,7 @@ class GateMixin(WorkerBase):
     def _face_vote_step(
         self, rt: RuleRuntime, ts: float, passed: bool, *, vlm_arbitration: bool = True
     ) -> tuple[bool, str]:
-        """P3：跨帧投票——窗口内累计 N 帧明确判陌生人，才放行最终裁决。
+        """跨帧投票——窗口内累计 N 帧明确判陌生人，才放行最终裁决。
 
         - stranger 票：追加时间戳；
         - known：清空票（明确识别出家人，本轮确认作废）；
@@ -371,7 +370,7 @@ class GateMixin(WorkerBase):
           VLM 带参考照仲裁；False（face_authoritative）时直接拦截，不告警也不调 VLM。
 
         每帧先统一淘汰窗口外旧票，保证 face_votes 始终是"窗口内有效票"。
-        返回 (是否放行, 说明)。face_vote_frames=1 时等价于旧的单帧行为。
+        返回 (是否放行, 说明)。face_vote_frames=1 时按单帧结果判定。
 
         退化（无法建锚时以有效帧为准）：轨迹开着但本帧脸达不到建锚门槛时，
         轨迹这条路走不通（建不了锚、后续无脸帧也无锚可继承），此时一张"明确判
@@ -416,8 +415,7 @@ class GateMixin(WorkerBase):
         if not passed or decision != FaceDecision.STRANGER:
             return False, ""
         if votes < need:
-            # 投票未达标不做最终裁决：此前只更新内存状态、日志无任何痕迹，
-            # 导致"门控判了陌生人却看不到后续"的误诊。留一条 debug 便于追溯。
+            # 投票未达标不做最终裁决，留一条 debug 日志便于追溯门控过程。
             logger.debug(
                 "摄像头 %s 规则 %s：人脸门控单帧判为陌生人，但跨帧投票 %d/%d 未达标，"
                 "本帧不提交最终裁决（窗口 %.1f%s）",

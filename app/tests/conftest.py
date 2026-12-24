@@ -1,11 +1,11 @@
-"""阶段0 测试基础设施。
+"""pytest 测试基础设施与共享 fixture。
 
-目标：让现有 30 个「函数 + main 入口」脚本无需修改即可被 pytest 收集，
-同时为阶段1/2 的新测试提供统一 fixture（临时 db、settings、stub 组件、
-契约快照）。所有 fixture 都走临时目录/内存 stub，不碰真实摄像头与线上库。
+让「函数 + main 入口」风格的测试脚本与 pytest 用例共用同一套临时目录、
+Settings、stub 组件与契约快照 fixture。所有 fixture 都走临时目录/内存 stub，
+不碰真实摄像头与线上库，保证任意顺序收集都稳定。
 
-注意：不要在这里设置 CAMWATCH_STUB 等全局环境变量——历史经验表明它会
-污染 test_regressions 的断言（见 2026-12-21 工作日志）。
+注意：不要在这里设置 CAMWATCH_STUB 等全局环境变量——它会污染
+test_regressions 等用例的断言（见 2026-12-21 工作日志）。
 """
 from __future__ import annotations
 
@@ -57,7 +57,7 @@ def pytest_collection_modifyitems(items: list[Any]) -> None:
 # 现有脚本有的在模块 import 期、有的在函数内写 os.environ["CAMWATCH_STUB"]="1"。
 # pytest 同进程收集会让这个全局状态 leaking 到别的测试（典型症状：test_d11_token_auth
 # 期望 stub=False 却读到 True；单独逐脚本跑则通过）。逐脚本运行时每个进程独立不受影响。
-# autouse fixture 在每个测试前后快照/恢复这些变量，保证测试间隔离，且不改动任何旧脚本。
+# autouse fixture 在每个测试前后快照/恢复这些变量，保证测试间隔离。
 # 测试默认关闭登录鉴权（CAMWATCH_AUTH_ENABLED=0），既有业务用例不受 401 影响；
 # 鉴权专项用例（tests/test_auth.py）在 Settings(...) 中显式传 auth_enabled=True 覆盖。
 _AUTH_ENV_KEY = "CAMWATCH_AUTH_ENABLED"

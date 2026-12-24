@@ -10,8 +10,8 @@ from ._env import _env_bool, _env_float, _env_int
 
 
 class ServiceSettings(BaseModel):
-    # G 组：实时预览模式。auto=优先 HLS（网关开启 hls: yes）失败回退快照轮询；
-    # hls=只用 HLS；snapshot=保持旧行为（/snapshot JPEG 轮询）。
+    # 实时预览模式。auto=优先 HLS（网关开启 hls: yes）失败回退快照轮询；
+    # hls=只用 HLS；snapshot=只用 /snapshot JPEG 轮询。
     preview_mode: str = Field(
         default_factory=lambda: (os.getenv("CAMWATCH_PREVIEW_MODE", "auto") or "auto").strip().lower()
     )
@@ -20,7 +20,7 @@ class ServiceSettings(BaseModel):
         default_factory=lambda: os.getenv("CAMWATCH_HLS_BASE_URL", "").strip().rstrip("/")
     )
 
-    # E 组：系统健康告警接口阈值（持续 N 秒才报，避免启动/热更新抖动误报）。
+    # 系统健康告警接口阈值（持续 N 秒才报，避免启动/热更新抖动误报）。
     health_sustain_s: float = Field(
         default_factory=lambda: _env_float("CAMWATCH_HEALTH_SUSTAIN_S", 60)
     )
@@ -32,7 +32,7 @@ class ServiceSettings(BaseModel):
     )
 
     # 服务
-    # D11：默认只监听本机，避免家人库/证据图/RTSP 地址直接暴露到局域网；
+    # 默认只监听本机，避免家人库/证据图/RTSP 地址直接暴露到局域网；
     # 需要局域网访问时显式设置 CAMWATCH_HOST 并配置 CAMWATCH_API_TOKEN。
     host: str = Field(default_factory=lambda: os.getenv("CAMWATCH_HOST", "127.0.0.1"))
     # 登录鉴权总开关（方案 A）：默认开启。浏览器走 Session Cookie（+CSRF），

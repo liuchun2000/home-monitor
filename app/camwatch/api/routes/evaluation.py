@@ -145,6 +145,8 @@ def evaluation_export(
     from_ts = _time_bound(from_)
     to_ts = _time_bound(to, end_of_day=True)
     _check_time_range(from_ts, to_ts)
+    # 单次最多导出 5000 条事件，避免大区间一次性物化；漏报报告不受此上限。
+    # X-Export-Total 报全量条数，X-Export-Truncated 标记事件是否因上限被截断。
     limit = 5000
     incidents, total = st.db.search_incidents(
         from_ts=from_ts or None,
@@ -161,6 +163,7 @@ def evaluation_export(
         "X-Export-Truncated": "1" if total > len(incidents) else "0",
     }
     if fmt == "jsonl":
+        # 事件与漏报报告合并在同一份流里，用 record_type 区分两类记录。
         lines: list[str] = []
         for inc in incidents:
             payload = {"record_type": "incident", **inc.model_dump(mode="json")}
@@ -174,6 +177,7 @@ def evaluation_export(
             headers=headers,
         )
     buf = io.StringIO()
+    # UTF-8 BOM 让 Excel 直接打开 CSV 时按 UTF-8 解码中文表头与内容。
     buf.write("\ufeff")
     writer = csv.DictWriter(
         buf, fieldnames=EVAL_EXPORT_COLUMNS, extrasaction="ignore", lineterminator="\n"

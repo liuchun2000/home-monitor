@@ -2,10 +2,10 @@
 
 为什么不能只靠 YOLO 的 person：
   person 只回答"有人"。坐着、躺着看电视、弯腰捡东西、蹲下都有人，
-  但只有"从直立变成横躺、并且起不来"才是摔倒。原先的实现是
-  "命中 person 就加密采样送 VLM"，结果 VLM 每 5 秒被叫一次，误报和延迟都高。
+  但只有"从直立变成横躺、并且起不来"才是摔倒。命中 person 直接加密采样送 VLM
+  会每 5 秒调用一次，误报和延迟都高。
 
-这里加的一层是**几何**判断，不是又一个模型猜测：
+这里的**几何**判断（不是又一个模型猜测）负责筛出值得复核的画面：
   1) ultralytics 姿态模型给出 COCO-17 关键点 + person 框
   2) 三个和"倒地"强相关的量：
      - 躯干与竖直方向夹角（肩中点 → 髋中点），直立≈0°，横躺≈90°
@@ -25,7 +25,8 @@ import math
 import threading
 from typing import Any
 
-# 公开契约的单一定义源在 camwatch.contracts；此处 re-export 保持内部历史导入兼容。
+# 姿态契约集中定义于 camwatch.contracts；本模块导出同一对象供内部导入，
+# 避免与 camwatch.contracts 出现两份定义导致 isinstance 判定漂移。
 from ..contracts import FallAssessment
 from ..contracts import PoseEstimator as PoseEstimator
 
@@ -197,9 +198,9 @@ class YoloPoseEstimator:
             return self._model
 
     def estimate_all(self, frame: Any, boxes: Any = None) -> list[FallAssessment]:
-        """D5：对画面里**每一个**检出的人做姿态判断，供门控"任一倒地即放行"。
+        """对画面里**每一个**检出的人做姿态判断，供门控"任一倒地即放行"。
 
-        P1-4：给了 boxes 且启用 ROI 时，先按最大 person 框裁出 ROI 并放大再推理，
+        给了 boxes 且启用 ROI 时，先按最大 person 框裁出 ROI 并放大再推理，
         关键点/框随后映射回原帧坐标，并用**原帧尺寸**评分
         （hip_rel 的相对高度语义不能变）。
         """

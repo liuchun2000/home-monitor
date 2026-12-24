@@ -1,7 +1,7 @@
-"""P1-5 状态依赖与 deps 拆分验收：state / bootstrap 分层 + StateDep 路由依赖。
+"""应用状态分层与 StateDep 路由依赖验收。
 
 覆盖：
-  1. ``camwatch.api.deps`` 仅为 re-export：与 state / bootstrap 为同一对象；
+  1. ``camwatch.api.deps`` 与 state / bootstrap 导出同一对象；
   2. state 与 bootstrap 分层：state 不在模块导入期依赖 bootstrap（懒加载），
      路由模块不含 ``get_state()`` 调用、统一使用 ``StateDep`` 依赖；
   3. ``StateDep`` 由 FastAPI 注入同一进程单例（路由挂载 get_state 依赖）；
@@ -59,7 +59,7 @@ def test_routes_use_state_dep_not_get_state() -> None:
             offenders.append(path.name)
     assert not offenders, f"以下路由仍直接调用 get_state(): {offenders}"
 
-    # 63 处历史调用点均已迁移为 StateDep 参数：抽查若干代表性路由含依赖参数
+    # 抽查代表性路由：均通过 StateDep 参数注入状态
     for name in ("spaces.py", "rules.py", "cameras.py", "incidents.py", "faces.py", "system.py", "auth.py"):
         text = (ROUTES_DIR / name).read_text(encoding="utf-8")
         assert re.search(r"from \.\.state import .*\bStateDep\b", text), name

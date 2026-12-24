@@ -1,7 +1,7 @@
-"""P1-4 存储层拆分验收：分域协议 + SQLite mixin 组合 + 旧导入路径兼容。
+"""存储层协议与 SQLite 门面验收。
 
 覆盖：
-  1. ``camwatch.db`` 仅为 re-export：Database 对象与 ``camwatch.storage.Database`` 同一；
+  1. ``camwatch.db`` 与 ``camwatch.storage.Database`` 为同一对象；
   2. SQLite 实现满足全部分域协议与合集 ``Storage``（逐域 isinstance 完整性冒烟）；
   3. ``Database`` 组合全部 mixin 后各业务域核心方法可用（跨域 CRUD 冒烟）；
   4. 协议定义在 storage.protocols 且不依赖 SQLite 实现（仅引用 models/auth 模型）。
@@ -76,7 +76,7 @@ def test_database_satisfies_all_domain_protocols() -> None:
 
 
 def test_cross_domain_crud_smoke() -> None:
-    """一次落库跨全部业务域，确保拆分后每个 mixin 都被组合进 Database 门面。"""
+    """一次落库跨全部业务域，验证每个域 mixin 都已组合进 Database 门面。"""
     tmp = Path(tempfile.mkdtemp(prefix="camwatch-smoke-"))
     db = legacy_db.Database(str(tmp / "smoke.db"))
     try:
