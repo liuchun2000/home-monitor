@@ -254,6 +254,66 @@ def test_check_event_subscribers_branches(monkeypatch: pytest.MonkeyPatch) -> No
     assert any("主版本不兼容" in ln for ln in lines[1:])
 
 
+def test_check_plugins_failover_chain_and_bad_config(tmp: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = _settings(tmp)
+    calls: list[tuple[str, str]] = []
+
+    def _fake_preflight(kind: str, name: str, *, deep: bool = False, args: tuple[Any, ...] = ()) -> dict[str, Any]:
+        calls.append((kind, name))
+        compat = name != "__missing__"
+        return {"name": name, "compatible": compat, "contract": "1.5", "reason": "" if compat else "未找到实现"}
+
+    monkeypatch.setattr(registry, "preflight", _fake_preflight)
+    settings.detector_impls = "__a__,__missing__"
+    lines: list[str] = []
+    assert cli._check_plugins(settings, False, lines) is False
+    assert ("detector", "__a__") in calls and ("detector", "__missing__") in calls
+    assert any("[不兼容] detector[__missing__]" in ln for ln in lines)
+    assert not any("detector=yolo" in ln for ln in lines), "配置了 failover 链时不应只查默认实现"
+
+    # 互斥配置显式报错
+    settings.detector_impl = "yolo"
+    lines = []
+    assert cli._check_plugins(settings, False, lines) is False
+    assert any("[配置错误] detector 多实现链" in ln for ln in lines)
+
+
+def test_check_plugin_routes_and_pet_reid(tmp: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from camwatch.api import plugin_routes
+    from camwatch import pets
+
+    settings = _settings(tmp)
+    monkeypatch.setattr(plugin_routes, "probe_plugin_routes", lambda: [
+        {"label": "routes.acme", "compatible": True, "contract": "1.5", "reason": ""},
+        {"label": "routes.bad", "compatible": False, "contract": None, "reason": "主版本不兼容"},
+    ])
+    lines: list[str] = []
+    assert cli._check_plugin_routes(lines) is False
+    assert any("插件路由（camwatch.routes）:" in ln for ln in lines)
+    assert any("[可用] routes.acme (契约 1.5)" in ln for ln in lines)
+    assert any("[不兼容] routes.bad" in ln for ln in lines)
+    assert any("主版本不兼容" in ln for ln in lines)
+
+    monkeypatch.setattr(plugin_routes, "probe_plugin_routes", lambda: [])
+    lines = []
+    assert cli._check_plugin_routes(lines) is True and lines == []
+
+    lines = []
+    assert cli._check_pet_reid(settings, lines) is True
+    assert any("[可用] pet_reid=SPECIES_ONLY" in ln for ln in lines)
+
+    settings.pet_reid_impl = "acme"
+    monkeypatch.setattr(
+        pets, "load_pet_reid",
+        lambda impl: (None, {"name": impl, "builtin": True, "contract": "1.5",
+                             "module": "", "error": "入口 pet_reid.acme 被白名单排除"}),
+    )
+    lines = []
+    assert cli._check_pet_reid(settings, lines) is False
+    assert any("[不兼容] pet_reid=acme" in ln for ln in lines)
+    assert any("白名单排除" in ln for ln in lines)
+
+
 def test_main_deep_requires_check_and_uvicorn_paths(
     tmp: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

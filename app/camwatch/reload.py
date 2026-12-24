@@ -9,6 +9,9 @@
      未到期冷却）；
   4. 关闭被替换的旧组件（守卫 ``close()`` 带超时保护）。
 
+整个过程持有 ``Supervisor.component_lock``，与 ``sync()`` / ``rebuild_all()`` 互斥，
+避免与按路覆盖或并发热重载交错替换引用。
+
 支持热重载的 kind：detector / vlm / pose / face / face_gate / notify_policy / notifier。
 stream / tracker / clip_encoder 通过 `Camera.component_overrides` 按路热生效，或重启进程。
 """
@@ -347,7 +350,19 @@ def _close_old(comp: Any) -> None:
 def reload_components(
     state: Any, impls: dict[str, Any] | None = None, kinds: list[str] | None = None
 ) -> dict[str, Any]:
-    """原子热重载指定 kind 的组件实现，返回重载报告；失败抛 ReloadError 且状态不变。"""
+    """原子热重载指定 kind 的组件实现，返回重载报告；失败抛 ReloadError 且状态不变。
+
+    与 ``Supervisor.sync()`` / ``rebuild_all()`` 共用 ``supervisor.component_lock``
+    串行化，避免并发 reload 或 reload 与按路覆盖/摄像头配置变更交错替换组件引用。
+    """
+    with state.supervisor.component_lock:
+        return _reload_components_locked(state, impls, kinds)
+
+
+def _reload_components_locked(
+    state: Any, impls: dict[str, Any] | None = None, kinds: list[str] | None = None
+) -> dict[str, Any]:
+    """持有 ``supervisor.component_lock`` 时执行的热重载主体。"""
     payload = {str(k).strip().lower(): v for k, v in (impls or {}).items()}
     unknown_payload = sorted(set(payload) - set(GLOBAL_RELOAD_KINDS))
     if unknown_payload:

@@ -312,6 +312,56 @@ def b():
     assert not any(bad_ui in p or bad_path in p or dup_route in p for p in paths)
 
 
+def test_allowlist_filters_routes_entry_points(fake_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    add, _tmp = fake_path
+    good = "allow_good_routes"
+    blocked = "allow_blocked_routes"
+    add(good, GOOD_PLUGIN)
+    add(blocked, GOOD_PLUGIN)
+
+    monkeypatch.setenv("CAMWATCH_PLUGIN_ALLOWLIST", f"routes.{good}")
+    router = plugin_routes.discover_plugin_routes()
+    paths = {getattr(r, "path", "") for r in router.routes}
+    assert f"/api/plugins/{good}/ping" in paths
+    assert not any(f"/api/plugins/{blocked}" in p for p in paths)
+    snap = plugin_routes.snapshot()
+    assert f"routes.{blocked}" in snap["errors"]
+    assert "CAMWATCH_PLUGIN_ALLOWLIST" in snap["errors"][f"routes.{blocked}"]
+    assert any(p["name"] == good for p in snap["routes"])
+    assert all(p["name"] != blocked for p in snap["routes"])
+
+    monkeypatch.setenv("CAMWATCH_PLUGIN_ALLOWLIST", "routes.*")
+    router = plugin_routes.discover_plugin_routes()
+    paths = {getattr(r, "path", "") for r in router.routes}
+    assert f"/api/plugins/{blocked}/ping" in paths
+    assert plugin_routes.snapshot()["errors"].get(f"routes.{blocked}") is None
+
+
+def test_probe_plugin_routes_reports_without_mounting(
+    fake_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    add, _tmp = fake_path
+    good = "probe_good_routes"
+    bad = "probe_bad_routes"
+    add(good, GOOD_PLUGIN)
+    add(bad, BAD_CONTRACT_PLUGIN)
+
+    monkeypatch.setenv("CAMWATCH_PLUGIN_ALLOWLIST", f"routes.{good}")
+    plugin_routes.discover_plugin_routes()
+    before = plugin_routes.snapshot()
+    results = {r["label"]: r for r in plugin_routes.probe_plugin_routes()}
+    assert plugin_routes.snapshot() == before, "probe 不应刷新挂载快照"
+    assert results[f"routes.{good}"]["compatible"] is True
+    assert results[f"routes.{good}"]["contract"] == "1.2"
+    assert results[f"routes.{bad}"]["compatible"] is False
+    assert "CAMWATCH_PLUGIN_ALLOWLIST" in results[f"routes.{bad}"]["reason"]
+
+    monkeypatch.setenv("CAMWATCH_PLUGIN_ALLOWLIST", "*")
+    results = {r["label"]: r for r in plugin_routes.probe_plugin_routes()}
+    assert results[f"routes.{bad}"]["compatible"] is False
+    assert "主版本不兼容" in results[f"routes.{bad}"]["reason"]
+
+
 def test_plugin_routes_require_auth() -> None:
     pytest.importorskip("camwatch_plugin_demo")
     tmp = Path(tempfile.mkdtemp(prefix="camwatch-demo-routes-auth-"))

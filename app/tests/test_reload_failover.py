@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -652,6 +654,84 @@ def test_reload_rebuilds_workers_and_route(
     finally:
         state.shutdown()
         set_state(None)
+
+
+# --------------------------------------------------------------------------- 热重载互斥
+def test_reload_components_serializes_concurrent_reloads(
+    tmp_path: Path, cleanup_builtins: Any
+) -> None:
+    slow_entered = threading.Event()
+    release = threading.Event()
+    fast_started = threading.Event()
+
+    def _slow_factory(settings: Any) -> Any:
+        slow_entered.set()
+        assert release.wait(5), "等待互斥锁释放超时"
+        return _make_detector("__rl_slow__")()
+
+    def _fast_factory(settings: Any) -> Any:
+        fast_started.set()
+        return _make_detector("__rl_fast__")()
+
+    registry.register("detector", "__rl_slow__", _slow_factory)
+    registry.register("detector", "__rl_fast__", _fast_factory)
+    state = build_state(_settings(tmp_path))
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            slow_future = pool.submit(reload_components, state, {"detector": "__rl_slow__"})
+            assert slow_entered.wait(5)
+            fast_future = pool.submit(reload_components, state, {"detector": "__rl_fast__"})
+            assert not fast_started.wait(0.05), "并发 reload 必须等待同一把组件锁"
+            release.set()
+            assert slow_future.result(timeout=5)["ok"] is True
+            assert fast_future.result(timeout=5)["ok"] is True
+        assert state.effective_impls["detector"] == "__rl_fast__"
+    finally:
+        release.set()
+        state.shutdown()
+
+
+def test_reload_blocks_supervisor_sync(tmp_path: Path, cleanup_builtins: Any) -> None:
+    entered = threading.Event()
+    release = threading.Event()
+    sync_done = threading.Event()
+
+    def _factory(settings: Any) -> Any:
+        entered.set()
+        assert release.wait(5), "等待互斥锁释放超时"
+        return _make_detector("__rl_gate__")()
+
+    registry.register("detector", "__rl_gate__", _factory)
+    state = build_state(_settings(tmp_path))
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            reload_future = pool.submit(reload_components, state, {"detector": "__rl_gate__"})
+            assert entered.wait(5)
+
+            def _sync() -> None:
+                state.supervisor.sync()
+                sync_done.set()
+
+            sync_future = pool.submit(_sync)
+            assert not sync_done.wait(0.05), "reload 与按路覆盖/摄像头配置变更的 sync 必须互斥"
+            release.set()
+            assert reload_future.result(timeout=5)["ok"] is True
+            sync_future.result(timeout=5)
+        assert sync_done.is_set()
+    finally:
+        release.set()
+        state.shutdown()
+
+
+def test_reload_releases_lock_on_failure(tmp_path: Path) -> None:
+    state = build_state(_settings(tmp_path))
+    try:
+        with pytest.raises(ReloadError):
+            reload_components(state, {"detector": "__rl_missing__"})
+        assert state.supervisor.component_lock.acquire(blocking=False)
+        state.supervisor.component_lock.release()
+    finally:
+        state.shutdown()
 
 
 # --------------------------------------------------------------------------- 前端一行一规则

@@ -311,7 +311,7 @@ python -m camwatch.cli --port 8080                    # 正式启动（默认只
 | `--host` | 监听地址，默认取 `CAMWATCH_HOST` |
 | `--port` | 监听端口，默认取 `CAMWATCH_PORT` |
 | `--reload` | 代码变更自动重载（开发用） |
-| `--check` | 配置/依赖/组件可用性/姿态权重/VLM 服务可达性自检后退出 |
+| `--check` | 配置/依赖/组件可用性（含 failover 链）/四组插件扩展点/姿态权重/VLM 服务可达性自检后退出 |
 | `--env-file` | 指定 `.env` 路径 |
 
 打开 http://127.0.0.1:8080 （局域网其他设备用 `http://camwatch主机IP:8080`）。停止按 `Ctrl+C`。
@@ -350,9 +350,9 @@ face_gate.acme = "acme_camwatch:build_face_gate"
 - **事件订阅**：第三方包通过 `camwatch.events` entry_points 注册 `<event>.<name>` 处理器（入口值指向可调用对象，如 `incident.acme = "acme_camwatch.events:on_incident"`）。事件落库后经进程内 `EventBus` 派发：宿主通知策略优先级 100 先裁决，第三方默认 0 随后执行（`camwatch_priority` 可调）；`camwatch_contract` 可写在模块或 handler 上。加载失败/契约不兼容记入 `/api/health` 的 `plugins.event_errors`，已订阅清单见 `plugins.event_subscribers`；`camwatch --check` 输出「事件订阅（camwatch.events）」段落。详见 [PLUGIN_DEVELOPMENT.md](PLUGIN_DEVELOPMENT.md) §6。
 - **通知器多通道广播**：`CAMWATCH_NOTIFIER_IMPLS=mqtt,acme`（逗号分隔有序列表，与 `CAMWATCH_NOTIFIER_IMPL` 互斥）；先经通知策略裁决一次，再 fan-out 到各通道，失败通道跳过不影响其它通道。内置通道除 `mqtt` 外新增 `ha`（Home Assistant REST 服务通知，见 §5.10）。
 - **多实现 failover（detector / vlm）**：`CAMWATCH_DETECTOR_IMPLS` / `CAMWATCH_VLM_IMPLS`（逗号分隔有序链，与对应 `*_IMPL` 互斥）；主实现异常、返回值违约或熔断时自动切换下一个，全部失败退回默认实现；`/api/health` 的 `components.guards` 显示当前活跃与切换次数。
-- **组件守卫与白名单**：组件调用受 `ComponentGuard` 保护，连续失败熔断并按安全默认值降级（`CAMWATCH_COMPONENT_GUARD_THRESHOLD/COOLDOWN_S/CLOSE_TIMEOUT_S`）；`CAMWATCH_PLUGIN_ALLOWLIST` 可只放行指定 `camwatch.components` / `camwatch.events` 入口（逗号分隔入口名或前缀，`*` 全放行）。
+- **组件守卫与白名单**：组件调用受 `ComponentGuard` 保护，连续失败熔断并按安全默认值降级（`CAMWATCH_COMPONENT_GUARD_THRESHOLD/COOLDOWN_S/CLOSE_TIMEOUT_S`）；`CAMWATCH_PLUGIN_ALLOWLIST` 可只放行指定第三方入口（逗号分隔入口名或前缀，`*` 全放行），统一作用于 `camwatch.components` / `camwatch.events` / `camwatch.pet_reid` / `camwatch.routes`。
 - **按摄像头覆盖**：摄像头 JSON 的 `component_overrides: {kind: impl}` 可对 `stream` / `tracker` / `clip_encoder` / `pose` / `face` / `face_gate` 按路指定实现（未知 kind 或未安装实现保存时返回 400），无需重启即随管道重建生效。
-- **热重载已装配组件**：`POST /api/admin/components/reload`，请求体 `{"impls": {"detector": "acme"}, "kinds": ["detector"]}`（值可为字符串或列表）；支持 `detector` / `vlm` / `pose` / `face` / `face_gate` / `notify_policy` / `notifier`。全部目标预校验并构造成功才切换，视觉组件变化会重建 worker（保留未到期冷却），旧实例被关闭；任一目标失败返回 400 且旧组件不变。
+- **热重载已装配组件**：`POST /api/admin/components/reload`，请求体 `{"impls": {"detector": "acme"}, "kinds": ["detector"]}`（值可为字符串或列表）；支持 `detector` / `vlm` / `pose` / `face` / `face_gate` / `notify_policy` / `notifier`。全部目标预校验并构造成功才切换，视觉组件变化会重建 worker（保留未到期冷却），旧实例被关闭；热重载期间与按路覆盖/摄像头配置变更共用同一把互斥锁串行执行；任一目标失败返回 400 且旧组件不变。
 - **事件总线队列模式**：`CAMWATCH_EVENT_BUS_MODE=sync`（默认）或 `queue`（有界队列 + 后台线程，`CAMWATCH_EVENT_BUS_MAX_QUEUE`、`CAMWATCH_EVENT_HANDLER_WARN_S`）；`/api/health` 的 `event_bus` 可观察丢弃数与处理器耗时/错误。
 - **存储后端**：`CAMWATCH_STORAGE_BACKEND`（当前内置仅 `sqlite`，未知值启动/`--check` 显式报错）；代码/测试可经 `build_state(settings, db=...)` / `create_app(settings, db=...)` 注入自定义 `Storage` 实现（同样经 `Storage` 协议校验）。
 
@@ -831,7 +831,7 @@ curl -s localhost:8080/api/faces | python3 -m json.tool
 | `CAMWATCH_CLIP_ENCODER_IMPL` | 空（默认 `ffmpeg`） | 录像编码器扩展点：`clip_encoder.<name>` 注册的实现名，使用第三方编码器时不检查系统 ffmpeg |
 | `CAMWATCH_DETECTOR_IMPLS` | 空 | 检测器多实现 failover（逗号分隔有序链，与 `CAMWATCH_DETECTOR_IMPL` 互斥） |
 | `CAMWATCH_VLM_IMPLS` | 空 | VLM 多实现 failover（逗号分隔有序链，与 `CAMWATCH_VLM_IMPL` 互斥） |
-| `CAMWATCH_PLUGIN_ALLOWLIST` | 空 | 第三方插件白名单（逗号分隔 entry point 入口名或前缀，`*` 全放行；同时作用于 `camwatch.components` 与 `camwatch.events`） |
+| `CAMWATCH_PLUGIN_ALLOWLIST` | 空 | 第三方插件白名单（逗号分隔 entry point 入口名或前缀，`*` 全放行；同时作用于 `camwatch.components` / `camwatch.events` / `camwatch.pet_reid` / `camwatch.routes`） |
 | `CAMWATCH_COMPONENT_GUARD_THRESHOLD` | `3` | 组件守卫连续失败熔断阈值 |
 | `CAMWATCH_COMPONENT_GUARD_COOLDOWN_S` | `30` | 组件熔断冷却秒数（冷却期返回安全默认值） |
 | `CAMWATCH_COMPONENT_GUARD_CLOSE_TIMEOUT_S` | `2` | 组件 `close()` 超时保护秒数（超时只告警不阻塞关停） |
@@ -960,7 +960,7 @@ cd app
 .venv/bin/python -m ruff check .
 .venv/bin/python -m mypy camwatch
 .venv/bin/python -m pytest -q --cov --cov-report=term-missing   # 覆盖率基线 90.9%，CI 门禁 --cov-fail-under=89
-# 当前基线（2026-12-24）：587 collected, 586 passed, 1 skipped（需要真实 MQTT broker 的 --live 用例；examples 示例插件已真装；本机无 node 时前端语法用例会额外跳过）
+# 当前基线（2026-12-25）：607 collected, 606 passed, 1 skipped（需要真实 MQTT broker 的 --live 用例；examples 示例插件已真装；本机无 node 时前端语法用例会额外跳过）
 # 或指定文件：
 .venv/bin/python -m pytest -q tests/test_pipeline.py tests/test_pose_face.py \
   tests/test_prefetch_roi.py tests/test_recording.py tests/test_notify_policy.py \

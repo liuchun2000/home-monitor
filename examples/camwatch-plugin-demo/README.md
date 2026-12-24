@@ -3,7 +3,7 @@
 camwatch 官方示例插件包，用最小代码演示：
 
 - 通过 `[project.entry-points."camwatch.components"]` 被宿主自动发现；
-- 在工厂函数与组件类上声明 `camwatch_contract = "1.1"`（P0-2 运行时协商）；
+- 在工厂函数与组件类上声明 `camwatch_contract = "1.1"`（运行时协商；刻意保持旧版本以演示与 1.5 宿主的向后兼容，按 1.5 契约构建的第三方插件同样声明 `"1.5"` 即可）；
 - 实现三个组件扩展点：`detector.demo`、`notifier.demo`、`face_gate.demo`；
 - 通过 `camwatch.routes` 注册 REST 路由与前端面板：`routes.demo`（`/api/plugins/demo/*` + 导航项「示例面板」）；
 - 通过 `camwatch.events` 订阅事件：`incident.demo`（事件落库后经总线回调，可写 JSONL）；

@@ -131,6 +131,37 @@ def test_protocol_new_method_automatically_enforced(
     assert registry.check_shape("detector", NewDetector(), name="new")[0] is True
 
 
+def test_host_call_shapes_and_return_validators_aligned_with_protocols() -> None:
+    """调用形状与返回值校验器与 Protocol 同步：新增契约方法必须显式登记，避免静默漂移。
+
+    HOST_CALL_SHAPES 描述宿主实际传参形式（常比 Protocol 默认值更严格），
+    RETURN_VALIDATORS 是运行期 duck-typing 校验，两者都不能从 Protocol 签名自动派生，
+    因此用本守门测试保证与单一定义源一致。
+    """
+    import inspect
+
+    from camwatch import registry
+    from camwatch.validation import RETURN_VALIDATORS
+
+    # 这些生命周期/无返回值方法不需要返回值校验，允许在 RETURN_VALIDATORS 中缺席。
+    no_return_methods = frozenset({"close", "bind", "write"})
+    assert set(registry.HOST_CALL_SHAPES) == set(contracts.COMPONENT_KINDS)
+    assert set(RETURN_VALIDATORS) == set(contracts.COMPONENT_KINDS)
+    for kind in contracts.COMPONENT_KINDS:
+        methods = set(contracts.contract_methods(kind))
+        shapes = registry.HOST_CALL_SHAPES[kind]
+        validators = RETURN_VALIDATORS[kind]
+        assert set(shapes) == methods, f"{kind} 调用形状与契约方法不一致，请同步登记"
+        assert set(validators) - methods <= {"track"}, f"{kind} 返回值校验含非契约方法"
+        assert methods - set(validators) <= no_return_methods, (
+            f"{kind} 新增契约方法未登记返回值校验，请同步检查 RETURN_VALIDATORS"
+        )
+        proto = contracts.CONTRACT_PROTOCOLS[kind]
+        for method, (min_pos, required_kw) in shapes.items():
+            sig = inspect.signature(getattr(proto, method))
+            sig.bind(None, *([None] * min_pos), **{k: None for k in required_kw})
+
+
 def test_contract_signatures_use_readonly_views() -> None:
     """通知相关契约签名只引用只读视图，不再暴露内部 Incident / NotificationPolicy 类。"""
     import typing
