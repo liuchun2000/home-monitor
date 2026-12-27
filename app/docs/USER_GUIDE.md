@@ -311,7 +311,7 @@ python -m camwatch.cli --port 8080                    # 正式启动（默认只
 | `--host` | 监听地址，默认取 `CAMWATCH_HOST` |
 | `--port` | 监听端口，默认取 `CAMWATCH_PORT` |
 | `--reload` | 代码变更自动重载（开发用） |
-| `--check` | 配置/依赖/组件可用性（含 failover 链）/四组插件扩展点/姿态权重/VLM 服务可达性自检后退出 |
+| `--check` | 配置/依赖/组件可用性（含 failover 链）/五组插件扩展点/姿态权重/VLM 服务可达性自检后退出 |
 | `--env-file` | 指定 `.env` 路径 |
 
 打开 http://127.0.0.1:8080 （局域网其他设备用 `http://camwatch主机IP:8080`）。停止按 `Ctrl+C`。
@@ -350,7 +350,7 @@ face_gate.acme = "acme_camwatch:build_face_gate"
 - **事件订阅**：第三方包通过 `camwatch.events` entry_points 注册 `<event>.<name>` 处理器（入口值指向可调用对象，如 `incident.acme = "acme_camwatch.events:on_incident"`）。事件落库后经进程内 `EventBus` 派发：宿主通知策略优先级 100 先裁决，第三方默认 0 随后执行（`camwatch_priority` 可调）；`camwatch_contract` 可写在模块或 handler 上。加载失败/契约不兼容记入 `/api/health` 的 `plugins.event_errors`，已订阅清单见 `plugins.event_subscribers`；`camwatch --check` 输出「事件订阅（camwatch.events）」段落。详见 [PLUGIN_DEVELOPMENT.md](PLUGIN_DEVELOPMENT.md) §6。
 - **通知器多通道广播**：`CAMWATCH_NOTIFIER_IMPLS=mqtt,acme`（逗号分隔有序列表，与 `CAMWATCH_NOTIFIER_IMPL` 互斥）；先经通知策略裁决一次，再 fan-out 到各通道，失败通道跳过不影响其它通道。内置通道除 `mqtt` 外新增 `ha`（Home Assistant REST 服务通知，见 §5.10）。
 - **多实现 failover（detector / vlm）**：`CAMWATCH_DETECTOR_IMPLS` / `CAMWATCH_VLM_IMPLS`（逗号分隔有序链，与对应 `*_IMPL` 互斥）；主实现异常、返回值违约或熔断时自动切换下一个，全部失败退回默认实现；`/api/health` 的 `components.guards` 显示当前活跃与切换次数。
-- **组件守卫与白名单**：组件调用受 `ComponentGuard` 保护，连续失败熔断并按安全默认值降级（`CAMWATCH_COMPONENT_GUARD_THRESHOLD/COOLDOWN_S/CLOSE_TIMEOUT_S`）；`CAMWATCH_PLUGIN_ALLOWLIST` 可只放行指定第三方入口（逗号分隔入口名或前缀，`*` 全放行），统一作用于 `camwatch.components` / `camwatch.events` / `camwatch.pet_reid` / `camwatch.routes`。
+- **组件守卫与白名单**：组件调用受 `ComponentGuard` 保护，连续失败熔断并按安全默认值降级（`CAMWATCH_COMPONENT_GUARD_THRESHOLD/COOLDOWN_S/CLOSE_TIMEOUT_S`）；`CAMWATCH_PLUGIN_ALLOWLIST` 可只放行指定第三方入口（逗号分隔入口名或前缀，`*` 全放行），统一作用于 `camwatch.components` / `camwatch.events` / `camwatch.pet_reid` / `camwatch.routes` / `camwatch.camera_control`。
 - **按摄像头覆盖**：摄像头 JSON 的 `component_overrides: {kind: impl}` 可对 `stream` / `tracker` / `clip_encoder` / `pose` / `face` / `face_gate` 按路指定实现（未知 kind 或未安装实现保存时返回 400），无需重启即随管道重建生效。
 - **热重载已装配组件**：`POST /api/admin/components/reload`，请求体 `{"impls": {"detector": "acme"}, "kinds": ["detector"]}`（值可为字符串或列表）；支持 `detector` / `vlm` / `pose` / `face` / `face_gate` / `notify_policy` / `notifier`。全部目标预校验并构造成功才切换，视觉组件变化会重建 worker（保留未到期冷却），旧实例被关闭；热重载期间与按路覆盖/摄像头配置变更共用同一把互斥锁串行执行；任一目标失败返回 400 且旧组件不变。
 - **事件总线队列模式**：`CAMWATCH_EVENT_BUS_MODE=sync`（默认）或 `queue`（有界队列 + 后台线程，`CAMWATCH_EVENT_BUS_MAX_QUEUE`、`CAMWATCH_EVENT_HANDLER_WARN_S`）；`/api/health` 的 `event_bus` 可观察丢弃数与处理器耗时/错误。
@@ -886,6 +886,7 @@ CAMWATCH_VLM_KEEPALIVE_INTERVAL=0  # P5：VLM 期间不再续帧
 | GET | `/api/health` | 运行模式 / 健康与组件状态（`components` 含 `contract_version`、实际生效 `impls`、`contracts`、`available`、`capabilities`、`errors`；`plugins` 含第三方路由 `routes`/`errors` 与事件订阅 `event_subscribers`/`event_errors`；`pets` 含 `available`/`enabled`/`resolver`/`observations`/`emitted`/`resolver_errors`/`last_error`；`zones` 含 `available`/`zones`/`bindings`/`states`/`error`/`roi_enabled`/`rule_state_persist`；`sensors` 含 `available`/`enabled`/`fusion_enabled`/`repository_error`/`states`/`events`/`ingested`/`stale`/`emitted`/`fusion_forced`/`last_error`/`last_ingest_ts`/`mqtt`；`home_assistant` 含 `discovery` 与 `notify` 统计）/ 预览与存储录制状态 / VLM 队列 / 版本 |
 | GET | `/api/health/alerts` | 健康告警（摄像头离线/画面卡死/VLM 不可达/磁盘水位） |
 | GET | `/api/plugins` | 已挂载的第三方插件路由与前端面板清单（`camwatch.routes` entry_points，挂载前缀 `/api/plugins/<name>`） |
+| GET | `/api/camera-control/drivers` | 已加载的包内与外部云台控制驱动清单；`GET /api/camera-control/cameras/{camera_id}` 查询该摄像头匹配驱动/能力/状态，`POST .../move\|stop\|presets\|home` 下发控制 |
 | GET | `/api/status` | 各摄像头运行状态（含 per-rule、VLM 队列、通知策略态） |
 | GET | `/api/meta/defaults` | 新建规则默认 VLM 契约/提示词与预置规则 id 列表（来源 `rule_specs.py`） |
 | GET | `/api/schema/rules` | 规则字段元数据（类型/边界/联动 + 预置规则 + 默认契约） |

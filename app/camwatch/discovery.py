@@ -323,15 +323,27 @@ def _parse_stream_uri(text: str) -> str:
 
 
 def _is_auth_error(status: int, text: str) -> bool:
-    """粗判是否鉴权失败，用于给用户明确提示。"""
+    """判断 ONVIF 响应是否确属鉴权/授权失败，用于给用户明确提示。
+
+    SOAP 1.2 的业务 Fault 也以 HTTP 200 返回并带 `env:Sender` 与 `<env:Fault>`，
+    因此仅认 HTTP 401/403 或 Fault 子码/原因中明确的鉴权类关键词，避免掩盖真实错误。
+    """
     if status in (401, 403):
         return True
     low = text.lower()
-    return (
-        "not authorized" in low
-        or "authentication" in low
-        or "sender" in low and "fault" in low
-        or "usernametoken" in low
+    return any(
+        token in low
+        for token in (
+            "not authorized",
+            "notauthorized",
+            "unauthorized",
+            "authentication failed",
+            "authentication error",
+            "invalid username",
+            "invalid password",
+            "usernametoken",
+            "access denied",
+        )
     )
 
 
@@ -532,6 +544,29 @@ def get_device_info(
         if not any(info.values()):
             raise RuntimeError("设备未返回有效的 GetDeviceInformation 内容")
     return info
+
+
+def fetch_device_info_for_camera(
+    camera: Any, *, timeout_s: float = 2.0
+) -> tuple[dict[str, str], str] | None:
+    """用摄像头拉流凭据带鉴权获取 ONVIF 设备信息，返回 (raw, xaddr)；失败返回 None。
+
+    供新增摄像头后台入库与打开实时监控时的按需探测共用，凭据只用于本次请求。
+    """
+    try:
+        targets, username, password = onvif_targets_from_pull_url(
+            getattr(camera, "pull_url", "")
+        )
+    except ValueError:
+        return None
+    for xaddr in targets:
+        try:
+            raw = get_device_info(xaddr, username, password, timeout_s=timeout_s)
+        except Exception:  # noqa: BLE001 - 不可达或无 ONVIF 权限时静默跳过
+            continue
+        if any(raw.values()):
+            return raw, xaddr
+    return None
 
 
 def _media_fallback(device_xaddr: str) -> str:

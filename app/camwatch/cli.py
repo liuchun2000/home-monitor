@@ -4,7 +4,7 @@
     python -m camwatch.cli                      # 读 .env，默认 127.0.0.1:8080
     python -m camwatch.cli --port 9000 --reload
     CAMWATCH_STUB=1 python -m camwatch.cli      # 演示模式，无需摄像头与模型
-    python -m camwatch.cli --check              # 只做自检：配置、依赖、数据库、组件/failover 链与四组插件扩展点
+    python -m camwatch.cli --check              # 只做自检：配置、依赖、数据库、组件/failover 链与五组插件扩展点
     python -m camwatch.cli --check --deep       # 追加构造组件校验形状与签名（有副作用）
 """
 
@@ -135,6 +135,25 @@ def _check_plugin_routes(lines: list[str]) -> bool:
     if not results:
         return True
     lines.append(f"插件路由（{ENTRY_POINT_GROUP}）:")
+    ok = True
+    for info in results:
+        status = "[可用]" if info["compatible"] else "[不兼容]"
+        contract = info["contract"] or "未声明"
+        lines.append(f"{status} {info['label']} (契约 {contract})")
+        if not info["compatible"]:
+            ok = False
+            lines.append(f"    {info['reason']}")
+    return ok
+
+
+def _check_camera_control(lines: list[str]) -> bool:
+    """摄像头控制驱动预检（camwatch.camera_control：白名单、入口名与契约，不构造实例）。"""
+    from .camera_control import ENTRY_POINT_GROUP, CameraControlRegistry
+
+    results = CameraControlRegistry().probe()
+    if not results:
+        return True
+    lines.append(f"摄像头控制驱动（{ENTRY_POINT_GROUP}）:")
     ok = True
     for info in results:
         status = "[可用]" if info["compatible"] else "[不兼容]"
@@ -288,6 +307,8 @@ def _check(settings: Settings, *, deep: bool = False) -> int:
         ok = False
     # 1.5：第三方插件路由（camwatch.routes）与宠物 re-ID（camwatch.pet_reid）预检
     if not _check_plugin_routes(lines):
+        ok = False
+    if not _check_camera_control(lines):
         ok = False
     if not _check_pet_reid(settings, lines):
         ok = False

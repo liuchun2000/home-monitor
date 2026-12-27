@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Annotated, Any
 
 from fastapi import Depends
 
+from ..camera_control import CameraControlRegistry
 from ..config import Settings
 from ..events import EventBus
 from ..health import HealthMonitor
@@ -98,6 +99,8 @@ class AppState:
     sensors: SensorFusionService | None = None
     # Home Assistant 原生集成（MQTT Discovery 发布；未启用时 running=False）
     ha: HaDiscoveryService | None = None
+    # 多品牌摄像头控制驱动（camwatch.camera_control entry_points，全部并发加载）
+    camera_control: CameraControlRegistry | None = None
 
     def component_status(self) -> dict[str, Any]:
         """真实可用性 + 插件可观测性：impls 反映实际生效实现，失败原因写进 errors。"""
@@ -192,6 +195,8 @@ class AppState:
         # 先停宠物后台评估线程并取消事件订阅，再关闭总线与数据库。
         if self.pets is not None:
             self.pets.close()
+        if self.camera_control is not None:
+            self.camera_control.close()
         if self.event_bus is not None:
             self.event_bus.close()
         self.db.close()

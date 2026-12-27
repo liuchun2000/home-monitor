@@ -160,6 +160,19 @@
   #liveImg{display:block;width:100%;height:auto;max-height:74vh;object-fit:contain}
   #liveVideo{display:block;width:100%;max-height:74vh;background:#000;border-radius:0}
   #liveMsg{position:absolute;color:#94a3b8;font-size:13px;text-align:center;padding:16px;line-height:1.8}
+  /* 实时监控云台控制条：按驱动能力渲染，方向键支持按住连续移动 */
+  .live-control-bar{margin-top:10px;display:flex;align-items:center;gap:14px;flex-wrap:wrap;min-height:46px}
+  .live-control-bar .ptz-meta{font-size:12px;color:var(--muted)}
+  .ptz-pad{display:grid;grid-template-columns:repeat(3,38px);grid-template-rows:repeat(3,34px);gap:4px;touch-action:none;user-select:none}
+  .ptz-pad .btn{padding:0;display:flex;align-items:center;justify-content:center;font-size:15px;touch-action:none}
+  .ptz-pad .ptz-up{grid-column:2;grid-row:1}
+  .ptz-pad .ptz-left{grid-column:1;grid-row:2}
+  .ptz-pad .ptz-stop{grid-column:2;grid-row:2}
+  .ptz-pad .ptz-right{grid-column:3;grid-row:2}
+  .ptz-pad .ptz-down{grid-column:2;grid-row:3}
+  .ptz-pad .btn.active{background:var(--accent);border-color:var(--accent);color:#fff}
+  .ptz-extra{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  .ptz-extra select{padding:5px 8px;border:1px solid var(--line);border-radius:8px;background:#fff;font-size:12px;max-width:170px}
   .toast{position:fixed;right:18px;bottom:18px;background:#111827;color:#fff;padding:9px 14px;border-radius:8px;font-size:13px;opacity:0;transform:translateY(8px);transition:.2s;z-index:80}
   .toast.on{opacity:1;transform:none}
   .stat{display:flex;gap:18px;flex-wrap:wrap;font-size:12px;color:var(--muted)}

@@ -126,9 +126,19 @@ def test_parsers_valid_and_invalid() -> None:
 def test_is_auth_error_and_media_fallback() -> None:
     assert d._is_auth_error(401, "") is True
     assert d._is_auth_error(403, "") is True
-    for text in ("Not Authorized", "AUTHENTICATION failed", "<s:Sender><s:Fault/>", "invalid UsernameToken"):
+    for text in (
+        "Not Authorized", "AUTHENTICATION failed", "invalid UsernameToken",
+        "<env:Subcode><env:Value>ter:NotAuthorized</env:Value></env:Subcode>",
+        "Invalid Username or Password", "Access Denied",
+    ):
         assert d._is_auth_error(500, text) is True, text
-    assert d._is_auth_error(500, "internal server error") is False
+    # SOAP 1.2 的业务 Fault 同样带 env:Sender 与 Fault，不能当作鉴权失败
+    for text in (
+        "<s:Sender><s:Fault/>", "internal server error",
+        "<env:Fault><env:Code><env:Value>env:Sender</env:Value></env:Code>"
+        "<env:Reason><env:Text>Invalid profile token</env:Text></env:Reason></env:Fault>",
+    ):
+        assert d._is_auth_error(200, text) is False, text
     assert d._media_fallback("") == ""
     assert d._media_fallback("http://h/onvif/device_service") == "http://h/onvif/media_service"
 
