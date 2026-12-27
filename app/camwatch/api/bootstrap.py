@@ -22,8 +22,9 @@
 演示模式（CAMWATCH_STUB=1）使用合成视频源与 stub 视觉组件，*_impl 仅对
 notifier / face_gate / notify_policy 生效；事件订阅者与插件路由同样加载。
 
-第三方扩展点：``camwatch.components`` / ``camwatch.events`` / ``camwatch.routes``
-三组 entry_points；装配结果与校验报告写入 AppState 供 ``/api/health`` 与 ``--check`` 暴露。
+第三方扩展点：``camwatch.components`` / ``camwatch.events`` / ``camwatch.routes`` /
+``camwatch.pet_reid`` / ``camwatch.camera_control`` 五组 entry_points；装配结果与校验报告写入 AppState 供
+``/api/health`` 与 ``--check`` 暴露。
 """
 
 from __future__ import annotations
@@ -556,6 +557,11 @@ def build_state(settings: Settings | None = None, *, db: Storage | None = None) 
 
     ha = HaDiscoveryService(s, db, event_bus, notifier=notifier)
     ha.start()
+    # 摄像头控制驱动：并发加载所有品牌/型号插件，按摄像头分别解析（互不覆盖）。
+    from ..camera_control import CameraControlRegistry
+
+    camera_control = CameraControlRegistry()
+    camera_control.discover(s)
     return AppState(
         s, db, detector, vlm_for_workers, supervisor, stub, pose, face,
         face_gate_policy=face_gate_policy, notifier=notifier,
@@ -576,4 +582,5 @@ def build_state(settings: Settings | None = None, *, db: Storage | None = None) 
         pets=pets,
         sensors=sensors,
         ha=ha,
+        camera_control=camera_control,
     )

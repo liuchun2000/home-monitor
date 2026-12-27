@@ -106,6 +106,7 @@ OpenCV 拉流取帧 → YOLO 关联物检测 → 确定性初筛（姿态 / 人�
 | 扩展 | 第三方插件路由与前端面板 | 已实现 | `camwatch.routes` entry_points 挂载到 `/api/plugins/<name>`（统一鉴权、契约校验、失败隔离、白名单过滤），插件名白名单校验、同名入口全部拒绝、路径不得越界/重复注册，`UI` 仅允许 `label`/`hint` 且必须提供 `GET /ui.js`（入口固定不可改写）；`GET /api/plugins` 清单 + 前端导航动态挂载 `ui.js`；`--check` 预检（不挂载）；示例插件内置「示例面板」 |
 | 扩展 | 第三方事件订阅 | 已实现 | `camwatch.events` entry_points（`<event>.<name>`，如 `incident.demo`）在事件落库后经进程内事件总线 `EventBus` 派发；`camwatch_contract` 契约校验、`camwatch_priority` 排序（宿主通知策略 100）、失败隔离记入 `plugins.event_errors`、`/api/health` 暴露 `plugins.event_subscribers`；`--check` 预检 |
 | 扩展 | 宠物 re-ID 解析器 | 已实现（默认物种级） | `camwatch.pet_reid` entry_points（入口名 `<name>`，如 `acme`），入口值为带 `resolve(observation) -> str \| None` 的对象、同签名函数或零参类；`camwatch_contract` 协商、受 `CAMWATCH_PLUGIN_ALLOWLIST`（目标 `pet_reid.<name>`）约束；未配置/失败/不兼容回退内置 `SpeciesOnlyResolver`，`/api/health` 的 `pets.resolver` 暴露生效解析器；`--check` 预检 |
+| 扩展 | 多品牌摄像头云台控制 | 已实现（按插件装配） | `camwatch/camera_control/` 包内默认实现与外部 `camwatch.camera_control` entry_points（`<brand>.<key>` 或单段名）并发加载，按摄像头型号精确匹配 > 品牌默认解析；新增/修改摄像头后台尽力获取 ONVIF 设备信息入库，打开实时监控时按已有信息（或按需探测）自动检测并仅在有匹配驱动时开放控制条（方向键/停止/预置点/归位，按住连续移动、松开自动停）；`/api/camera-control/*` 统一鉴权；`CAMWATCH_PLUGIN_ALLOWLIST`（如 `dahua.*`）过滤、`--check` 预检；包内默认实现 `dh_camera_control.py`（DH-E6A-5M Pro ONVIF PTZ，大华默认控制方式） |
 | 存储 | 可选仓储能力 `ZoneRepository`（M5） | 已实现 | 区域 / 绑定 / 规则状态（schema v6 `watch_zones` / `zone_bindings` / `zone_states`）；**不并入** `Storage` 必选协议，存储未实现时 `/api/zones*` 503、`/api/health` `zones.available=false`，worker 退回全幅与内存状态 |
 | 存储 | 可选仓储能力 `SensorRepository`（M6） | 已实现 | 传感器历史读数 / 最新状态（schema v6 `sensor_events` / `sensor_states`）；**不并入** `Storage` 必选协议，存储未实现时 `/api/sensors*` 503、`/api/health` `sensors.available=false`，融合与状态恢复降级 |
 | 传感器 | 外部水浸/门窗传感器输入与 VLM 融合（M6） | 已实现 | `camwatch/sensors.py::SensorFusionService`：`POST /api/sensors/events` 或 MQTT（`CAMWATCH_SENSOR_MQTT_ENABLED=1`，订阅 `<prefix>/#`）输入 `water_leak`（`wet`/`dry`）与 `window`（`open`/`closed`）读数，落 `sensor_events`（历史）并 upsert `sensor_states`（PK 空间+传感器）；`ZoneEvaluator` 按「空间+启用绑定同类型区域+schedule 规则」镜像到 worker 运行态（active 置强制复核、翻转触发复核）；`fuse_verdict` 在 `CAMWATCH_SENSOR_FUSION_ENABLED=1` 时融合 VLM 判定（开启覆盖未命中 / 一致 / 关闭冲突标注）；状态可 `DELETE /api/sensors/states/{space_id}/{sensor_id}` 清除并重置运行态 |
@@ -310,14 +311,14 @@ camwatch --check                       # 与 python -m camwatch.cli --check 等�
 camwatch --check --deep                # 追加构造组件校验形状与签名（有副作用：加载模型/重依赖）
 ```
 
-`--check` 除配置/依赖/存储/权重/VLM 可达性外，还按实际配置预检 `detector` / `vlm` 的 `*_IMPLS` failover 链逐成员，以及四组第三方扩展点（`camwatch.components`、`camwatch.events`、`camwatch.routes`、`camwatch.pet_reid`）的白名单、契约与结构；路由预检只校验不挂载。
+`--check` 除配置/依赖/存储/权重/VLM 可达性外，还按实际配置预检 `detector` / `vlm` 的 `*_IMPLS` failover 链逐成员，以及五组第三方扩展点（`camwatch.components`、`camwatch.events`、`camwatch.routes`、`camwatch.pet_reid`、`camwatch.camera_control`）的白名单、契约与结构；路由预检只校验不挂载。
 
 依赖声明与文件分工：
 - `pyproject.toml`：核心依赖与 extras 用**兼容范围**声明（`>=x,<y`，0.x 以下一 minor、`>=1.0` 以下一 major 为兼容边界，numpy 固定 `<2`），不精确钉版，便于第三方插件与宿主共享依赖环境；
 - `requirements-runtime.lock`：把兼容范围解析结果**固定为精确版本**并带 sha256 hash、universal 解析（Ubuntu/macOS、Python 3.11/3.12），仅核心运行时依赖（不含 ruff / mypy / torch / ultralytics / insightface），安装用 `pip install --require-hashes -r requirements-runtime.lock`；部署确定性由锁文件承担；
 - `requirements-dev.lock`：核心依赖 + `dev` 组（pytest / pytest-cov / coverage / ruff / mypy 等）的锁定结果，同样带 hash，CI 与本地测试用 `pip install --require-hashes -r requirements-dev.lock`；
 - `requirements.txt`：真实模式全量运行时清单（含 ultralytics/torch，Docker 镜像继续使用；torch 需按平台/CUDA 选择 wheel，不纳入 hash 锁），版本与当前运行时锁保持一致；
-- 两份锁文件由 `cd app && bash scripts/update_locks.sh` 生成（`uv pip compile`，uv 版本在 CI 固定为 `0.5.20`），`bash scripts/update_locks.sh --check` 校验漂移，CI `lint` 任务在 pyproject 改动未同步锁文件时直接失败；升级依赖即重跑该脚本、提交新锁并跑全量测试（`tests/test_coverage_gate.py` 校验每个锁版本落在声明范围内）。
+- 两份锁文件由 `cd app && bash scripts/update_locks.sh` 生成（`uv pip compile`，uv 版本在 CI 固定为 `0.14.0`），`bash scripts/update_locks.sh --check` 校验漂移，CI `lint` 任务在 pyproject 改动未同步锁文件时直接失败；升级依赖即重跑该脚本、提交新锁并跑全量测试（`tests/test_coverage_gate.py` 校验每个锁版本落在声明范围内）。
 
 包元数据按 PEP 639 声明 `license = "AGPL-3.0-only"` 与 `license-files = ["LICENSE", "NOTICE"]`：`app/LICENSE`、`app/NOTICE` 与仓库根同名文件逐字节一致（由 `tests/test_packaging_metadata.py` 守护），wheel 元数据含 `License-Expression`、`License-File`、`Project-URL`（Homepage/Repository/Issues/Documentation）与 classifiers，许可文件随 wheel 安装到 `dist-info/licenses/`；Docker 构建上下文为 `app/`，这些许可文件也会随镜像分发。
 
@@ -344,7 +345,7 @@ camwatch --check --deep                # 追加构造组件校验形状与签名
 
 - **多实现 failover（detector / vlm）**：`CAMWATCH_DETECTOR_IMPLS` / `CAMWATCH_VLM_IMPLS`（逗号分隔有序列表，与 `*_IMPL` 互斥）构建 `FailoverChain`：主实现异常/返回值违约/熔断打开时切换下一个，成员独立校验与守卫包装，失败成员跳过并记 `component_errors["<kind>:<name>"]`，全部失败回退默认实现；`/api/health` 的 `components.guards[kind]` 暴露 `mode="failover"`、`active`、`failovers` 与成员明细。
 - **运行期守卫与熔断**：组件统一包 `ComponentGuard`（`CAMWATCH_COMPONENT_GUARD_THRESHOLD=3` / `COOLDOWN_S=30` / `CLOSE_TIMEOUT_S=2`），调用后轻量校验返回值，连续失败熔断并在冷却期返回安全默认值（不误报、不阻塞主链路），`close()` 带超时保护；`components.validation` / `components.sources` / `components.guards` 可观测。
-- **插件白名单**：`CAMWATCH_PLUGIN_ALLOWLIST`（逗号分隔入口名/前缀，`*` 全放行）统一过滤 `camwatch.components`、`camwatch.events`、`camwatch.pet_reid` 与 `camwatch.routes` 四组 entry_points，`/api/health` 的 `components.allowlist` / `plugins.allowlist` 可见。
+- **插件白名单**：`CAMWATCH_PLUGIN_ALLOWLIST`（逗号分隔入口名/前缀，`*` 全放行）统一过滤 `camwatch.components`、`camwatch.events`、`camwatch.pet_reid`、`camwatch.routes` 与 `camwatch.camera_control` 五组 entry_points，`/api/health` 的 `components.allowlist` / `plugins.allowlist` 可见。
 - **按摄像头覆盖**：`Camera.component_overrides`（`{kind: impl}`）可对 `stream` / `tracker` / `clip_encoder` / `pose` / `face` / `face_gate` 按路指定已安装实现，保存摄像头时校验（非法 400），随摄像头保存并在下次 `sync`/重建时热生效；构造失败告警并回退全局实现。
 - **组件热重载**：`POST /api/admin/components/reload`（请求体 `{"impls": {"detector": "acme"}, "kinds": [...]}`，值可为字符串或列表）支持 `detector` / `vlm` / `pose` / `face` / `face_gate` / `notify_policy` / `notifier`；先原子预解析+深校验+构造全部目标，再替换引用、更新元数据、重建 worker（保留未到期冷却）并关闭旧实例；全程与 `Supervisor.sync()` / `rebuild_all()` 共用 `Supervisor.component_lock`，与并发 reload 及按路覆盖串行化；任一目标失败返回 400 且旧组件不变。`stream` / `tracker` / `clip_encoder` 走按路覆盖或重启；升级已加载的第三方包代码仍需重启进程。
 - **事件总线队列模式**：`CAMWATCH_EVENT_BUS_MODE=sync|queue`、`CAMWATCH_EVENT_BUS_MAX_QUEUE=256`、`CAMWATCH_EVENT_HANDLER_WARN_S=1.0`；`/api/health` 的 `event_bus` 暴露模式、队列深度、丢弃数、处理器耗时/错误统计，非法模式告警并退回 sync。

@@ -119,6 +119,13 @@ EXPECTED_ROUTES: set[tuple[str, str]] = {
     ("POST", "/api/auth/login"),
     ("POST", "/api/auth/logout"),
     ("POST", "/api/auth/change-password"),
+    # 多品牌云台控制（camwatch.camera_control）
+    ("GET", "/api/camera-control/drivers"),
+    ("GET", "/api/camera-control/cameras/{camera_id}"),
+    ("POST", "/api/camera-control/cameras/{camera_id}/move"),
+    ("POST", "/api/camera-control/cameras/{camera_id}/stop"),
+    ("POST", "/api/camera-control/cameras/{camera_id}/presets"),
+    ("POST", "/api/camera-control/cameras/{camera_id}/home"),
 }
 
 
@@ -136,13 +143,13 @@ def _route_snapshot() -> set[tuple[str, str]]:
 
 
 def test_contract_route_registry() -> None:
-    """路由清单：83 个端点的 (method, path) 完整且不变。"""
+    """路由清单：89 个端点的 (method, path) 完整且不变。"""
     snap = _route_snapshot()
     missing = EXPECTED_ROUTES - snap
     extra = snap - EXPECTED_ROUTES
     assert not missing, f"路由表中缺少端点: {sorted(missing)}"
     assert not extra, f"出现未登记的新路由（确认后更新基线）: {sorted(extra)}"
-    assert len(snap) == 83, f"端点总数应为 83，实际 {len(snap)}"
+    assert len(snap) == 89, f"端点总数应为 89，实际 {len(snap)}"
 
 
 # --------------------------------------------------------------------------- 响应结构快照

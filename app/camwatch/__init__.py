@@ -12,6 +12,8 @@
   - 挂载第三方 REST 路由与前端面板：entry_points 组 ``camwatch.routes``，
     见 ``camwatch.api.plugin_routes``；
   - 宠物个体 re-ID：entry_points 组 ``camwatch.pet_reid``，见 ``camwatch.pets``；
+  - 多品牌摄像头云台控制：entry_points 组 ``camwatch.camera_control``，
+    并发加载各品牌/型号驱动，按摄像头分别匹配，见 ``camwatch.camera_control``；
   - 插件私有配置：``CAMWATCH_PLUGIN_<NAME>_<KEY>``，经 ``camwatch.plugins.plugin_config`` 读取；
   - 修改预置规则、提示词与 VLM 输出契约：``camwatch.rule_specs``（唯一事实来源）；
   - 接入其它存储后端：实现 ``camwatch.storage.protocols`` 的域协议，经

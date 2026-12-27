@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import shutil
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -10,7 +11,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import Response
 from pydantic import BaseModel
 
-from ...models import Camera, CameraBase
+from ...models import Camera, CameraBase, OnvifDeviceInfo, now_iso
 from ...streaming.source import VideoStream, resolve_url
 from ..state import StateDep
 from ._common import _merge, _touch
@@ -75,6 +76,34 @@ def _validate_component_overrides(overrides: Any) -> None:
         raise HTTPException(400, f"组件覆盖非法: {exc}") from exc
 
 
+def _enrich_onvif_info_async(cam: Camera, st: Any) -> None:
+    """保存摄像头后后台尽力读取 ONVIF 设备信息并入库（供品牌/型号控制驱动精确匹配）。
+
+    不阻塞摄像头保存与管道 sync；设备不可达、无凭据或非 ONVIF 时静默跳过，
+    用户仍可在摄像头管理页手动点「设备信息」重新获取。
+    """
+    if st.stub or not cam.pull_url or cam.onvif_info:
+        return
+
+    def _run() -> None:
+        from ...discovery import fetch_device_info_for_camera
+
+        found = fetch_device_info_for_camera(cam, timeout_s=2.0)
+        if found is None:
+            return
+        raw, xaddr = found
+        fresh = st.db.get_camera(cam.id)
+        if fresh is not None and fresh.onvif_info is None:
+            fresh.onvif_info = OnvifDeviceInfo(**raw, xaddr=xaddr, fetched_at=now_iso())
+            st.db.save_camera(fresh)
+            logger.info(
+                "已自动获取摄像头 %s 的设备信息: %s %s",
+                cam.id, raw.get("manufacturer", ""), raw.get("model", ""),
+            )
+
+    threading.Thread(target=_run, name=f"onvif-info-{cam.id}", daemon=True).start()
+
+
 @router.post("/cameras", response_model=Camera)
 def create_camera(payload: CameraBase, st: StateDep) -> Camera:
     _validate_camera_rules(payload.rules)
@@ -87,6 +116,7 @@ def create_camera(payload: CameraBase, st: StateDep) -> Camera:
             cam.pull_url, cam.source_type, st.settings.media_rtsp_base, cam.ingest_path
         )
     st.db.save_camera(cam)
+    _enrich_onvif_info_async(cam, st)
     st.supervisor.sync()
     return cam
 
@@ -110,7 +140,9 @@ def update_camera(camera_id: str, payload: dict[str, Any], st: StateDep) -> Came
         cam.pull_url = resolve_url(
             cam.pull_url, cam.source_type, st.settings.media_rtsp_base, cam.ingest_path
         )
-    st.db.save_camera(_touch(cam))
+    cam = _touch(cam)
+    st.db.save_camera(cam)
+    _enrich_onvif_info_async(cam, st)
     st.supervisor.sync()   # 签名变化会重建 worker，实现热更新
     return cam
 

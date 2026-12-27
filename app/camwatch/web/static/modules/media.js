@@ -1,5 +1,6 @@
 /* 媒体交互：证据/录像/实时监控弹窗与 HLS/快照回退逻辑。 */
 import { $, S, api, authHeaders, lazyLoadImages, toast, handleUnauthorized } from './core.js';
+import { loadLiveControls, unloadLiveControls } from './camera_control.js';
 
 /* 证据图也走鉴权接口：用 fetch+blob，避免把令牌拼进 URL 泄漏到日志 */
 export function fillEvidenceImages() {
@@ -237,6 +238,7 @@ export function openLiveStream(cameraId) {
   liveStatus('连接中…', false);
   S.liveCameraId = cameraId;
   $('liveModal').classList.add('on');
+  loadLiveControls(cameraId);
   const url = cameraHlsUrl(cam);
   if (url) {
     const video = $('liveVideo');
@@ -256,6 +258,7 @@ export function openLiveStream(cameraId) {
 }
 
 export function closeLiveModal() {
+  unloadLiveControls();
   clearInterval(S.liveTimer);
   S.liveTimer = null;
   S.liveCameraId = null;

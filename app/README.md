@@ -30,6 +30,7 @@ OpenCV 拉流取帧 → YOLO 关联物检测 → 确定性初筛（姿态 / 人�
 | 水浸/门窗传感器 HTTP/MQTT 输入与 VLM 融合 | 已实现（可选 `SensorRepository` 仓储能力；`POST /api/sensors/events` 或 MQTT 订阅，active 强制复核/覆盖未命中、冲突标注；默认融合开、MQTT 订阅默认关） |
 | 其它传感器协议直连 | 未实现（可经 Zigbee/Z-Wave/HA 转 MQTT 发布到 `<topic_prefix>/<space_id>/<sensor_id>`） |
 | Home Assistant 原生集成 | 已实现（可选，默认关：MQTT Discovery 暴露传感器 `binary_sensor` 与事件 `event` 实体并支持 `POST /api/ha/discovery/refresh`；内置 `notifier.ha` 调用 HA REST 服务通知；不提供 HACS custom component） |
+| 多品牌摄像头云台控制 | 已实现：`camwatch.camera_control` 扩展点并发加载各品牌/型号控制插件，按摄像头分别匹配；实时监控弹窗按驱动能力渲染方向键/停止/预置点/归位；包内默认实现 `camwatch/camera_control/dh_camera_control.py`（DH-E6A-5M Pro ONVIF PTZ，作为大华品牌默认控制方式） |
 | 7×24 连续录像、多用户/角色/HTTPS/CSRF、凭据加密、人脸活体 | 未内置 / 未实现（连续录像可另开 MediaMTX 录像） |
 
 完整状态表见 [docs/OVERVIEW_AND_DEPLOY.md §2](docs/OVERVIEW_AND_DEPLOY.md)。
@@ -63,7 +64,7 @@ CAMWATCH_STUB=1 python -m camwatch.cli
 cd app
 source .venv/bin/activate
 ollama pull qwen2.5vl:7b                 # 或任意 OpenAI 兼容 VLM
-python -m camwatch.cli --check           # 依赖 / 权重 / 人脸组件 / VLM 可达性 / failover 链与四组插件扩展点自检（加 --deep 构造组件并校验形状/签名）
+python -m camwatch.cli --check           # 依赖 / 权重 / 人脸组件 / VLM 可达性 / failover 链与五组插件扩展点自检（加 --deep 构造组件并校验形状/签名）
 python -m camwatch.cli --port 8080       # 默认只监听 127.0.0.1
 ```
 
@@ -81,7 +82,7 @@ camwatch --check                       # 与 python -m camwatch.cli --check 等�
 camwatch
 ```
 
-`pyproject.toml` 以兼容范围（`>=x,<y`）声明依赖而不精确钉版，便于与第三方插件共享依赖环境；可复现的精确版本由带 hash 的锁文件保证：`requirements-runtime.lock`（核心运行时，不含重依赖）与 `requirements-dev.lock`（核心 + pytest/ruff/mypy，CI 使用），二者由 `scripts/update_locks.sh` 生成并固定解析结果（`--check` 校验漂移）。`requirements.txt` 保留为真实模式全量运行时依赖清单（含 ultralytics/torch，Docker 使用，版本与当前锁一致）。十类组件（detector/vlm/pose/face/notifier/face_gate/notify_policy + 1.2 新增的 stream/tracker/clip_encoder）可按 `CAMWATCH_<KIND>_IMPL` 经 `camwatch/registry.py` 与 `camwatch.plugins` 公开契约扩展（指南见 [docs/PLUGIN_DEVELOPMENT.md](docs/PLUGIN_DEVELOPMENT.md)），其中 `face_gate` 为人脸门控判定策略（默认 `three_band`）、`notify_policy` 为通知策略（默认 `default`：静默/去重/摘要），`notifier` 另支持多通道广播 `CAMWATCH_NOTIFIER_IMPLS`（内置通道 `mqtt` 与新增 `ha`）；契约 1.5 新增 `CAMWATCH_DETECTOR_IMPLS`/`CAMWATCH_VLM_IMPLS` 多实现 failover、运行期 `ComponentGuard` 返回值校验与熔断、`CAMWATCH_PLUGIN_ALLOWLIST` 插件白名单（统一过滤 `camwatch.components` / `camwatch.events` / `camwatch.pet_reid` / `camwatch.routes`）、`Camera.component_overrides` 按摄像头覆盖，以及 `POST /api/admin/components/reload` 组件热重载；第三方插件路由通过 `camwatch.routes` entry_points 挂到 `/api/plugins/<name>`（可带前端面板），事件落库后可从 `camwatch.events` entry_points 订阅（`<event>.<name>`，契约 1.4，`/api/health` 的 `plugins.event_subscribers` / `event_errors` 可观测，`camwatch --check` 预检），宠物个体 re-ID 可注册 `camwatch.pet_reid` entry_points（`CAMWATCH_PET_REID_IMPL=<name>`，默认物种级），主仓内新路由域放入 `camwatch/api/routes/` 即自动发现。
+`pyproject.toml` 以兼容范围（`>=x,<y`）声明依赖而不精确钉版，便于与第三方插件共享依赖环境；可复现的精确版本由带 hash 的锁文件保证：`requirements-runtime.lock`（核心运行时，不含重依赖）与 `requirements-dev.lock`（核心 + pytest/ruff/mypy，CI 使用），二者由 `scripts/update_locks.sh` 生成并固定解析结果（`--check` 校验漂移）。`requirements.txt` 保留为真实模式全量运行时依赖清单（含 ultralytics/torch，Docker 使用，版本与当前锁一致）。十类组件（detector/vlm/pose/face/notifier/face_gate/notify_policy + 1.2 新增的 stream/tracker/clip_encoder）可按 `CAMWATCH_<KIND>_IMPL` 经 `camwatch/registry.py` 与 `camwatch.plugins` 公开契约扩展（指南见 [docs/PLUGIN_DEVELOPMENT.md](docs/PLUGIN_DEVELOPMENT.md)），其中 `face_gate` 为人脸门控判定策略（默认 `three_band`）、`notify_policy` 为通知策略（默认 `default`：静默/去重/摘要），`notifier` 另支持多通道广播 `CAMWATCH_NOTIFIER_IMPLS`（内置通道 `mqtt` 与新增 `ha`）；契约 1.5 新增 `CAMWATCH_DETECTOR_IMPLS`/`CAMWATCH_VLM_IMPLS` 多实现 failover、运行期 `ComponentGuard` 返回值校验与熔断、`CAMWATCH_PLUGIN_ALLOWLIST` 插件白名单（统一过滤 `camwatch.components` / `camwatch.events` / `camwatch.pet_reid` / `camwatch.routes` / `camwatch.camera_control`）、`Camera.component_overrides` 按摄像头覆盖，以及 `POST /api/admin/components/reload` 组件热重载；第三方插件路由通过 `camwatch.routes` entry_points 挂到 `/api/plugins/<name>`（可带前端面板），事件落库后可从 `camwatch.events` entry_points 订阅（`<event>.<name>`，契约 1.4，`/api/health` 的 `plugins.event_subscribers` / `event_errors` 可观测，`camwatch --check` 预检），宠物个体 re-ID 可注册 `camwatch.pet_reid` entry_points（`CAMWATCH_PET_REID_IMPL=<name>`，默认物种级），多品牌云台控制驱动可注册 `camwatch.camera_control` entry_points（全部并发加载、按品牌/型号分别匹配，实时监控弹窗渲染控制条；包内默认实现见 `camwatch/camera_control/dh_camera_control.py`），主仓内新路由域放入 `camwatch/api/routes/` 即自动发现。
 
 ### 一键部署（Docker Compose：应用 + MediaMTX + Ollama + 可选 MQTT）
 

@@ -27,13 +27,20 @@
 ``registry.check_contract`` 与 ``registry.check_shape`` 双重校验，不兼容的插件不会被装配。
 
 除组件外，宿主还提供 ``camwatch.events``（事件订阅）、``camwatch.routes``（REST 路由与
-前端面板）、``camwatch.pet_reid``（宠物个体 re-ID）三组 entry_points；插件私有配置通过
+前端面板）、``camwatch.pet_reid``（宠物个体 re-ID）、``camwatch.camera_control``（多品牌
+云台控制驱动）五组 entry_points；插件私有配置通过
 ``CAMWATCH_PLUGIN_<NAME>_<KEY>`` 与 ``plugin_config`` 读取。各组约定见 ``camwatch.__init__``
 与 ``docs/PLUGIN_DEVELOPMENT.md``。
 """
 
 from __future__ import annotations
 
+from ..camera_control import ENTRY_POINT_GROUP as CAMERA_CONTROL_ENTRY_POINT_GROUP
+from ..camera_control import (
+    CameraControlContext,
+    CameraControlDriver,
+)
+from ..camera_control import normalize_key as normalize_control_key
 from ..contracts import (
     COMPONENT_KINDS,
     FACE_LIBRARY_METHODS,
@@ -75,6 +82,24 @@ from ..contracts import (
     decision_from_rt,
     supports_face_library,
 )
+from ..discovery import (
+    NS_SOAP,
+    NS_TDS,
+    NS_TRT,
+    NS_TRT2,
+    NS_TT,
+    NS_WSSE,
+    NS_WSU,
+    onvif_targets_from_pull_url,
+)
+from ..discovery import _is_auth_error as is_auth_error
+from ..discovery import _local as xml_local
+from ..discovery import _parse_profiles as parse_profiles
+from ..discovery import _parse_services as parse_services
+from ..discovery import _post_soap as post_soap
+from ..discovery import _soap_envelope as soap_envelope
+from ..discovery import _ws_security_header as ws_security_header
+from ..discovery import build_get_profiles_xml as get_profiles_xml
 from ..registry import CONTRACT_VERSION, Factory
 from .config import PLUGIN_ENV_PREFIX, PluginConfig, plugin_config, plugin_env_key
 
@@ -94,4 +119,9 @@ __all__ = [
     "StreamSource", "ConfigurableStreamSource", "StreamHealthConfig",
     "Tracker", "ClipEncoder",
     "PetObservationView", "PetIdentityResolver",
+    "CAMERA_CONTROL_ENTRY_POINT_GROUP", "CameraControlContext", "CameraControlDriver",
+    "normalize_control_key",
+    "NS_SOAP", "NS_TDS", "NS_TRT", "NS_TRT2", "NS_TT", "NS_WSSE", "NS_WSU",
+    "is_auth_error", "xml_local", "parse_profiles", "parse_services", "post_soap",
+    "soap_envelope", "ws_security_header", "get_profiles_xml", "onvif_targets_from_pull_url",
 ]
