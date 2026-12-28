@@ -51,7 +51,7 @@ pip install -r requirements.txt
 cp .env.example .env
 ```
 
-依赖版本固定在 `requirements.txt`（与 `requirements-runtime.lock` 当前锁定版本一致）：fastapi 0.115.14、uvicorn 0.34.3、pydantic 2.14.4、opencv-python-headless 4.11.0.86、numpy 1.26.4、ultralytics 8.3.70、httpx 0.28.1；`pyproject.toml` 中以兼容范围（`>=x,<y`）声明，精确版本由锁文件固定。
+依赖版本固定在 `requirements.txt`（与两份锁重合的包版本一致）：fastapi 0.115.14、uvicorn 0.34.3、pydantic 2.14.4、opencv-python-headless 4.14.0.94、numpy 2.5.5（Python 3.11 由锁解析为 2.4.6）、ultralytics 8.4.264、lapx 0.13.1、httpx 0.28.1、insightface 0.7.3、onnxruntime 1.20.1、pillow-heif 1.9.0，以及 pytest 9.2.0 / pytest-cov 7.1.0 / coverage 7.18.1 / pillow 13.0.0 / ruff 0.17.8 / mypy 2.5.0；`pip install -r requirements.txt` 一条命令装齐，无需再单独安装人脸/HEIC/测试依赖。`pyproject.toml` 中以兼容范围（`>=x,<y`）声明，精确版本由锁文件与全量清单固定。numpy 2.x 与 ultralytics 8.4.x 是为兼容 insightface 传递依赖（`numpy>=2.1`）而统一调整的版本口径（2026-12-28）。
 
 > 二次开发可用标准包安装：`pip install -e .`（核心）或 `pip install -e ".[vision,notify]"` / `".[face]"` / `".[dev]"`，之后直接运行 `camwatch --check`。组件扩展（替换 detector 等）见 `camwatch/registry.py` 与 [`OVERVIEW_AND_DEPLOY.md` §6.1](OVERVIEW_AND_DEPLOY.md#61-安装)。
 

@@ -12,7 +12,7 @@ Copyright (c) 2026 camwatch contributors.
 
 1. Ultralytics（AGPL-3.0）—— 强传染性上游依赖
 ------------------------------------------------
-组件：ultralytics 8.3.70（YOLO 检测 / 姿态估计，以及其内置的 ByteTrack 跟踪）
+组件：ultralytics 8.4.264（YOLO 检测 / 姿态估计，以及其内置的 ByteTrack 跟踪）
 来源：https://github.com/ultralytics/ultralytics
 许可：GNU Affero General Public License v3.0（AGPL-3.0，全文见 LICENSE）
 
@@ -77,8 +77,8 @@ fastapi                  0.115.6      MIT
 uvicorn[standard]        0.34.0       BSD-3-Clause
 pydantic                 2.10.4       MIT
 tzdata                   2024.2       Apache-2.0
-opencv-python-headless   4.10.0.84    Apache-2.0
-numpy                    1.26.4       BSD-3-Clause
+opencv-python-headless   4.14.0.94    Apache-2.0
+numpy                    2.5.5        BSD-3-Clause
 httpx                    0.28.1       BSD-3-Clause
 pillow                   13.0.0       MIT-CMU
 pillow-heif              1.9.0        BSD-3-Clause

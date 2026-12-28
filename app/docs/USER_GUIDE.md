@@ -140,7 +140,7 @@ CAMWATCH_STUB=1 python -m camwatch.cli
 
 ### 4.1 环境与依赖
 
-- 常开的 macOS / Linux 主机，Python **3.11 或 3.12**（`pyproject.toml` 约束 `>=3.11,<3.13`；`numpy<2`（锁 1.26.4）无 3.13 预编译 wheel，勿用系统默认 3.13）；建议 16 GB 内存（本地 7B 视觉模型较吃内存）。
+- 常开的 macOS / Linux 主机，Python **3.11 或 3.12**（`pyproject.toml` 约束 `>=3.11,<3.13`；numpy 2.x 在 3.11/3.12 均有预编译 wheel，3.13 下 `ultralytics` / `torch` / `insightface` 等重依赖未验证，勿用系统默认 3.13）；建议 16 GB 内存（本地 7B 视觉模型较吃内存）。
 - 摄像头与主机网络可达，优先 H.264 编码。
 - 依赖固定在 `requirements.txt`（`pyproject.toml` 以兼容范围 `>=x,<y` 声明核心与 `vision` / `face` / `notify` / `dev` 分组，便于与第三方插件共享环境；精确版本由带 hash 的跨平台锁 `requirements-runtime.lock` / `requirements-dev.lock` 固定）：
 
@@ -149,12 +149,12 @@ CAMWATCH_STUB=1 python -m camwatch.cli
 | fastapi | 0.115.14 | 管理 REST API + 静态页面 |
 | uvicorn[standard] | 0.34.3 | ASGI 服务器 |
 | pydantic | 2.14.4 | 配置与领域模型校验 |
-| opencv-python-headless | 4.11.0.86 | 拉流、取帧、JPEG 编码 |
-| numpy | 1.26.4 | 帧数组运算 |
-| ultralytics | 8.3.70 | YOLO 检测（额外安装 torch/torchvision） |
+| opencv-python-headless | 4.14.0.94 | 拉流、取帧、JPEG 编码 |
+| numpy | 2.5.5 | 帧数组运算（Python 3.11 由锁文件解析为 2.4.6） |
+| ultralytics | 8.4.264 | YOLO 检测（额外安装 torch/torchvision；8.3.70 限制 `numpy<=2.1.1`） |
 | httpx | 0.28.1 | 调 OpenAI 兼容 VLM |
 
-可选：`insightface==0.7.3` + `onnxruntime==1.20.1`（陌生人家人库比对）。
+可选：`insightface==0.7.3` + `onnxruntime==1.20.1`（陌生人家人库比对）。其传递依赖（scipy / tifffile / ml_dtypes / contourpy）要求 `numpy>=2.1`，因此核心依赖统一锁定 numpy 2.x；2026-12-28 由 numpy 1.26.4 迁至 2.x、ultralytics 由 8.3.70 迁至 8.4.264，消除与可选 face 依赖链的冲突。
 
 ```bash
 cd app
@@ -166,7 +166,7 @@ python -c "import cv2, fastapi, pydantic, ultralytics, httpx; print('deps ok')"
 ```
 
 > 有 NVIDIA GPU 时，先按 PyTorch 官方指引装好 CUDA 版 torch/torchvision，再执行 pip install，避免被覆盖为 CPU 版。Apple Silicon 目前用 `CAMWATCH_YOLO_DEVICE=cpu`。
-> 仅跑测试/CI 可改用 `pip install --require-hashes -r requirements-dev.lock`（轻量依赖，含 ruff / mypy 静态检查，不含 torch / ultralytics / insightface）；核心运行时可用 `pip install --require-hashes -r requirements-runtime.lock`；二次开发与扩展组件见 [4.6](#46-二次开发可安装包与组件扩展)。
+> 仅跑测试/CI 可改用 `pip install --require-hashes -r requirements-dev.lock`（轻量依赖，含 ruff / mypy 静态检查，不含 torch / ultralytics / insightface）；核心运行时可用 `pip install --require-hashes -r requirements-runtime.lock`。带 `--require-hashes` 的锁安装仅用于干净的测试/CI 环境，不要在已装可选重依赖（insightface / ultralytics / torch）的真实运行 venv 上直接执行，以免锁版本覆盖现场依赖；二次开发与扩展组件见 [4.6](#46-二次开发可安装包与组件扩展)。
 
 ### 4.2 配置 `.env`
 
@@ -332,7 +332,7 @@ pip install -e ".[dev]"                # 可选：pytest / ruff / mypy 等开发
 camwatch --check                       # 与 python -m camwatch.cli --check 等价
 ```
 
-`requirements.txt` 是真实模式全量运行时依赖清单（含 ultralytics/torch，不含 ruff / mypy，Docker 使用）；`requirements-runtime.lock` 与 `requirements-dev.lock` 是由 `pyproject.toml` 经 `scripts/update_locks.sh` 生成的带 hash 跨平台锁（前者仅核心运行时，后者含 `dev` 组，供本地测试与 CI `--require-hashes` 安装）；版本号统一取自 `camwatch/__init__.py` 的 `__version__`。
+`requirements.txt` 是全量依赖清单（含 ultralytics/torch、insightface/onnxruntime、pillow-heif 与 pytest / ruff / mypy，`pip install -r requirements.txt` 一条命令装齐，现场与 Docker 使用）；`requirements-runtime.lock` 与 `requirements-dev.lock` 是由 `pyproject.toml` 经 `scripts/update_locks.sh` 生成的带 hash 跨平台锁（前者仅核心运行时，后者含 `dev` 组，供本地测试与 CI `--require-hashes` 安装）；版本号统一取自 `camwatch/__init__.py` 的 `__version__`。
 
 替换组件无需修改宿主代码：`camwatch/registry.py` 先查内置实现，再查 `importlib.metadata.entry_points(group="camwatch.components")`，注册名约定为 `<kind>.<name>`。支持 `detector` / `vlm` / `pose` / `face` / `notifier` / `face_gate` / `notify_policy` 七类算法组件（工厂签名 `(settings) -> 组件实例`）与 `stream` / `tracker` / `clip_encoder` 三类结构组件（工厂签名分别为 `(settings, camera)` 与 `(settings, path, width, height, fps)`，见 `PLUGIN_DEVELOPMENT.md` §3）。其中 `face_gate` 是人脸门控判定策略（`decide(ctx)`，默认 `three_band`），与 `face` 识别器相互独立；`notify_policy` 是通知策略（`decide(incident, policy)`，默认 `default` 实现静默/去重/摘要），与 `notifier` 发布通道正交；公开契约见 `camwatch.plugins`（开发指南见 [PLUGIN_DEVELOPMENT.md](PLUGIN_DEVELOPMENT.md)）。第三方包声明：
 

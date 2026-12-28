@@ -36,6 +36,15 @@ jobs:
         run: |
           python -m pip install "uv==0.14.0"
           bash scripts/update_locks.sh --check
+      # 核心锁不含 vision/face 可选依赖，单独解析全部 extras 以校验与 core 版本无冲突
+      - name: Check optional extras resolve together
+        working-directory: app
+        run: |
+          out="$(mktemp)"
+          for py in 3.11 3.12; do
+            uv pip compile pyproject.toml --extra vision --extra face --extra notify --extra dev \
+              --python-version "$py" --quiet --output-file "$out"
+          done
       - run: ruff check .
         working-directory: app
       - run: mypy camwatch

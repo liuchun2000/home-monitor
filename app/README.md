@@ -62,11 +62,14 @@ CAMWATCH_STUB=1 python -m camwatch.cli
 
 ```bash
 cd app
-source .venv/bin/activate
+python3.12 -m venv .venv && source .venv/bin/activate   # 需 Python 3.11/3.12，勿用系统默认 3.13
+pip install -r requirements.txt          # 一条命令装齐：YOLO/torch、人脸比对、HEIC 解码与开发测试工具
 ollama pull qwen2.5vl:7b                 # 或任意 OpenAI 兼容 VLM
 python -m camwatch.cli --check           # 依赖 / 权重 / 人脸组件 / VLM 可达性 / failover 链与五组插件扩展点自检（加 --deep 构造组件并校验形状/签名）
 python -m camwatch.cli --port 8080       # 默认只监听 127.0.0.1
 ```
+
+`requirements.txt` 已包含 `insightface==0.7.3`、`onnxruntime==1.20.1`、`pillow-heif==1.9.0` 与 `pytest` / `ruff` / `mypy`，无需再单独安装；`buffalo_l` 模型许可限制见 [NOTICE](NOTICE) 第 3 节。仅需核心运行时（演示/插件宿主）时用 `pip install -e .`，此时人脸组件显式判为不可用并退回纯 VLM。
 
 最小 `.env` 与摄像头/模型准备见 [docs/OVERVIEW_AND_DEPLOY.md §6、§9](docs/OVERVIEW_AND_DEPLOY.md)。
 
@@ -82,7 +85,7 @@ camwatch --check                       # 与 python -m camwatch.cli --check 等�
 camwatch
 ```
 
-`pyproject.toml` 以兼容范围（`>=x,<y`）声明依赖而不精确钉版，便于与第三方插件共享依赖环境；可复现的精确版本由带 hash 的锁文件保证：`requirements-runtime.lock`（核心运行时，不含重依赖）与 `requirements-dev.lock`（核心 + pytest/ruff/mypy，CI 使用），二者由 `scripts/update_locks.sh` 生成并固定解析结果（`--check` 校验漂移）。`requirements.txt` 保留为真实模式全量运行时依赖清单（含 ultralytics/torch，Docker 使用，版本与当前锁一致）。十类组件（detector/vlm/pose/face/notifier/face_gate/notify_policy + 1.2 新增的 stream/tracker/clip_encoder）可按 `CAMWATCH_<KIND>_IMPL` 经 `camwatch/registry.py` 与 `camwatch.plugins` 公开契约扩展（指南见 [docs/PLUGIN_DEVELOPMENT.md](docs/PLUGIN_DEVELOPMENT.md)），其中 `face_gate` 为人脸门控判定策略（默认 `three_band`）、`notify_policy` 为通知策略（默认 `default`：静默/去重/摘要），`notifier` 另支持多通道广播 `CAMWATCH_NOTIFIER_IMPLS`（内置通道 `mqtt` 与新增 `ha`）；契约 1.5 新增 `CAMWATCH_DETECTOR_IMPLS`/`CAMWATCH_VLM_IMPLS` 多实现 failover、运行期 `ComponentGuard` 返回值校验与熔断、`CAMWATCH_PLUGIN_ALLOWLIST` 插件白名单（统一过滤 `camwatch.components` / `camwatch.events` / `camwatch.pet_reid` / `camwatch.routes` / `camwatch.camera_control`）、`Camera.component_overrides` 按摄像头覆盖，以及 `POST /api/admin/components/reload` 组件热重载；第三方插件路由通过 `camwatch.routes` entry_points 挂到 `/api/plugins/<name>`（可带前端面板），事件落库后可从 `camwatch.events` entry_points 订阅（`<event>.<name>`，契约 1.4，`/api/health` 的 `plugins.event_subscribers` / `event_errors` 可观测，`camwatch --check` 预检），宠物个体 re-ID 可注册 `camwatch.pet_reid` entry_points（`CAMWATCH_PET_REID_IMPL=<name>`，默认物种级），多品牌云台控制驱动可注册 `camwatch.camera_control` entry_points（全部并发加载、按品牌/型号分别匹配，实时监控弹窗渲染控制条；包内默认实现见 `camwatch/camera_control/dh_camera_control.py`），主仓内新路由域放入 `camwatch/api/routes/` 即自动发现。
+`pyproject.toml` 以兼容范围（`>=x,<y`）声明依赖而不精确钉版，便于与第三方插件共享依赖环境；可复现的精确版本由带 hash 的锁文件保证：`requirements-runtime.lock`（核心运行时，不含重依赖）与 `requirements-dev.lock`（核心 + pytest/ruff/mypy，CI 使用），二者由 `scripts/update_locks.sh` 生成并固定解析结果（`--check` 校验漂移）。`requirements.txt` 是现场与 Docker 的全量依赖清单（含 ultralytics/torch、insightface/onnxruntime、pillow-heif 与 dev 测试工具，版本与两份锁一致），`pip install -r requirements.txt` 一条命令装齐。十类组件（detector/vlm/pose/face/notifier/face_gate/notify_policy + 1.2 新增的 stream/tracker/clip_encoder）可按 `CAMWATCH_<KIND>_IMPL` 经 `camwatch/registry.py` 与 `camwatch.plugins` 公开契约扩展（指南见 [docs/PLUGIN_DEVELOPMENT.md](docs/PLUGIN_DEVELOPMENT.md)），其中 `face_gate` 为人脸门控判定策略（默认 `three_band`）、`notify_policy` 为通知策略（默认 `default`：静默/去重/摘要），`notifier` 另支持多通道广播 `CAMWATCH_NOTIFIER_IMPLS`（内置通道 `mqtt` 与新增 `ha`）；契约 1.5 新增 `CAMWATCH_DETECTOR_IMPLS`/`CAMWATCH_VLM_IMPLS` 多实现 failover、运行期 `ComponentGuard` 返回值校验与熔断、`CAMWATCH_PLUGIN_ALLOWLIST` 插件白名单（统一过滤 `camwatch.components` / `camwatch.events` / `camwatch.pet_reid` / `camwatch.routes` / `camwatch.camera_control`）、`Camera.component_overrides` 按摄像头覆盖，以及 `POST /api/admin/components/reload` 组件热重载；第三方插件路由通过 `camwatch.routes` entry_points 挂到 `/api/plugins/<name>`（可带前端面板），事件落库后可从 `camwatch.events` entry_points 订阅（`<event>.<name>`，契约 1.4，`/api/health` 的 `plugins.event_subscribers` / `event_errors` 可观测，`camwatch --check` 预检），宠物个体 re-ID 可注册 `camwatch.pet_reid` entry_points（`CAMWATCH_PET_REID_IMPL=<name>`，默认物种级），多品牌云台控制驱动可注册 `camwatch.camera_control` entry_points（全部并发加载、按品牌/型号分别匹配，实时监控弹窗渲染控制条；包内默认实现见 `camwatch/camera_control/dh_camera_control.py`），主仓内新路由域放入 `camwatch/api/routes/` 即自动发现。
 
 ### 一键部署（Docker Compose：应用 + MediaMTX + Ollama + 可选 MQTT）
 
@@ -110,7 +113,7 @@ docker compose -f deploy/docker-compose.yml --env-file .env up -d --build
 app/
 ├── README.md                本入口
 ├── pyproject.toml           可安装包定义与可选依赖组（core/vision/face/notify/dev）
-├── requirements.txt         真实模式全量运行时依赖清单（含 ultralytics/torch，Docker 使用）
+├── requirements.txt         全量依赖清单（运行时 + 人脸比对 + HEIC + 开发测试工具）
 ├── requirements-runtime.lock 核心运行时依赖锁（带 hash，跨平台 universal）
 ├── requirements-dev.lock    核心 + 开发/测试/CI 依赖锁（带 hash，跨平台 universal）
 ├── .env.example             全量配置模板（含注释）
@@ -147,7 +150,8 @@ app/
 
 ```bash
 cd app
-.venv/bin/python -m pip install --require-hashes -r requirements-dev.lock   # 开发/测试依赖（带 hash）
+# 开发/测试依赖（带 hash）；仅用于干净的测试/CI 环境，现场运行 venv 直接用 requirements.txt 装齐
+.venv/bin/python -m pip install --require-hashes -r requirements-dev.lock
 .venv/bin/python -m pytest -q
 .venv/bin/python -m ruff check .
 .venv/bin/python -m mypy camwatch

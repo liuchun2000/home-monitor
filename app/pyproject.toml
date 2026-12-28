@@ -26,22 +26,24 @@ classifiers = [
     "Topic :: Multimedia :: Video",
     "Topic :: Security",
 ]
-# numpy==1.26.4 / opencv-python-headless==4.10.0.84 无 Python 3.13 的预编译 wheel，
-# 在 3.13 上会退化为源码编译并失败，因此显式限制上限
+# Python 3.13 下 ultralytics / torch / insightface 等重依赖尚未验证（insightface 含 Cython 扩展），
+# 因此显式限制上限；numpy 2.x 在 3.11/3.12 均有预编译 wheel
 requires-python = ">=3.11,<3.13"
 # 依赖声明采用「兼容范围」而非精确钉版：作为可被 pip install 的插件宿主，
 # 第三方插件可与宿主共享依赖环境而不被单一补丁版本锁死。
 # 可复现的确定性由锁文件保证（requirements-dev.lock / requirements-runtime.lock，
 # 由 scripts/update_locks.sh 从本文件生成，CI 用 --check 校验漂移；部署按锁定版本安装）。
 # 上限按语义化兼容边界：0.x 以下一 minor 为界，>=1.0 以下一 major 为界；
-# numpy 固定 <2（opencv 4.x 仅支持 1.x）。
+# numpy 固定 2.x：opencv 4.x 与 ultralytics 8.4.x 均支持 NumPy 2，且 insightface 传递依赖
+# （scipy/tifffile/ml_dtypes/contourpy）要求 numpy>=2.1，上界 <2.8 对齐 scipy。
+# 2026-12-28 由 <2 迁至 2.x，消除与可选 face 依赖链冲突；ultralytics 同步升至 8.4.264。
 dependencies = [
     "fastapi>=0.115.6,<0.116",
     "uvicorn[standard]>=0.34.0,<0.35",
     "pydantic>=2.10.4,<3",
     "tzdata>=2024.2",
     "opencv-python-headless>=4.10.0.84,<5",
-    "numpy>=1.26.4,<2",
+    "numpy>=2.1,<2.8",
     "httpx>=0.28.1,<0.29",
     "pillow-heif>=1.9.0,<1.10",
 ]
