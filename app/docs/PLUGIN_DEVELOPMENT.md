@@ -175,6 +175,52 @@ debug = cfg.get_bool("debug", False)
 
 探测方式为按方法可调用性检查（`camwatch.zones.has_zone_repository`、`camwatch.sensors.has_sensor_repository` 等），不要求继承；内置 SQLite `Database` 三个能力均实现（schema v6）。区域 ROI 裁剪与规则状态持久化、传感器融合本身不含第三方扩展点：需要自定义裁剪/状态逻辑时，通过 `CameraWorker` 注入或自定义存储实现即可。
 
+### 3.3 替换人脸识别模型
+
+先区分两个容易混淆的目录：`CAMWATCH_FACE_DIR`（默认 `data/known_faces`）是**家人照片库**，按姓名分子目录存放参考照；模型权重目录由具体识别引擎决定，宿主不统一管理。替换模型有两条路径，按是否继续使用 insightface 选择。
+
+#### 路径 A：仅更换 insightface 权重模型
+
+仍使用 `insightface` + `onnxruntime`，只换预训练权重（如 `buffalo_s`、`antelopev2`）：
+
+1. **依赖与代码**：均无需改动。默认 insightface 实现以 `FaceAnalysis(name=settings.face_model, providers=["CPUExecutionProvider"])` 懒加载权重。
+2. **配置模型名**：`.env` 设 `CAMWATCH_FACE_MODEL=<模型名>`（默认 `buffalo_l`）。首次识别时 insightface 自动下载权重到 `~/.insightface/models/<模型名>`；离线环境可预先把完整模型目录放到该路径。
+3. **重建家人库索引**：不同权重的 embedding 分布不可混用。重启服务或在「家人库」页触发 `POST /api/faces/reload` 重新计算全部参考照向量。
+4. **重新标定阈值**：`CAMWATCH_FACE_THRESHOLD`（0.45）、`CAMWATCH_FACE_UNKNOWN_BAND`（0.24）、`CAMWATCH_FACE_MIN_SIMILARITY`（0.10）、`CAMWATCH_FACE_MIN_PX`（48）、`CAMWATCH_FACE_DET_SIZE`（640）都是 `buffalo_l` 的现场经验值。用 `scripts/calibrate_face_threshold.py --model <模型名> --face-dir <家人库>` 基于真实证据帧重新标定，并同步到 `.env` 及摄像头级 `component_overrides`；同时核对模型许可（见 [NOTICE](NOTICE) 第 3 节，`buffalo_l` 仅限非商业学术研究）。
+5. **验证**：`camwatch --check` 后重启，确认 `/api/health` 的 `components.impls.face = "insightface"`、`face_ready = true`，并用家人与陌生人样本抽验相似度分布。
+
+#### 路径 B：替换为第三方人脸识别引擎
+
+不使用 insightface（例如自研或可商用的 ONNX 模型），**无需修改主仓代码**，以独立插件包实现 `face` 扩展点：
+
+1. **依赖包**：在插件自己的 `pyproject.toml` 声明模型推理依赖，插件与宿主共享同一 venv，`pip install -e ./my-face-plugin` 安装。公共依赖（`numpy` / `fastapi` / `pydantic`）只设 `>=` 下限，避免锁死宿主版本。彻底不用 insightface 时，宿主用 `pip install -e ".[vision,notify]"` 代替全量 `requirements.txt`（后者仍含 insightface/onnxruntime，但不会改变生效实现）。
+2. **代码写在哪里**：独立包内实现 `camwatch.plugins.FaceRecognizer` 契约，只导入 `camwatch.plugins` / `camwatch.contracts`，不依赖 `camwatch.vision.*` 等内部路径：
+
+   ```python
+   from camwatch.plugins import FaceAssessment, plugin_config
+
+   def build_face(settings):
+       cfg = plugin_config("myface")          # 读 CAMWATCH_PLUGIN_MYFACE_*
+       return MyFaceRecognizer(model_path=cfg.get("model_path", ""))
+
+   build_face.camwatch_contract = "1.5"
+   ```
+
+   `recognize(frame, boxes=None, *, threshold=None, reference_top_k=0, min_face_px=None) -> FaceAssessment` 必须与协议签名一致（`frame` 为 OpenCV BGR 数组，`boxes` 为检测框列表），管道按完整关键字参数调用。`FaceAssessment` 的关键字段：`similarity` / `best_name` / `known` / `unknown` 指最像家人的那张脸，`faces`、`gallery_size`、`reason`、`bbox`、`per_face`（逐脸结果）、`reference_photos`（`reference_top_k > 0` 时填充，供不确定带送 VLM 仲裁）、`face_px` / `det_score` / `boosted`（质量信号）、`embeddings`（与 `per_face` 一一对应的归一化向量；开启 `CAMWATCH_TRACK_ENABLED=1` 锚点跟踪时必填，否则可留空）。
+3. **家人库管理（可选能力）**：若希望「家人库」页面与 `POST /api/faces`、`POST /api/faces/reload`、`PUT /api/faces/rename`、`DELETE /api/faces/person/{name}` 可用，需实现 `FaceLibrary` 的五个方法（`list_people` / `add_person` / `reload_gallery` / `rename_person` / `delete_person`），按 `CAMWATCH_FACE_DIR` 的姓名子目录约定读写；`supports_face_library(face)` 探测通过才会启用管理接口，否则 `/api/faces` 返回 `library_capable: false`、写接口返回 501。
+4. **注册到哪里**：插件 `pyproject.toml` 声明 entry_points，工厂签名 `(settings: SettingsView)`：
+
+   ```toml
+   [project.entry-points."camwatch.components"]
+   "face.myengine" = "my_face_plugin:build_face"
+   ```
+
+   `importlib.metadata` 依赖包元数据，必须 `pip install`（含 `-e .`），只放 `PYTHONPATH` 不会被发现。若设置了 `CAMWATCH_PLUGIN_ALLOWLIST`，入口名 `face.myengine` 须在白名单内。
+5. **模型目录要求**：宿主不规定权重目录。插件通过 `CAMWATCH_PLUGIN_<插件名>_*` 自有配置命名空间指定路径（如 `CAMWATCH_PLUGIN_MYFACE_MODEL_PATH=/models/face.onnx`），确保运行用户可读；`CAMWATCH_FACE_DIR` 仍是家人照片库目录，与权重目录无关。
+6. **怎么启动与生效**：`.env` 设 `CAMWATCH_FACE_IMPL=myengine`、`CAMWATCH_FACE_ENABLED=1`，重启服务。也可在单路摄像头用 `Camera.component_overrides["face"] = "myengine"` 覆盖，或调 `POST /api/admin/components/reload`（`{"impls": {"face": "myengine"}}`）热重载；升级插件包代码后仍需重启进程。
+7. **门控与阈值适配**：`face_gate`（默认 `three_band`）按 `FaceAssessment.similarity` 与 `CAMWATCH_FACE_THRESHOLD` / `CAMWATCH_FACE_UNKNOWN_BAND` / `CAMWATCH_FACE_MIN_SIMILARITY` 裁决，换引擎后须按新模型的相似度分布重新标定（可用 `scripts/calibrate_face_threshold.py` 做样本统计，但脚本本身绑定 `InsightFaceRecognizer`，导入新引擎的样本标定需自行复用其统计逻辑）；同时检查摄像头规则里的 `face_authoritative`、`face_threshold` 与 `min_face_px` 覆盖值。
+8. **验证与降级**：`camwatch --check --deep` 预检入口契约、工厂形状与必需方法；启动后查 `/api/health` 的 `components.impls.face`、`components.validation`、`components.sources` 与顶层 `errors`。工厂抛异常或契约校验失败时，`face` 置为 `None` 并退回纯 VLM 判断，不会静默冒用默认 insightface。
+
 ## 4. 生命周期与降级
 
 - 组件可选实现 `close() -> None`：应用关闭时 `AppState.shutdown()` 会对 `detector` / `vlm` / `pose` / `face` / `face_gate` / `notifier`（经 `PolicyNotifier` 转调）统一调用，`notify_policy` 策略由 `PolicyNotifier.close()` 转调；1.5 起经 `ComponentGuard.close()` 在守护线程中带超时（默认 2s）调用，超时只告警不阻塞关停，异常只记日志、不阻断其它资源释放。建议释放模型、网络连接与后台线程。
