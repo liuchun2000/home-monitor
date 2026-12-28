@@ -2,20 +2,22 @@
 import { $, S, api, esc, maskUrlPassword, toast, togglePwd, uiConfirm } from './core.js';
 import { openLiveStream } from './media.js';
 import { fillSpaceSelect } from './spaces.js';
-import { cooldownRemaining, tickCooldowns } from './status.js';
+import { cooldownKind, cooldownReason, cooldownRemaining, tickCooldowns } from './status.js';
 
 /* ---------------- cameras ---------------- */
-function boundRuleHtml(cameraId, ruleId, ruleName, untilWall) {
-  const remain = cooldownRemaining(untilWall);
+function boundRuleHtml(cameraId, ruleId, ruleName, entry) {
+  const until = entry ? (Number(entry.cooldown_until_wall) || 0) : 0;
+  const remain = cooldownRemaining(until);
+  const kind = cooldownKind(entry && entry.message);
   return `<span class="rule-binding"><span class="tag rule-name" title="${esc(ruleName || ruleId)}">${esc(ruleName || ruleId)}</span>${remain > 0
-    ? `<span class="tag warn cooldown-countdown" data-cooldown-until="${untilWall}" data-cooldown-camera="${esc(cameraId)}" data-cooldown-rule="${esc(ruleId)}" title="该绑定规则仍在冷却，重置可立即恢复巡检">冷却 ${remain}s</span><button type="button" class="btn sm" title="仅重置该摄像头下此规则的冷却" onclick="resetCooldown('${esc(cameraId)}','${esc(ruleId)}')">重置</button>`
+    ? `<span class="tag ${kind.cls} cooldown-countdown" data-cooldown-until="${until}" data-cooldown-label="${esc(kind.label)}" data-cooldown-camera="${esc(cameraId)}" data-cooldown-rule="${esc(ruleId)}" title="${esc(cooldownReason(entry.message))}（重置可立即恢复巡检）">${esc(kind.label)} ${remain}s</span><button type="button" class="btn sm" title="仅重置该摄像头下此规则的冷却" onclick="resetCooldown('${esc(cameraId)}','${esc(ruleId)}')">重置</button>`
     : ''}</span>`;
 }
 
 function cameraRulesHtml(camera, ruleName, cooldownByRule) {
   return (camera.rules || []).map(r => boundRuleHtml(
     camera.id, r.rule_id, ruleName[r.rule_id] || r.rule_id,
-    cooldownByRule.get(JSON.stringify([camera.id, r.rule_id])) || 0,
+    cooldownByRule.get(JSON.stringify([camera.id, r.rule_id])) || null,
   )).join('') || '<span class="muted">无</span>';
 }
 
@@ -25,8 +27,10 @@ function cooldownMapFromStatus(statusRows) {
     for (const rule of row.rules || []) {
       if (rule.state !== 'cooldown') continue;
       const key = JSON.stringify([row.camera_id, rule.rule_id]);
-      const until = Number(rule.cooldown_until_wall) || 0;
-      cooldownByRule.set(key, Math.max(cooldownByRule.get(key) || 0, until));
+      const prev = cooldownByRule.get(key);
+      if (!prev || (Number(rule.cooldown_until_wall) || 0) > (Number(prev.cooldown_until_wall) || 0)) {
+        cooldownByRule.set(key, rule);
+      }
     }
   }
   return cooldownByRule;

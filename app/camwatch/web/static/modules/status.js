@@ -11,8 +11,25 @@ export function cooldownRemaining(untilWall) {
 export function tickCooldowns() {
   document.querySelectorAll('[data-cooldown-until]').forEach(el => {
     const remain = cooldownRemaining(Number(el.dataset.cooldownUntil));
-    el.textContent = remain > 0 ? `冷却 ${remain}s` : '冷却结束';
+    const label = el.dataset.cooldownLabel || '冷却';
+    el.textContent = remain > 0 ? `${label} ${remain}s` : '冷却结束';
   });
+}
+
+/* 冷却来源分类：规则命中冷却用于防重复告警，降级探测/失败重试/未命中退避属于短时
+   内部退避。后端状态消息带有各自成因，按此分类展示以免把短时退避误读为规则冷却。 */
+export function cooldownKind(message) {
+  const text = String(message || '');
+  if (/降级|探测/.test(text)) return { label: '降级探测', cls: 'bad' };
+  if (/瞬态失败|后重试/.test(text)) return { label: '失败重试', cls: 'warn' };
+  if (/判定命中|直接告警|冷却\s*[\d.]+s/.test(text)) return { label: '命中冷却', cls: 'warn' };
+  if (/退避/.test(text)) return { label: '未命中退避', cls: 'muted' };
+  return { label: '冷却', cls: 'warn' };
+}
+
+/* 状态消息带 `[规则名]` 前缀，冷却标签的 title 只展示成因正文。 */
+export function cooldownReason(message) {
+  return String(message || '').replace(/^\[[^\]]*\]\s*/, '') || '该规则仍在冷却';
 }
 
 /* P1：把全局 VLM 队列（含积压趋势告警）与流缓冲队列画进运行状态页。 */
@@ -80,7 +97,8 @@ export async function loadStatus() {
               const until = Number(r.cooldown_until_wall) || 0;
               const remain = cooling ? cooldownRemaining(until) : 0;
               const stateLabel = (STATE_TAG[r.state] || ['', r.state])[1];
-              return `<div class="muted" style="font-size:11px">· ${esc(r.rule_name || r.rule_id)}: ${esc(stateLabel)} ${esc((r.message || '').slice(0, 46))}${cooling ? ` <span class="cooldown-countdown" data-cooldown-until="${until}">冷却 ${remain}s</span>` : ''}</div>`;
+              const kind = cooling ? cooldownKind(r.message) : null;
+              return `<div class="muted" style="font-size:11px">· ${esc(r.rule_name || r.rule_id)}: ${esc(stateLabel)} ${esc((r.message || '').slice(0, 46))}${cooling ? ` <span class="tag ${kind.cls} cooldown-countdown" data-cooldown-until="${until}" data-cooldown-label="${esc(kind.label)}" title="${esc(cooldownReason(r.message))}">${esc(kind.label)} ${remain}s</span>` : ''}</div>`;
             }).join('')}</div>` : ''}
             ${s.last_error ? `<div style="color:var(--bad);font-size:12px">${esc(s.last_error)}</div>` : ''}
             ${notifyCellHtml(s)}</td>
