@@ -84,6 +84,7 @@ async function reloadAll() {
     S.onvifNetwork = h.onvif_network || '';
     S.timezone = h.timezone || '';
     S.preview = h.preview || { mode: 'snapshot', hls_base_url: '' };
+    S.petsLostAfter = Number(h.pets && h.pets.lost_after_s) || 0;
     $('tzTag').textContent = '时区 ' + (h.timezone || '未知');
     $('modeTag').className = 'tag ' + (h.stub ? 'warn' : 'ok');
     $('modeTag').textContent = h.stub ? '演示模式 (stub)' : '真实模式';

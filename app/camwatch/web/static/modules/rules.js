@@ -3,7 +3,10 @@ import { $, S, api, esc, toast, uiConfirm } from './core.js';
 
 /* ---------------- rules ---------------- */
 export async function loadRules() {
-  S.rules = await api('/api/rules');
+  [S.rules, S.petStatus] = await Promise.all([
+    api('/api/rules'),
+    api('/api/pets/status').catch(() => S.petStatus || []),
+  ]);
   $('ruleBody').className = '';
   $('ruleBody').innerHTML = `<table><thead><tr>
       <th>规则</th><th>触发</th><th>巡检 / 加密</th><th>窗口</th><th>P1 初筛</th><th>阈值</th><th></th>
@@ -155,13 +158,17 @@ export function fieldHtml(f, v, view) {
     const opts = kind.slice(7).split(',');
     return `<div class="field"${gateAttr}${hidden}><label>${label}</label><select id="${id}"${onChange}>${opts.map(o => `<option value="${o}" ${v === o ? 'selected' : ''}>${o}</option>`).join('')}</select></div>`;
   }
-  if (kind === 'csv') return `<div class="field"${gateAttr}${hidden}><label>${label}</label><input id="${id}" value="${esc((v || []).join(','))}" /></div>`;
+  if (kind === 'csv') {
+    const onInput = key === 'trigger_classes' ? ' oninput="updateRuleCooldownHint()"' : '';
+    return `<div class="field"${gateAttr}${hidden}><label>${label}</label><input id="${id}" value="${esc((v || []).join(','))}"${onInput} /></div>`;
+  }
   if (kind === 'number') {
     const lim = RULE_FIELD_LIMITS[key];
     const attrs = lim
       ? `min="${lim.min}" max="${lim.max}" step="${lim.step}" title="${esc(lim.tip)}"`
       : 'step="0.01"';
-    return `<div class="field"${gateAttr}${hidden}><label>${label} <span class="muted">${lim ? `${lim.min}~${lim.max}${lim.unit || ''}` : ''}</span></label><input id="${id}" type="number" ${attrs} value="${esc(v ?? '')}" /></div>`;
+    const onInput = key === 'cooldown_s' ? ' oninput="updateRuleCooldownHint()"' : '';
+    return `<div class="field"${gateAttr}${hidden}><label>${label} <span class="muted">${lim ? `${lim.min}~${lim.max}${lim.unit || ''}` : ''}</span></label><input id="${id}" type="number" ${attrs} value="${esc(v ?? '')}"${onInput} /></div>`;
   }
   return `<div class="field"${gateAttr}${hidden}><label>${label}</label><input id="${id}" type="text" value="${esc(v ?? '')}" /></div>`;
 }
@@ -178,6 +185,7 @@ export function renderRuleForm(v) {
   return `
     <div class="section-title">通用配置</div>
     <div class="formgrid">${common.map(f => fieldHtml(f, view[f[0]], view)).join('')}</div>
+    <div id="ruleCooldownHint" class="hint" style="margin-top:8px"></div>
     <details class="adv-group">
       <summary>高级配置 <span class="muted">采样周期、VLM 与各类阈值等（需 IT / 大模型知识，点击展开）</span></summary>
       <div class="formgrid">
@@ -185,6 +193,46 @@ export function renderRuleForm(v) {
         ${ruleHintsHtml()}
       </div>
     </details>`;
+}
+
+/* 宠物规则冷却与宠物丢失阈值的关系提示（软校验，不阻止保存）。
+   仅针对已绑定生效摄像头覆盖的空间内宠物；无冲突时保留一般性提醒。 */
+export function updateRuleCooldownHint() {
+  const box = $('ruleCooldownHint');
+  if (!box) return;
+  const cooldown = Number($('rf_cooldown_s') ? $('rf_cooldown_s').value : 0);
+  const classes = String($('rf_trigger_classes') ? $('rf_trigger_classes').value : '')
+    .split(',').map(x => x.trim().toLowerCase()).filter(Boolean);
+  const ruleId = (S.editing && S.editing.id) || '';
+  const petRule = ruleId === 'pet_appear' || classes.some(c => c === 'cat' || c === 'dog');
+  if (!petRule) { box.innerHTML = ''; return; }
+  const note = '宠物丢失阈值应大于规则冷却（建议再留出分析延迟与评估周期）；同空间多路摄像头可互补，不作强制限制。';
+  const boundSpaces = new Set();
+  if (ruleId) {
+    for (const cam of S.cameras || []) {
+      if (!cam.enabled) continue;
+      if ((cam.rules || []).some(b => b.rule_id === ruleId && b.enabled !== false)) boundSpaces.add(cam.space_id);
+    }
+  }
+  const conflicts = (S.petStatus || []).filter(p => {
+    if (p.enabled === false || !boundSpaces.has(p.space_id)) return false;
+    const th = Number(p.effective_lost_after_s);
+    return Number.isFinite(th) && cooldown > 0 && th <= cooldown;
+  });
+  if (!conflicts.length) {
+    box.innerHTML = `<span class="muted">${esc(note)}</span>`;
+    return;
+  }
+  const names = conflicts.map(p =>
+    `${p.name}（${petSpaceLabel(p.space_id)}，阈值 ${esc(String(p.effective_lost_after_s))}s）`
+  ).join('、');
+  box.innerHTML = `<span class="tag warn">阈值≤冷却</span> 当前冷却 ${esc(String(cooldown))}s 不小于 ${esc(names)} 的丢失阈值；单路覆盖时可能误判丢失，可继续保存。`
+    + `<div class="muted" style="margin-top:4px">${esc(note)}</div>`;
+}
+
+function petSpaceLabel(id) {
+  const sp = (S.spaces || []).find(s => s.id === id);
+  return sp ? sp.name : (id || '—');
 }
 
 export function editRule(id) {
@@ -195,6 +243,7 @@ export function editRule(id) {
   $('ruleModalTitle').textContent = '编辑规则 · ' + r.name;
   $('ruleForm').innerHTML = renderRuleForm(r);
   syncGatedFields();
+  updateRuleCooldownHint();
   $('ruleModal').classList.add('on');
 }
 
@@ -212,6 +261,7 @@ export function newRule() {
   $('ruleModalTitle').textContent = '新建规则';
   $('ruleForm').innerHTML = renderRuleForm(blank);
   syncGatedFields();
+  updateRuleCooldownHint();
   $('ruleModal').classList.add('on');
 }
 

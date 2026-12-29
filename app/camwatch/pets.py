@@ -24,6 +24,7 @@ from __future__ import annotations
 import importlib.metadata
 import inspect
 import logging
+import re
 import sys
 import threading
 import time
@@ -212,6 +213,34 @@ def _collect_hit_classes(evidence: dict[str, Any]) -> list[str]:
     return seen
 
 
+_SPECIES_TEXT_PATTERNS = {
+    "cat": (re.compile(r"\b(?:cat|kitten)s?\b", re.IGNORECASE), ("猫",)),
+    "dog": (re.compile(r"\b(?:dog|puppy|pup)s?\b", re.IGNORECASE), ("狗", "犬")),
+}
+
+
+def _species_from_text(text: str) -> set[str]:
+    """从 VLM 结论/标题文本提取候选物种（仅猫/狗；无法判断时返回空集）。"""
+    found: set[str] = set()
+    if not text:
+        return found
+    for species, (pattern, zh_words) in _SPECIES_TEXT_PATTERNS.items():
+        if pattern.search(text) or any(word in text for word in zh_words):
+            found.add(species)
+    return found
+
+
+def _incident_text(incident: Any, evidence: dict[str, Any]) -> str:
+    """汇总事件自身与 VLM 结论文本，用于动物种属消歧（门控类名可能误分类）。"""
+    parts = [_field(incident, "title", ""), _field(incident, "detail", "")]
+    verdict = evidence.get("verdict")
+    if isinstance(verdict, Mapping):
+        parts.extend([verdict.get("reason", ""), verdict.get("description", "")])
+    elif isinstance(verdict, str):
+        parts.append(verdict)
+    return " ".join(str(part) for part in parts if part)
+
+
 def _identity_from_evidence(evidence: dict[str, Any]) -> str:
     """事件证据里自带的个体身份（插件可在 evidence 写 pet_identity / identity / reid_key）。"""
     sources: list[dict[str, Any]] = [evidence]
@@ -228,6 +257,19 @@ def _identity_from_evidence(evidence: dict[str, Any]) -> str:
 
 def _has_pet_repository(db: Any) -> bool:
     return db is not None and all(callable(getattr(db, name, None)) for name in _PET_REPO_METHODS)
+
+
+_PET_TRIGGER_SPECIES = frozenset({"cat", "dog"})
+
+
+def _is_pet_rule(rule: Any) -> bool:
+    """判断规则是否会产生宠物观测（预置 pet_appear 或触发类含猫/狗）。"""
+    if str(getattr(rule, "id", "") or "") == "pet_appear":
+        return True
+    classes = {
+        _species_text(c) for c in (getattr(rule, "trigger_classes", None) or [])
+    }
+    return bool(classes & _PET_TRIGGER_SPECIES)
 
 
 # --------------------------------------------------------------------------- 服务
@@ -394,7 +436,9 @@ class PetPresenceService:
         rule = self.db.get_rule(rule_id) if rule_id else None
         evidence = _field(incident, "evidence", None)
         evidence = evidence if isinstance(evidence, dict) else {}
-        species = self._incident_species(space_id, incident_type, evidence, rule)
+        species = self._incident_species(
+            space_id, incident_type, evidence, rule, incident=incident
+        )
         if not species:
             return None
         ts = str(_field(incident, "event_ts", "") or _field(incident, "ts", "") or "")
@@ -409,22 +453,45 @@ class PetPresenceService:
         )
 
     def _incident_species(
-        self, space_id: str, incident_type: str, evidence: dict[str, Any], rule: Any
+        self, space_id: str, incident_type: str, evidence: dict[str, Any], rule: Any,
+        *, incident: Any = None,
     ) -> str:
-        """确定事件对应的物种：显式字段 → 命中类 ∩ 空间档案物种 → 规则触发类推断。"""
+        """确定事件对应的物种：显式字段 → VLM 文案消歧 → 命中类 → 规则触发类兜底。
+
+        局部检测器的物种类名可能把猫误判成狗（或反之），所以宠物事件不能只凭
+        ``hit_classes`` 直接判定：VLM 结论/标题明确提到物种时优先按文案归属；
+        命中类与档案不匹配时再回退到规则触发类，避免已确认的宠物出现被直接丢弃。
+        """
         profile_species = {p.species for p in self.list_pets(space_id) if p.enabled}
         explicit = _species_text(evidence.get("species") or evidence.get("pet_species"))
         if explicit:
             return explicit
         candidates = _collect_hit_classes(evidence)
+        rule_classes = [
+            _species_text(c) for c in (getattr(rule, "trigger_classes", None) or [])
+        ]
+        pet_event = incident_type == "pet_appear" or bool(
+            set(rule_classes) & {"cat", "dog"}
+        )
+        if pet_event:
+            hints = _species_from_text(_incident_text(incident, evidence))
+            if hints:
+                matched_hints = sorted(hints & profile_species)
+                if len(matched_hints) == 1:
+                    return matched_hints[0]
+                if not matched_hints:
+                    return ""  # VLM 明确是某种宠物但空间无该物种档案，不能误记到其它物种
+                # 文案同时提到多个物种：仅在命中类能唯一落到档案物种时采用
+                for cand in candidates:
+                    if cand in profile_species:
+                        return cand
+                return ""
         if candidates:
             for cand in candidates:
                 if cand in profile_species:
                     return cand
-            return ""  # 命中的是非宠物类或无对应档案，不能误记到其它物种
-        rule_classes = [
-            _species_text(c) for c in (getattr(rule, "trigger_classes", None) or [])
-        ]
+            if not pet_event:
+                return ""  # 命中的是非宠物类或无对应档案，不能误记到其它物种
         matches = sorted({c for c in rule_classes if c and c in profile_species})
         if len(matches) == 1:
             return matches[0]
@@ -559,6 +626,57 @@ class PetPresenceService:
         self._emit_many(emitted)
         return emitted
 
+    def cooldown_warnings(
+        self, space_id: str, threshold_s: float,
+        *, cameras: list[Any] | None = None, rules: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        """列出空间内生效宠物规则的摄像头冷却 >= 丢失阈值的冲突（仅提示，不阻断）。
+
+        冷却期间该摄像头不会产生新的宠物观测；阈值不大于冷却时，单路覆盖会在
+        冷却结束前判定丢失并周期性误报（同空间其他摄像头可独立刷新，故不强制限制）。
+        """
+        if not space_id or self._repo is None:
+            return []
+        threshold = float(threshold_s)
+        if rules is None:
+            rules = {
+                r.id: r for r in self.db.list_rules()
+                if getattr(r, "enabled", True) and _is_pet_rule(r)
+            }
+        if cameras is None:
+            cameras = list(self.db.list_cameras())
+        warnings: list[dict[str, Any]] = []
+        for cam in cameras:
+            if str(getattr(cam, "space_id", "") or "") != space_id:
+                continue
+            if not bool(getattr(cam, "enabled", True)):
+                continue
+            for binding in (getattr(cam, "rules", None) or []):
+                if not bool(getattr(binding, "enabled", True)):
+                    continue
+                rule = rules.get(str(getattr(binding, "rule_id", "") or ""))
+                if rule is None or not bool(getattr(rule, "enabled", True)):
+                    continue
+                cooldown = float(getattr(rule, "cooldown_s", 0.0) or 0.0)
+                if cooldown <= 0 or threshold > cooldown:
+                    continue
+                cam_name = str(getattr(cam, "name", "") or "")
+                rule_name = str(getattr(rule, "name", "") or getattr(rule, "id", ""))
+                warnings.append({
+                    "camera_id": str(getattr(cam, "id", "") or ""),
+                    "camera_name": cam_name,
+                    "rule_id": str(getattr(rule, "id", "") or ""),
+                    "rule_name": rule_name,
+                    "cooldown_s": cooldown,
+                    "threshold_s": threshold,
+                    "message": (
+                        f"摄像头「{cam_name}」的「{rule_name}」冷却 {cooldown:g}s "
+                        f"≥ 丢失阈值 {threshold:g}s；单路覆盖时可能误判丢失"
+                        "（同空间多路摄像头可互补）"
+                    ),
+                })
+        return warnings
+
     def _lost_threshold(self, profile: PetProfile) -> float:
         if profile.lost_after_s is not None:
             return float(profile.lost_after_s)
@@ -649,20 +767,31 @@ class PetPresenceService:
             return []
         now_epoch = float(self._clock())
         states = {s.pet_id: s for s in self._repo.list_pet_states(space_id)}
-        cameras = {c.id: c for c in self.db.list_cameras()}
+        camera_list = list(self.db.list_cameras())
+        cameras = {c.id: c for c in camera_list}
+        pet_rules = {
+            r.id: r for r in self.db.list_rules()
+            if getattr(r, "enabled", True) and _is_pet_rule(r)
+        }
         rows: list[dict[str, Any]] = []
         for profile in self.list_pets(space_id):
-            rows.append(self._status_row(profile, states.get(profile.id), cameras, now_epoch))
+            rows.append(self._status_row(
+                profile, states.get(profile.id), cameras, now_epoch,
+                camera_list=camera_list, pet_rules=pet_rules,
+            ))
         return rows
 
     def _status_row(
         self, profile: PetProfile, state: PetState | None,
         cameras: dict[str, Any], now_epoch: float,
+        *, camera_list: list[Any] | None = None,
+        pet_rules: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         row = profile.model_dump(mode="json")
         current = state or PetState(pet_id=profile.id, space_id=profile.space_id)
         camera = cameras.get(current.last_seen_camera_id) if current.last_seen_camera_id else None
         last_epoch = iso_to_epoch(current.last_seen_ts)
+        threshold = self._lost_threshold(profile)
         row.update({
             "state": current.state,
             "last_seen_ts": current.last_seen_ts,
@@ -671,9 +800,12 @@ class PetPresenceService:
             "last_seen_incident_id": current.last_seen_incident_id,
             "last_seen_identity": current.last_seen_identity,
             "lost_since_ts": current.lost_since_ts,
-            "effective_lost_after_s": self._lost_threshold(profile),
+            "effective_lost_after_s": threshold,
             "elapsed_s": (
                 round(max(0.0, now_epoch - last_epoch), 1) if last_epoch is not None else None
+            ),
+            "cooldown_warnings": self.cooldown_warnings(
+                profile.space_id, threshold, cameras=camera_list, rules=pet_rules
             ),
         })
         return row

@@ -421,7 +421,7 @@ face_gate.acme = "acme_camwatch:build_face_gate"
 
 跨摄像头追踪宠物状态，避免"这只猫在客厅摄像头消失后不知去向"：
 
-- **新增宠物**：填名称、所属空间、物种（`cat` / `dog`，或 API 传自定义 ≤32 字符小写物种）、可选 re-ID 标签 `reid_key`、可选单独丢失阈值 `lost_after_s`（留空用全局 `CAMWATCH_PET_LOST_AFTER_S`，默认 1800s）。同一空间 + 物种 + `reid_key` 不可重复。
+- **新增宠物**：填名称、所属空间、物种（`cat` / `dog`，或 API 传自定义 ≤32 字符小写物种）、可选 re-ID 标签 `reid_key`、可选单独丢失阈值 `lost_after_s`（留空用全局 `CAMWATCH_PET_LOST_AFTER_S`，默认 1800s）。同一空间 + 物种 + `reid_key` 不可重复。若阈值不大于同空间已启用摄像头绑定的宠物规则冷却，新增表单与宠物列表阈值列、宠物规则编辑弹窗会提示可能误判丢失（仅提示、不阻止保存；同空间多路摄像头可互补刷新）。
 - **状态说明**：`unknown` 尚未观测到；`home` 空间内看到过；`lost` 空间内超过阈值无观测（状态机派发 `pet_lost` 事件）。再次在空间内任一路摄像头被看到则回到 `home` 并派发 `pet_returned`。
 - **观测来源**：启用 `pet_appear`（或任何 `trigger_classes` 含 `cat`/`dog` 的 object 规则）后，事件落库经事件总线自动刷新对应空间+物种的最后见到时间与摄像头；也可用 `POST /api/pets/observe` 手动/外部上报，`POST /api/pets/evaluate`（页面"立即评估"）立刻结算超时。
 - **表格列**：名称、空间、物种、状态标签、最后见到（摄像头 + 时间 + 已过时长）、生效阈值、`reid_key`、说明、操作（"重置状态"清空该宠物状态但保留事件；"删除"同时清理状态与事件）。
@@ -932,7 +932,7 @@ CAMWATCH_VLM_KEEPALIVE_INTERVAL=0  # P5：VLM 期间不再续帧
 | GET / POST | `/api/pets` | 宠物档案列表（可选 `?space_id=`）/ 新建（`space_id` 须存在，同空间+物种+`reid_key` 唯一） |
 | PUT / DELETE | `/api/pets/{pet_id}` | 局部更新（空间/物种/`reid_key` 变更清空该宠物状态、保留事件）/ 删除（级联清理状态与事件） |
 | POST | `/api/pets/{pet_id}/reset` | 重置该宠物状态为 `unknown` 并清空状态记录（保留事件） |
-| GET | `/api/pets/status` | 宠物状态列表（可选 `?space_id=`，含状态、最后见到摄像头/时间、`elapsed_s`、生效阈值、说明） |
+| GET | `/api/pets/status` | 宠物状态列表（可选 `?space_id=`，含状态、最后见到摄像头/时间、`elapsed_s`、生效阈值、说明、`cooldown_warnings` 冷却与阈值冲突提示） |
 | GET | `/api/pets/events` | 宠物状态事件（`pet_lost`/`pet_returned`，支持 `pet_id`/`space_id`/`limit` 1~500，默认 100） |
 | POST | `/api/pets/observe` | 手动/外部观测（`space_id` 或 `camera_id` 至少一个，二者同时给出须一致；返回触发的事件列表） |
 | POST | `/api/pets/evaluate` | 立即结算所有宠物超时（返回触发的事件列表与评估时间） |

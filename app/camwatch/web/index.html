@@ -117,12 +117,13 @@
         <h3>新增宠物档案 <span class="muted" style="font-weight:400">（按「空间 + 物种」归组；reid_key 留空=按物种归组，填写=区分个体）</span></h3>
         <div class="row">
           <div class="field"><label>名称</label><input id="petName" placeholder="如：橘猫" maxlength="64" /></div>
-          <div class="field"><label>所属空间</label><select id="petSpace"></select></div>
+          <div class="field"><label>所属空间</label><select id="petSpace" onchange="updatePetCooldownHint()"></select></div>
           <div class="field"><label>物种</label><input id="petSpecies" placeholder="cat / dog" value="cat" maxlength="32" list="petSpeciesList" /><datalist id="petSpeciesList"><option value="cat"></option><option value="dog"></option></datalist></div>
           <div class="field"><label>个体 reid_key（可留空）</label><input id="petReid" placeholder="如：orange-1（留空=物种级）" maxlength="64" /></div>
-          <div class="field"><label>丢失阈值（秒，留空用全局）</label><input id="petLostAfter" type="number" min="0" max="604800" step="1" placeholder="默认 1800" title="最后一次在所属空间任一摄像头看到后，超过该时长无观测判定为丢失；留空沿用全局 CAMWATCH_PET_LOST_AFTER_S" /></div>
+          <div class="field"><label>丢失阈值（秒，留空用全局）</label><input id="petLostAfter" type="number" min="0" max="604800" step="1" placeholder="默认 1800" title="最后一次在所属空间任一摄像头看到后，超过该时长无观测判定为丢失；留空沿用全局 CAMWATCH_PET_LOST_AFTER_S" oninput="updatePetCooldownHint()" /></div>
           <button class="btn primary" id="btnCreatePet" onclick="createPet()">新增</button>
         </div>
+        <div id="petCooldownHint" class="hint" style="margin-top:10px"></div>
       </div>
       <div class="card">
         <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:10px">
