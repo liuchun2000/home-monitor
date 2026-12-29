@@ -318,7 +318,7 @@ camwatch --check --deep                # 追加构造组件校验形状与签名
 - `requirements-runtime.lock`：把兼容范围解析结果**固定为精确版本**并带 sha256 hash、universal 解析（Ubuntu/macOS、Python 3.11/3.12），仅核心运行时依赖（不含 ruff / mypy / torch / ultralytics / insightface），安装用 `pip install --require-hashes -r requirements-runtime.lock`；部署确定性由锁文件承担；
 - `requirements-dev.lock`：核心依赖 + `dev` 组（pytest / pytest-cov / coverage / ruff / mypy 等）的锁定结果，同样带 hash，CI 与干净的本地测试环境用 `pip install --require-hashes -r requirements-dev.lock`；带 hash 的锁安装不要在已装 insightface / ultralytics / torch 的真实运行 venv 上直接执行，以免锁版本覆盖现场依赖；
 - `requirements.txt`：现场部署与 Docker 的全量依赖清单，含 ultralytics/torch、insightface/onnxruntime、pillow-heif 与 dev 测试工具，`pip install -r requirements.txt` 一条命令装齐；与两份锁重合的包版本保持一致，torch 按平台/CUDA 选择 wheel 不纳入 hash 锁；
-- 两份锁文件由 `cd app && bash scripts/update_locks.sh` 生成（`uv pip compile`，uv 版本在 CI 固定为 `0.14.0`），`bash scripts/update_locks.sh --check` 校验漂移，CI `lint` 任务在 pyproject 改动未同步锁文件时直接失败；升级依赖即重跑该脚本、提交新锁并跑全量测试（`tests/test_coverage_gate.py` 校验每个锁版本落在声明范围内）。
+- 两份锁文件由 `cd app && bash scripts/update_locks.sh` 生成（`uv pip compile`，uv 版本在 CI 固定为 `0.14.0`）：脚本以现有锁文件为版本偏好，已锁版本保持不变，只随 `pyproject.toml` 变更做增量调整，避免上游发新版本导致 `--check` 漂移；`bash scripts/update_locks.sh --check` 校验漂移，CI `lint` 任务在 pyproject 改动未同步锁文件时直接失败；主动升级依赖用 `bash scripts/update_locks.sh --upgrade` 重新解析到最新兼容版本，提交新锁并跑全量测试（`tests/test_coverage_gate.py` 校验每个锁版本落在声明范围内）。
 
 包元数据按 PEP 639 声明 `license = "AGPL-3.0-only"` 与 `license-files = ["LICENSE", "NOTICE"]`：`app/LICENSE`、`app/NOTICE` 与仓库根同名文件逐字节一致（由 `tests/test_packaging_metadata.py` 守护），wheel 元数据含 `License-Expression`、`License-File`、`Project-URL`（Homepage/Repository/Issues/Documentation）与 classifiers，许可文件随 wheel 安装到 `dist-info/licenses/`；Docker 构建上下文为 `app/`，这些许可文件也会随镜像分发。
 
