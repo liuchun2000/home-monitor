@@ -30,7 +30,8 @@ jobs:
             app/requirements-dev.lock
             app/pyproject.toml
       - run: pip install --require-hashes -r app/requirements-dev.lock
-      # 依赖锁漂移校验：锁文件须与 pyproject.toml 一致（uv 版本与本地生成时一致，保证确定性）
+      # 依赖锁漂移校验：锁文件须与 pyproject.toml 一致（uv 版本与本地生成时一致，保证确定性；
+      # 脚本以现有锁为版本偏好，上游新版本不会造成漂移，升级需显式 --upgrade）
       - name: Check dependency locks
         working-directory: app
         run: |

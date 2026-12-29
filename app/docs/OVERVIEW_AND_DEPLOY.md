@@ -227,7 +227,7 @@ flowchart LR
 ### 4.2 管理界面（11 个页面）
 
 运行状态、综合监控看板、空间管理、摄像头、宠物、区域、传感器、事件规则、事件记录、评估与漏报、家人库。
-界面右上角显示时区、真实/演示模式、全局 VLM 队列标签（等待/容量 · 在途/上限）与刷新按钮；支持响应式与弹窗可访问性。宠物页按空间筛选展示各宠物档案的当前状态（unknown/home/lost）、最后见到的摄像头与已过时长、生效阈值，可新增/删除档案、重置状态、立即评估，并查看最近 `pet_lost`/`pet_returned` 事件。区域页维护空间级多边形区域（`x,y; x,y; …` 归一化坐标）、按「区域+摄像头+规则」绑定、查看 schedule 规则持久化状态并单独清除。传感器页展示各传感器最新状态（空间/区域/类型/状态/来源/更新时间，支持清除状态）与最近 100 条读数历史（含来源与延迟）。
+界面右上角显示时区、真实/演示模式、全局 VLM 队列标签（等待/容量 · 在途/上限）与刷新按钮；支持响应式与弹窗可访问性。宠物页按空间筛选展示各宠物档案的当前状态（unknown/home/lost）、最后见到的摄像头与已过时长、生效阈值，可新增/删除档案、重置状态、立即评估，并查看最近 `pet_lost`/`pet_returned` 事件；新增宠物与宠物规则编辑弹窗会对「丢失阈值 ≤ 已绑定宠物规则冷却」给出非阻断提示（`/api/pets/status` 各宠物行带 `cooldown_warnings`），因同空间多路摄像头可互补覆盖，不强制限制保存。区域页维护空间级多边形区域（`x,y; x,y; …` 归一化坐标）、按「区域+摄像头+规则」绑定、查看 schedule 规则持久化状态并单独清除。传感器页展示各传感器最新状态（空间/区域/类型/状态/来源/更新时间，支持清除状态）与最近 100 条读数历史（含来源与延迟）。
 
 ---
 
@@ -318,7 +318,7 @@ camwatch --check --deep                # 追加构造组件校验形状与签名
 - `requirements-runtime.lock`：把兼容范围解析结果**固定为精确版本**并带 sha256 hash、universal 解析（Ubuntu/macOS、Python 3.11/3.12），仅核心运行时依赖（不含 ruff / mypy / torch / ultralytics / insightface），安装用 `pip install --require-hashes -r requirements-runtime.lock`；部署确定性由锁文件承担；
 - `requirements-dev.lock`：核心依赖 + `dev` 组（pytest / pytest-cov / coverage / ruff / mypy 等）的锁定结果，同样带 hash，CI 与干净的本地测试环境用 `pip install --require-hashes -r requirements-dev.lock`；带 hash 的锁安装不要在已装 insightface / ultralytics / torch 的真实运行 venv 上直接执行，以免锁版本覆盖现场依赖；
 - `requirements.txt`：现场部署与 Docker 的全量依赖清单，含 ultralytics/torch、insightface/onnxruntime、pillow-heif 与 dev 测试工具，`pip install -r requirements.txt` 一条命令装齐；与两份锁重合的包版本保持一致，torch 按平台/CUDA 选择 wheel 不纳入 hash 锁；
-- 两份锁文件由 `cd app && bash scripts/update_locks.sh` 生成（`uv pip compile`，uv 版本在 CI 固定为 `0.14.0`），`bash scripts/update_locks.sh --check` 校验漂移，CI `lint` 任务在 pyproject 改动未同步锁文件时直接失败；升级依赖即重跑该脚本、提交新锁并跑全量测试（`tests/test_coverage_gate.py` 校验每个锁版本落在声明范围内）。
+- 两份锁文件由 `cd app && bash scripts/update_locks.sh` 生成（`uv pip compile`，uv 版本在 CI 固定为 `0.14.0`）：脚本以现有锁文件为版本偏好，已锁版本保持不变，只随 `pyproject.toml` 变更做增量调整，避免上游发新版本导致 `--check` 漂移；`bash scripts/update_locks.sh --check` 校验漂移，CI `lint` 任务在 pyproject 改动未同步锁文件时直接失败；主动升级依赖用 `bash scripts/update_locks.sh --upgrade` 重新解析到最新兼容版本，提交新锁并跑全量测试（`tests/test_coverage_gate.py` 校验每个锁版本落在声明范围内）。
 
 包元数据按 PEP 639 声明 `license = "AGPL-3.0-only"` 与 `license-files = ["LICENSE", "NOTICE"]`：`app/LICENSE`、`app/NOTICE` 与仓库根同名文件逐字节一致（由 `tests/test_packaging_metadata.py` 守护），wheel 元数据含 `License-Expression`、`License-File`、`Project-URL`（Homepage/Repository/Issues/Documentation）与 classifiers，许可文件随 wheel 安装到 `dist-info/licenses/`；Docker 构建上下文为 `app/`，这些许可文件也会随镜像分发。
 
@@ -386,7 +386,7 @@ def on_incident(incident: IncidentView) -> None: ...
 
 #### 宠物跨摄像头状态机与 re-ID 扩展点（M4）
 
-- **归组与观测**：按「空间 + 物种」归组（同一空间任一路摄像头看到即刷新 `last_seen`）。观测来自两处：① EventBus `incident` 订阅（`PET_OBSERVER_PRIORITY = 50`，在宿主通知策略 100 之后、第三方默认 0 之前；`pet_appear` 等宠物规则由 worker 在 `evidence.gates.hit_classes` 写入 YOLO 命中类，物种判定顺序为 evidence 显式 `species/pet_species` → `hit_classes ∩ 空间档案物种` → 规则 `trigger_classes`，`pet_appear` 兜底取 `cat/dog` 交集唯一项）；② `POST /api/pets/observe` 手动/外部观测。`*_recovered` / `*_candidate` 事件不参与观测，迟到旧观测不回退状态。
+- **归组与观测**：按「空间 + 物种」归组（同一空间任一路摄像头看到即刷新 `last_seen`）。观测来自两处：① EventBus `incident` 订阅（`PET_OBSERVER_PRIORITY = 50`，在宿主通知策略 100 之后、第三方默认 0 之前；`pet_appear` 等宠物规则由 worker 在 `evidence.gates.hit_classes` 写入 YOLO 命中类，物种判定顺序为 evidence 显式 `species/pet_species` → 宠物事件（`pet_appear` 或规则触发类含 `cat/dog`）先按 VLM 结论/标题文本消歧 → `hit_classes ∩ 空间档案物种` → 规则 `trigger_classes`（`pet_appear` 兜底取 `cat/dog` 交集唯一项）；局部检测器把猫/狗类名误判时，文案明确物种优先且不误归到其它物种，文案无信息时命中类不匹配仍回退规则触发类）；② `POST /api/pets/observe` 手动/外部观测。`*_recovered` / `*_candidate` 事件不参与观测，迟到旧观测不回退状态。
 - **状态机**：`unknown → home`（首次看到，不派发事件）→ `lost`（空间内超过阈值无观测：宠物档案 `lost_after_s` 优先，否则全局 `CAMWATCH_PET_LOST_AFTER_S`，派发 `pet_lost`）→ `home`（再次看到，派发 `pet_returned`）。每次转换写 `pet_events` 并经 `EventBus.emit(event_name, payload)` 派发（载荷字段：`event`、`event_id`、`pet_id`、`pet_name`、`species`、`space_id`、`state`、`camera_id`、`last_seen_ts`、`last_seen_camera_id`、`lost_since_ts`、`lost_after_s`、`ts`），第三方可按 `<event>.<name>` 订阅 `pet_lost.*` / `pet_returned.*`；停用档案不更新不判丢。
 - **可选仓储边界**：`PetPresenceService` 启动时探测 `PetRepository`（11 个方法：`list_pets` / `get_pet` / `save_pet` / `delete_pet` / `list_pet_states` / `get_pet_state` / `save_pet_state` / `delete_pet_state` / `add_pet_event` / `list_pet_events` / `delete_pet_events`）。后端未实现时 `available=False`、`repository_error` 记录原因、查询返回空、写操作抛 `RuntimeError`、`/api/pets*` 返回 503、`/api/health` 的 `pets.available=false`；内置 SQLite `Database` 已实现（`storage/sqlite/pets.py`）。测试可整体包装 `Database` 屏蔽这些方法验证降级。
 - **re-ID 插件**：`CAMWATCH_PET_REID_IMPL=<name>` 从 entry_points 组 `camwatch.pet_reid` 加载入口名 `<name>`（入口值为带 `resolve(observation) -> str | None` 的对象、同签名函数或零参类；`camwatch_contract` 与 `registry.check_contract` 同口径，白名单项写 `pet_reid.<name>` / `pet_reid.*` / `*`）。解析出的 identity 与档案 `reid_key` 匹配时只更新对应个体档案，空值或异常回退物种级；未配置/加载失败/不兼容/非可调用时回退内置 `SpeciesOnlyResolver` 并记录原因，`/api/health` 的 `pets.resolver`（`name` / `builtin` / `contract` / `module` / `error`）可见。公开类型 `PetObservationView` / `PetIdentityResolver` 定义于 `camwatch.contracts`，`camwatch.plugins` re-export。开发指南见 [PLUGIN_DEVELOPMENT.md §6.1](PLUGIN_DEVELOPMENT.md)。

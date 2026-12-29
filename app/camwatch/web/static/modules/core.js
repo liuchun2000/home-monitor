@@ -1,6 +1,6 @@
 /* 核心设施：全局状态 S、DOM/转义工具、鉴权与 api() 封装、toast。 */
 
-export const S = { spaces: [], cameras: [], rules: [], status: [], incidents: [], selectedIds: new Set(), faces: null, view: 'status', editing: null, editingCamera: null, editingNoteId: null, annIds: null, timer: null, cooldownTimer: null, stub: false, liveTimer: null, liveCameraId: null, liveObjectUrl: null, liveBusy: false, dashIds: [], dashUrls: {}, dashBusy: {}, dashTimer: null, incPage: 1, incPageSize: 50, incTotal: 0, incSort: 'ts_desc', preview: { mode: 'snapshot', hls_base_url: '' }, liveHls: null, liveHlsFallbackTimer: null, dashHls: {}, dashHlsFallback: {}, clipObjectUrl: null, csrf: '', user: '' };
+export const S = { spaces: [], cameras: [], rules: [], status: [], incidents: [], selectedIds: new Set(), faces: null, view: 'status', editing: null, editingCamera: null, editingNoteId: null, annIds: null, timer: null, cooldownTimer: null, stub: false, liveTimer: null, liveCameraId: null, liveObjectUrl: null, liveBusy: false, dashIds: [], dashUrls: {}, dashBusy: {}, dashTimer: null, incPage: 1, incPageSize: 50, incTotal: 0, incSort: 'ts_desc', petsLostAfter: 0, preview: { mode: 'snapshot', hls_base_url: '' }, liveHls: null, liveHlsFallbackTimer: null, dashHls: {}, dashHlsFallback: {}, clipObjectUrl: null, csrf: '', user: '' };
 
 export const $ = (id) => document.getElementById(id);
 export const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));

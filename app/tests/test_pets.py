@@ -31,6 +31,7 @@ from camwatch.config import Settings  # noqa: E402
 from camwatch.events import EventBus  # noqa: E402
 from camwatch.models import (  # noqa: E402
     Camera,
+    CameraRule,
     Incident,
     PetEvent,
     PetObservation,
@@ -522,6 +523,162 @@ def test_incident_derived_observation_and_filters(env: Any) -> None:
     assert "observe boom" in env.svc.stats()["last_error"]
 
 
+def test_pet_appear_species_mismatch_and_vlm_disambiguation(env: Any) -> None:
+    """门控物种误判（hit_classes=dog）时的归属：VLM 文案优先，其次规则触发类兜底。"""
+
+    def _space_cam(suffix: str) -> tuple[str, str]:
+        sp = Space(name=f"区域-{suffix}")
+        env.db.save_space(sp)
+        cam = Camera(space_id=sp.id, name=f"摄像头-{suffix}")
+        env.db.save_camera(cam)
+        return sp.id, cam.id
+
+    def _pet_appear(
+        cam_id: str, space_id: str, *, incident_id: str, title: str,
+        hit_classes: list[str], verdict: dict[str, Any] | None = None,
+        incident_type: str = "pet_appear", rule_id: str = "pet_appear",
+    ) -> Incident:
+        evidence: dict[str, Any] = {"gates": {"hit_classes": hit_classes}}
+        if verdict is not None:
+            evidence["verdict"] = verdict
+        return Incident(
+            id=incident_id, camera_id=cam_id, space_id=space_id, rule_id=rule_id,
+            incident_type=incident_type, severity="medium", title=title,
+            event_ts=iso(4000), ts=iso(4000), evidence=evidence,
+        )
+
+    # 仅猫档案 + 门控误判 dog，但 VLM 结论确认是小猫 → 记到猫，不再静默丢弃
+    sp1, cam1 = _space_cam("阳台")
+    cat1 = env.svc.save_pet(PetProfile(space_id=sp1, name="橘猫", species="cat"))
+    inc1 = _pet_appear(
+        cam1, sp1, incident_id="vlm-cat-single",
+        title="宠物出现：连续画面中出现小猫并走动",
+        hit_classes=["dog"],
+        verdict={
+            "reason": "连续画面中出现小猫并走动",
+            "description": "浅黄白色小猫在水泥地面行走",
+        },
+    )
+    env.svc.on_incident(inc1)
+    row1 = {r["id"]: r for r in env.svc.status(sp1)}[cat1.id]
+    assert row1["state"] == "home" and row1["last_seen_incident_id"] == inc1.id
+
+    # 同空间猫狗档案都在：门控命中 dog，但 VLM 明确是猫 → 只刷新猫，不误记到狗
+    sp2, cam2 = _space_cam("客厅")
+    cat2 = env.svc.save_pet(PetProfile(space_id=sp2, name="A猫", species="cat"))
+    dog2 = env.svc.save_pet(PetProfile(space_id=sp2, name="B狗", species="dog"))
+    inc2 = _pet_appear(
+        cam2, sp2, incident_id="vlm-cat-with-dog-profile",
+        title="宠物出现：画面中出现小猫",
+        hit_classes=["dog"],
+        verdict={"reason": "画面中出现小猫", "description": "一只小猫走过"},
+    )
+    env.svc.on_incident(inc2)
+    rows2 = {r["id"]: r for r in env.svc.status(sp2)}
+    assert rows2[cat2.id]["last_seen_incident_id"] == inc2.id
+    assert rows2[dog2.id]["state"] == "unknown"
+
+    # VLM 确认是猫但空间只有狗档案 → 保持忽略，不能顺势误归到狗
+    sp3, cam3 = _space_cam("走廊")
+    dog3 = env.svc.save_pet(PetProfile(space_id=sp3, name="C狗", species="dog"))
+    inc3 = _pet_appear(
+        cam3, sp3, incident_id="vlm-cat-dog-only",
+        title="宠物出现：画面中出现小猫", hit_classes=["dog"],
+        verdict={"reason": "画面中出现小猫"},
+    )
+    env.svc.on_incident(inc3)
+    assert {r["id"]: r for r in env.svc.status(sp3)}[dog3.id]["state"] == "unknown"
+
+    # 没有 VLM 文案时命中类不匹配，宠物事件仍按规则触发类回退到唯一档案
+    sp4, cam4 = _space_cam("书房")
+    cat4 = env.svc.save_pet(PetProfile(space_id=sp4, name="书房猫", species="cat"))
+    inc4 = _pet_appear(
+        cam4, sp4, incident_id="rule-fallback", title="宠物出现",
+        hit_classes=["dog"],
+    )
+    env.svc.on_incident(inc4)
+    assert {r["id"]: r for r in env.svc.status(sp4)}[cat4.id]["last_seen_incident_id"] == inc4.id
+
+    # 非宠物事件即使文案提及猫，也不作为宠物观测推进状态
+    sp5, cam5 = _space_cam("卧室")
+    cat5 = env.svc.save_pet(PetProfile(space_id=sp5, name="卧室猫", species="cat"))
+    inc5 = _pet_appear(
+        cam5, sp5, incident_id="fall-with-cat", title="摔倒：一名人员抱着猫倒地",
+        hit_classes=["person"], verdict={"reason": "人员倒地，旁边有猫"},
+        incident_type="fall", rule_id="fall",
+    )
+    env.svc.on_incident(inc5)
+    assert {r["id"]: r for r in env.svc.status(sp5)}[cat5.id]["state"] == "unknown"
+
+
+def test_cooldown_threshold_conflict_warnings(env: Any) -> None:
+    """宠物丢失阈值 <= 已绑定宠物规则冷却时给出软提示（仅告警，不影响状态与保存）。"""
+    rule = env.db.get_rule("pet_appear")
+    assert rule is not None
+    rule.cooldown_s = 60.0
+    env.db.save_rule(rule)
+    cam_a = env.db.get_camera(env.cam_a.id)
+    cam_a.rules = [CameraRule(rule_id="pet_appear", enabled=True)]
+    env.db.save_camera(cam_a)
+    pet = env.svc.save_pet(PetProfile(
+        space_id=env.space.id, name="橘猫", species="cat", lost_after_s=60,
+    ))
+
+    def warns() -> list[dict[str, Any]]:
+        return {r["id"]: r for r in env.svc.status()}[pet.id]["cooldown_warnings"]
+
+    # 阈值等于冷却也提示（冷却结束前无新观测，仍可能误判丢失）
+    got = warns()
+    assert len(got) == 1
+    assert got[0]["camera_id"] == cam_a.id and got[0]["camera_name"] == cam_a.name
+    assert got[0]["rule_id"] == "pet_appear" and got[0]["cooldown_s"] == 60.0
+    assert got[0]["threshold_s"] == 60.0 and "冷却 60s" in got[0]["message"]
+
+    # 阈值大于冷却 → 无提示
+    pet.lost_after_s = 61.0
+    env.svc.save_pet(pet)
+    assert warns() == []
+
+    # 阈值小于冷却 → 提示；停用绑定/摄像头/规则或换到其它空间均不提示
+    pet.lost_after_s = 30.0
+    env.svc.save_pet(pet)
+    assert len(warns()) == 1
+    cam_a.rules = [CameraRule(rule_id="pet_appear", enabled=False)]
+    env.db.save_camera(cam_a)
+    assert warns() == []
+    cam_a.rules = [CameraRule(rule_id="pet_appear", enabled=True)]
+    cam_a.enabled = False
+    env.db.save_camera(cam_a)
+    assert warns() == []
+    cam_a.enabled = True
+    env.db.save_camera(cam_a)
+    rule.enabled = False
+    env.db.save_rule(rule)
+    assert warns() == []
+    rule.enabled = True
+    env.db.save_rule(rule)
+    assert len(warns()) == 1
+
+    other_space = Space(name="其它空间")
+    env.db.save_space(other_space)
+    other_cam = Camera(
+        space_id=other_space.id, name="其它摄像头",
+        rules=[CameraRule(rule_id="pet_appear", enabled=True)],
+    )
+    env.db.save_camera(other_cam)
+    got = warns()
+    assert len(got) == 1 and got[0]["camera_id"] == cam_a.id
+
+    # 非宠物规则不参与冲突提示
+    fall = env.db.get_rule("fall")
+    assert fall is not None
+    fall.cooldown_s = 600.0
+    env.db.save_rule(fall)
+    cam_a.rules = [CameraRule(rule_id="fall", enabled=True)]
+    env.db.save_camera(cam_a)
+    assert warns() == []
+
+
 def test_service_without_bus_and_with_closed_bus(env: Any) -> None:
     pet = env.svc.save_pet(PetProfile(
         space_id=env.space.id, name="猫", species="cat", lost_after_s=10,
@@ -828,6 +985,7 @@ def test_pet_api_crud_status_events_observe_evaluate_and_space_guard(
 
         rows = client.get("/api/pets/status").json()
         assert rows[0]["state"] == "unknown" and rows[0]["effective_lost_after_s"] == 60.0
+        assert rows[0]["cooldown_warnings"] == []
         assert client.get("/api/pets/status", params={"space_id": sp["id"]}).json()[0]["id"] == pet["id"]
         assert client.get("/api/pets/status", params={"space_id": sp2["id"]}).json() == []
 
