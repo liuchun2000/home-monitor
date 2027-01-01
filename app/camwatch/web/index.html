@@ -349,8 +349,9 @@
   </div>
 </div>
 
+<!-- 编辑/确认类弹窗为严格模态：只能由按钮或 Esc 关闭，点击遮罩不关闭，避免误点丢失未保存内容 -->
 <!-- 摄像头编辑弹窗 -->
-<div class="modal" id="cameraModal" onclick="if(event.target===this) closeCameraModal()">
+<div class="modal" id="cameraModal">
   <div class="box">
     <h3 id="cameraModalTitle">编辑摄像头</h3>
     <div class="formgrid" id="cameraForm"></div>
@@ -416,7 +417,7 @@
 </div>
 
 <!-- B 组：事件标注弹窗（单条标注 / 批量标注 + 时间线） -->
-<div class="modal" id="annModal" onclick="if(event.target===this) closeAnnotationModal()">
+<div class="modal" id="annModal">
   <div class="box" style="width:min(580px,100%)">
     <h3 id="annModalTitle">事件标注</h3>
     <div class="formgrid">
@@ -441,7 +442,7 @@
 </div>
 
 <!-- 规则编辑弹窗 -->
-<div class="modal" id="ruleModal" onclick="if(event.target===this) closeRuleModal()">
+<div class="modal" id="ruleModal">
   <div class="box">
     <h3 id="ruleModalTitle">编辑规则</h3>
     <div id="ruleForm"></div>
@@ -501,7 +502,7 @@
 </div>
 
 <!-- 看板添加摄像头弹窗：勾选已有摄像头加入看板 -->
-<div class="modal" id="dashPickerModal" onclick="if(event.target===this) closeDashPicker()">
+<div class="modal" id="dashPickerModal">
   <div class="box" style="width:min(560px,100%)">
     <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:12px">
       <h3 id="dashPickerTitle" style="margin:0">添加摄像头到看板</h3>
@@ -516,7 +517,7 @@
   </div>
 </div>
 
-<!-- 统一确认/输入弹窗（支持 Esc/遮罩取消、Enter 确认、焦点还原） -->
+<!-- 统一确认/输入弹窗（支持 Esc 取消、Enter 确认、焦点还原；点击遮罩不关闭） -->
 <div class="modal" id="confirmModal" aria-labelledby="confirmTitle">
   <div class="box" style="width:min(440px,100%)">
     <h3 id="confirmTitle">请确认</h3>

@@ -132,7 +132,6 @@ function _openDialog(kind, { title, message, okText, cancelText, danger, placeho
     }
     ok.onclick = () => finish(kind === 'prompt' ? inp.value : true);
     cancel.onclick = () => finish(kind === 'prompt' ? null : false);
-    modal.onclick = e => { if (e.target === modal) finish(kind === 'prompt' ? null : false); };
     modal.classList.add('on');
     setTimeout(() => {
       try {

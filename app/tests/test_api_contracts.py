@@ -287,6 +287,14 @@ def test_contract_frontend_assets(api_client: Any) -> None:
     # 交互组件契约（统一确认/输入弹窗、防重复提交、懒加载、弹窗 a11y）
     core_js = api_client.get("/static/modules/core.js").text
     assert 'id="confirmModal"' in html, "缺少统一确认弹窗 DOM"
+    # 编辑/确认类弹窗为严格模态（点击遮罩不关闭），查看类弹窗保留点击遮罩关闭
+    strict_modals = {"cameraModal", "annModal", "ruleModal", "dashPickerModal", "confirmModal"}
+    for line in html.splitlines():
+        if 'class="modal"' not in line:
+            continue
+        modal_id = line.split('id="')[1].split('"')[0]
+        assert ("event.target===this" in line) != (modal_id in strict_modals), \
+            f"弹窗 {modal_id} 的遮罩关闭行为不符"
     for token in ("uiConfirm", "uiPrompt", "wrapBusy", "lazyLoadImages", "installModalA11y"):
         assert token in core_js, f"core.js 缺少交互组件: {token}"
     assert "BUSY_ACTIONS" in js.text and "installModalA11y" in js.text, "入口应装配 busy 包装与弹窗可访问性"
