@@ -245,6 +245,8 @@ class CameraWorker(StreamMixin, ScheduleMixin, GateMixin, VlmMixin, EvidenceMixi
         # 在刚启动的 CI runner 上 now < 探测间隔时 0.0 会误判为已占用节拍。
         self._last_probe_ts = float("-inf")
         self._probe_lock = threading.Lock()
+        # 最近一次写入 cameras.status 的状态；相同状态重复上报时跳过写库。
+        self._persisted_state: PipelineState | None = None
         self._status = CameraStatus(
             camera_id=camera.id,
             camera_name=camera.name,
@@ -388,8 +390,12 @@ class CameraWorker(StreamMixin, ScheduleMixin, GateMixin, VlmMixin, EvidenceMixi
     ) -> None:
         with self._status_lock:
             s = self._status
+            persist_state: PipelineState | None = None
             if state is not None:
                 s.state = state
+                if state != self._persisted_state:
+                    self._persisted_state = state
+                    persist_state = state
             if rule is not None:
                 s.active_rule = rule
                 # IDLE 巡检与规则状态切换都会同步 per-rule 条目，
@@ -415,8 +421,8 @@ class CameraWorker(StreamMixin, ScheduleMixin, GateMixin, VlmMixin, EvidenceMixi
             elif vlm_failure is False:
                 s.degraded = False
             s.updated_at = time.time()
-        if state is not None:
-            self.db.set_camera_status(self.camera.id, state.value)
+        if persist_state is not None:
+            self.db.set_camera_status(self.camera.id, persist_state.value)
 
 
     def _sync_rule_entry_locked(

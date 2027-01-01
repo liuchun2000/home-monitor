@@ -231,6 +231,9 @@ class ScheduleMixin(WorkerBase):
                         message=message,
                         error=getattr(self._stream, "last_error", "") or "",
                     )
+                    # 无帧时按 0.25s 节拍休眠：此时 _next_due 的到期时刻已过期，
+                    # 不等待会立即重试并空转占满 CPU；wait 可被 stop 事件立即唤醒。
+                    self._stop.wait(0.25)
                     continue
 
                 ts = snapshot.capture_ts
